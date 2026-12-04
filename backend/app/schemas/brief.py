@@ -1,0 +1,290 @@
+"""Domain and API schemas for Round 2 BriefReady workflows."""
+
+from enum import StrEnum
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+MIN_CLIENT_REQUEST_CHARS = 10
+MAX_CLIENT_REQUEST_CHARS = 15000
+
+
+class RequirementStatus(StrEnum):
+    """Three-state classification for extracted project requirements."""
+
+    CONFIRMED = "CONFIRMED"
+    UNCLEAR = "UNCLEAR"
+    MISSING = "MISSING"
+
+
+class EvidenceStatus(StrEnum):
+    """Deterministic verification state for supporting quotations."""
+
+    VERIFIED = "VERIFIED"
+    UNSUPPORTED = "UNSUPPORTED"
+    NOT_APPLICABLE = "NOT_APPLICABLE"
+
+
+def _require_non_blank(value: str, field_name: str) -> str:
+    """Validate that a string contains non-whitespace characters."""
+    if not value or not value.strip():
+        raise ValueError(f"{field_name} must not be empty or whitespace-only.")
+    return value.strip()
+
+
+class AnalysisRequest(BaseModel):
+    """Client request payload submitted for analysis.
+
+    Preserves `client_request` verbatim without mutating whitespace or formatting.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    client_request: str = Field(
+        ...,
+        description="Informal client message preserved verbatim for evidence verification.",
+    )
+
+    @field_validator("client_request")
+    @classmethod
+    def validate_client_request(cls, value: str) -> str:
+        if "\x00" in value:
+            raise ValueError("client_request contains invalid null bytes.")
+
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("client_request must not be empty or whitespace-only.")
+
+        if len(stripped) < MIN_CLIENT_REQUEST_CHARS:
+            raise ValueError(
+                f"client_request must contain at least {MIN_CLIENT_REQUEST_CHARS} non-whitespace characters."
+            )
+
+        if len(value) > MAX_CLIENT_REQUEST_CHARS:
+            raise ValueError(
+                f"client_request exceeds maximum length of {MAX_CLIENT_REQUEST_CHARS} characters."
+            )
+
+        printable_chars = sum(1 for ch in stripped if ch.isprintable() and not ch.isspace())
+        if printable_chars < 5:
+            raise ValueError("client_request must contain readable requirement text.")
+
+        return value
+
+
+class RequirementItem(BaseModel):
+    """Single extracted requirement or missing decision with evidence metadata."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    title: str
+    description: str
+    status: RequirementStatus
+    evidence_quote: str | None = None
+    evidence_status: EvidenceStatus = EvidenceStatus.NOT_APPLICABLE
+    evidence_note: str | None = None
+
+    @field_validator("id", "title", "description")
+    @classmethod
+    def validate_required_text(cls, value: str, info) -> str:
+        return _require_non_blank(value, info.field_name)
+
+    @field_validator("evidence_quote")
+    @classmethod
+    def validate_evidence_quote(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if not value.strip():
+            raise ValueError("evidence_quote must not be blank whitespace.")
+        return value
+
+    @model_validator(mode="after")
+    def enforce_evidence_invariants(self) -> "RequirementItem":
+        if self.status == RequirementStatus.CONFIRMED:
+            if self.evidence_status != EvidenceStatus.VERIFIED or not self.evidence_quote:
+                raise ValueError(
+                    "Confirmed requirements must have verified supporting evidence from the original request."
+                )
+
+        elif self.status == RequirementStatus.UNCLEAR:
+            if self.evidence_status == EvidenceStatus.VERIFIED and not self.evidence_quote:
+                raise ValueError(
+                    "Unclear requirements marked VERIFIED must include an evidence_quote."
+                )
+            if self.evidence_status == EvidenceStatus.UNSUPPORTED and self.evidence_quote is not None:
+                raise ValueError(
+                    "Unsupported evidence quotations must be removed rather than attached as evidence."
+                )
+            if self.evidence_status == EvidenceStatus.NOT_APPLICABLE:
+                raise ValueError(
+                    "Unclear requirements must have VERIFIED or UNSUPPORTED evidence status."
+                )
+
+        elif self.status == RequirementStatus.MISSING:
+            if self.evidence_quote is not None:
+                raise ValueError("Missing requirements must not contain source quotations.")
+            if self.evidence_status != EvidenceStatus.NOT_APPLICABLE:
+                raise ValueError(
+                    "Missing requirements must have evidence_status set to NOT_APPLICABLE."
+                )
+
+        return self
+
+
+class ReclassificationRequest(BaseModel):
+    """Validates human reclassification of an existing requirement item."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    item: RequirementItem
+    target_status: RequirementStatus
+
+    @model_validator(mode="after")
+    def validate_reclassification(self) -> "ReclassificationRequest":
+        if self.target_status == RequirementStatus.CONFIRMED:
+            if (
+                self.item.evidence_status != EvidenceStatus.VERIFIED
+                or not self.item.evidence_quote
+            ):
+                raise ValueError(
+                    "Unsupported or missing evidence cannot be reclassified to CONFIRMED."
+                )
+        return self
+
+    def apply(self) -> RequirementItem:
+        """Return a new RequirementItem with the validated target_status applied."""
+        if self.target_status == RequirementStatus.MISSING:
+            return RequirementItem(
+                id=self.item.id,
+                title=self.item.title,
+                description=self.item.description,
+                status=RequirementStatus.MISSING,
+                evidence_quote=None,
+                evidence_status=EvidenceStatus.NOT_APPLICABLE,
+                evidence_note=self.item.evidence_note,
+            )
+
+        return RequirementItem(
+            id=self.item.id,
+            title=self.item.title,
+            description=self.item.description,
+            status=self.target_status,
+            evidence_quote=self.item.evidence_quote,
+            evidence_status=self.item.evidence_status,
+            evidence_note=self.item.evidence_note,
+        )
+
+
+class ClarificationQuestion(BaseModel):
+    """Client-facing clarification question linked to an UNCLEAR or MISSING item."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    question: str
+    target_item_id: str
+    target_status: Literal[RequirementStatus.UNCLEAR, RequirementStatus.MISSING]
+    rationale: str | None = None
+
+    @field_validator("id", "question", "target_item_id")
+    @classmethod
+    def validate_non_blank_fields(cls, value: str, info) -> str:
+        return _require_non_blank(value, info.field_name)
+
+
+class DeliverableItem(BaseModel):
+    """Actionable deliverable derived strictly from a confirmed requirement."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    title: str
+    description: str
+    source_requirement_id: str
+    completed: bool = False
+
+    @field_validator("id", "title", "description", "source_requirement_id")
+    @classmethod
+    def validate_non_blank_fields(cls, value: str, info) -> str:
+        return _require_non_blank(value, info.field_name)
+
+
+class ProjectBrief(BaseModel):
+    """Confirmed-only structured project brief with explicit unresolved markers."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    summary: str
+    confirmed_scope: list[str] = Field(default_factory=list)
+    unresolved_decisions: list[str] = Field(default_factory=list)
+    deliverables: list[DeliverableItem] = Field(default_factory=list)
+    rendered_markdown: str
+
+    @field_validator("summary", "rendered_markdown")
+    @classmethod
+    def validate_text_fields(cls, value: str, info) -> str:
+        return _require_non_blank(value, info.field_name)
+
+
+class AnalysisResponse(BaseModel):
+    """Complete Round 2 analysis payload returned to the client workspace."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    original_request: str
+    requirements: list[RequirementItem] = Field(default_factory=list)
+    clarification_questions: list[ClarificationQuestion] = Field(default_factory=list)
+    project_brief: ProjectBrief
+    warnings: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def enforce_cross_references(self) -> "AnalysisResponse":
+        items_by_id = {item.id: item for item in self.requirements}
+        if len(items_by_id) != len(self.requirements):
+            raise ValueError("Requirement item IDs must be unique.")
+
+        for question in self.clarification_questions:
+            target = items_by_id.get(question.target_item_id)
+            if target is None:
+                raise ValueError(
+                    f"ClarificationQuestion '{question.id}' references unknown item '{question.target_item_id}'."
+                )
+            if target.status != question.target_status:
+                raise ValueError(
+                    f"ClarificationQuestion '{question.id}' target_status '{question.target_status}' "
+                    f"does not match requirement status '{target.status}'."
+                )
+
+        for deliverable in self.project_brief.deliverables:
+            source = items_by_id.get(deliverable.source_requirement_id)
+            if source is None:
+                raise ValueError(
+                    f"DeliverableItem '{deliverable.id}' references unknown requirement '{deliverable.source_requirement_id}'."
+                )
+            if source.status != RequirementStatus.CONFIRMED:
+                raise ValueError(
+                    f"DeliverableItem '{deliverable.id}' must reference a CONFIRMED requirement."
+                )
+
+        return self
+
+
+class HealthResponse(BaseModel):
+    """Health check response payload."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["ok"]
+    app_name: str
+    environment: str
+
+
+class ErrorResponse(BaseModel):
+    """Structured API error response without internal stack traces."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    error_code: str
+    message: str
+    details: list[str] = Field(default_factory=list)

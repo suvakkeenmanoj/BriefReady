@@ -1,0 +1,128 @@
+"""FastAPI application entrypoint and security middleware configuration."""
+
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+import logging
+
+from fastapi import FastAPI, HTTPException, Request, status
+from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from starlette.middleware.trustedhost import TrustedHostMiddleware
+
+from app.api import api_router
+from app.core.config import Settings, get_settings
+from app.schemas.brief import ErrorResponse
+
+logger = logging.getLogger(__name__)
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+    """Manage application startup and shutdown lifecycle."""
+    yield
+
+
+def create_app(settings: Settings | None = None) -> FastAPI:
+    """Create and configure the FastAPI application instance."""
+    resolved_settings = settings or get_settings()
+
+    app = FastAPI(
+        title=resolved_settings.app_name,
+        debug=resolved_settings.debug,
+        lifespan=lifespan,
+    )
+
+    app.add_middleware(
+        TrustedHostMiddleware,
+        allowed_hosts=resolved_settings.allowed_hosts,
+    )
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=resolved_settings.cors_origins,
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "OPTIONS"],
+        allow_headers=["Content-Type"],
+    )
+
+    @app.middleware("http")
+    async def enforce_max_body_size(request: Request, call_next):
+        max_bytes = resolved_settings.max_body_bytes
+        content_length = request.headers.get("content-length")
+        if content_length is not None:
+            try:
+                if int(content_length) > max_bytes:
+                    error = ErrorResponse(
+                        error_code="payload_too_large",
+                        message=f"Request body exceeds maximum allowed size of {max_bytes} bytes.",
+                    )
+                    return JSONResponse(
+                        status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                        content=error.model_dump(),
+                    )
+            except ValueError:
+                error = ErrorResponse(
+                    error_code="invalid_content_length",
+                    message="Invalid Content-Length header.",
+                )
+                return JSONResponse(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    content=error.model_dump(),
+                )
+
+        if request.method in {"POST", "PUT", "PATCH"}:
+            body = await request.body()
+            if len(body) > max_bytes:
+                error = ErrorResponse(
+                    error_code="payload_too_large",
+                    message=f"Request body exceeds maximum allowed size of {max_bytes} bytes.",
+                )
+                return JSONResponse(
+                    status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                    content=error.model_dump(),
+                )
+
+        return await call_next(request)
+
+    @app.exception_handler(RequestValidationError)
+    async def handle_validation_error(_: Request, exc: RequestValidationError) -> JSONResponse:
+        details = [
+            f"{'.'.join(str(part) for part in err.get('loc', ()))}: {err.get('msg', 'Invalid value')}"
+            for err in exc.errors()
+        ]
+        payload = ErrorResponse(
+            error_code="validation_error",
+            message="Request validation failed.",
+            details=details,
+        )
+        return JSONResponse(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            content=payload.model_dump(),
+        )
+
+    @app.exception_handler(HTTPException)
+    async def handle_http_exception(_: Request, exc: HTTPException) -> JSONResponse:
+        payload = ErrorResponse(
+            error_code="http_error",
+            message=str(exc.detail) if exc.detail else "Request could not be processed.",
+        )
+        return JSONResponse(status_code=exc.status_code, content=payload.model_dump())
+
+    @app.exception_handler(Exception)
+    async def handle_unexpected_error(_: Request, __: Exception) -> JSONResponse:
+        logger.exception("Unhandled server exception occurred.")
+        payload = ErrorResponse(
+            error_code="internal_error",
+            message="An unexpected server error occurred.",
+        )
+        return JSONResponse(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            content=payload.model_dump(),
+        )
+
+    app.include_router(api_router)
+    return app
+
+
+app = create_app()
