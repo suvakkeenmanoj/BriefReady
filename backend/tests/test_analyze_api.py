@@ -1,0 +1,290 @@
+"""Integration tests for POST /api/analyze with mocked Gemini responses."""
+
+from collections.abc import Generator
+import json
+import logging
+from types import SimpleNamespace
+
+from fastapi.testclient import TestClient
+from google.genai import errors as genai_errors
+import httpx
+import pytest
+
+from app.api.analyze import get_gemini_extractor
+from app.core.config import Settings, get_settings
+from app.main import create_app
+from app.schemas import EvidenceStatus, RequirementStatus
+from app.services.gemini_client import GeminiRequirementExtractor
+
+
+def _build_test_client(
+    settings: Settings,
+    fake_client_factory=None,
+) -> Generator[TestClient, None, None]:
+    app = create_app(settings)
+    app.dependency_overrides[get_settings] = lambda: settings
+    if fake_client_factory is not None:
+        app.dependency_overrides[get_gemini_extractor] = lambda: GeminiRequirementExtractor(
+            settings,
+            client_factory=fake_client_factory,
+        )
+    with TestClient(app) as client:
+        yield client
+    app.dependency_overrides.clear()
+
+
+def _make_mock_client(handler):
+    class _AsyncModels:
+        def __init__(self) -> None:
+            self.call_count = 0
+
+        async def generate_content(self, *, model: str, contents: str, config) -> object:
+            self.call_count += 1
+            return await handler(model=model, contents=contents, config=config)
+
+    async_models = _AsyncModels()
+    return SimpleNamespace(aio=SimpleNamespace(models=async_models), models_mock=async_models)
+
+
+def test_analyze_endpoint_runs_full_pipeline_and_preserves_original_request(
+    test_settings: Settings,
+) -> None:
+    """POST /api/analyze runs single Gemini extraction, deterministic verification, and brief assembly."""
+    raw_request = "  We need a Dental Booking Portal.\nKeep it modern and fast.  "
+    ai_payload = {
+        "requirements": [
+            {
+                "id": "req-1",
+                "title": "Dental booking portal",
+                "description": "Web portal for dental appointment scheduling.",
+                "proposed_status": "CONFIRMED",
+                "evidence_quote": "dental booking portal",
+            },
+            {
+                "id": "req-2",
+                "title": "Modern aesthetic",
+                "description": "Clarify visual style and speed expectations.",
+                "proposed_status": "UNCLEAR",
+                "evidence_quote": "modern and fast",
+            },
+            {
+                "id": "req-3",
+                "title": "Hosting provider",
+                "description": "Client has not specified where the portal will be hosted.",
+                "proposed_status": "MISSING",
+                "evidence_quote": None,
+            },
+        ],
+        "clarification_questions": [
+            {
+                "id": "q-1",
+                "question": "What design references or performance targets do you have in mind?",
+                "target_item_id": "req-2",
+                "rationale": "'Modern and fast' is subjective.",
+            },
+            {
+                "id": "q-2",
+                "question": "Which hosting environment should be used?",
+                "target_item_id": "req-3",
+            },
+        ],
+    }
+    mock_client = _make_mock_client(
+        lambda **_: _async_return(SimpleNamespace(text=json.dumps(ai_payload)))
+    )
+
+    for client in _build_test_client(test_settings, lambda _: mock_client):
+        response = client.post("/api/analyze", json={"client_request": raw_request})
+
+    assert response.status_code == 200
+    assert mock_client.models_mock.call_count == 1
+    body = response.json()
+    assert body["original_request"] == raw_request
+    assert len(body["requirements"]) == 3
+    assert body["requirements"][0]["status"] == RequirementStatus.CONFIRMED
+    assert body["requirements"][0]["evidence_quote"] == "Dental Booking Portal"
+    assert body["requirements"][0]["evidence_status"] == EvidenceStatus.VERIFIED
+    assert body["requirements"][2]["evidence_quote"] is None
+    assert len(body["project_brief"]["deliverables"]) == 1
+    assert body["project_brief"]["deliverables"][0]["source_requirement_id"] == "req-1"
+    assert any("[To be confirmed]" in entry for entry in body["project_brief"]["unresolved_decisions"])
+
+
+async def _async_return(value):
+    return value
+
+
+def test_analyze_endpoint_downgrades_fabricated_gemini_evidence(test_settings: Settings) -> None:
+    """Fabricated AI quotes are deterministically downgraded and excluded from brief/deliverables."""
+    raw_request = "Build an online appointment website for our physiotherapy clinic."
+    ai_payload = {
+        "requirements": [
+            {
+                "id": "req-1",
+                "title": "Appointment website",
+                "description": "Online appointment booking site.",
+                "proposed_status": "CONFIRMED",
+                "evidence_quote": "online appointment website",
+            },
+            {
+                "id": "req-2",
+                "title": "Stripe integration",
+                "description": "Accept credit card payments via Stripe.",
+                "proposed_status": "CONFIRMED",
+                "evidence_quote": "Accept Stripe credit card payments",  # fabricated!
+            },
+            {
+                "id": "req-3",
+                "title": "Budget range",
+                "description": "Budget was not provided.",
+                "proposed_status": "MISSING",
+                "evidence_quote": "Budget is $5000",  # fabricated on MISSING!
+            },
+        ],
+        "clarification_questions": [],
+    }
+    mock_client = _make_mock_client(
+        lambda **_: _async_return(SimpleNamespace(text=json.dumps(ai_payload)))
+    )
+
+    for client in _build_test_client(test_settings, lambda _: mock_client):
+        response = client.post("/api/analyze", json={"client_request": raw_request})
+
+    assert response.status_code == 200
+    body = response.json()
+    by_id = {item["id"]: item for item in body["requirements"]}
+
+    assert by_id["req-1"]["status"] == RequirementStatus.CONFIRMED
+    assert by_id["req-2"]["status"] == RequirementStatus.UNCLEAR
+    assert by_id["req-2"]["evidence_status"] == EvidenceStatus.UNSUPPORTED
+    assert by_id["req-2"]["evidence_quote"] is None
+    assert by_id["req-3"]["status"] == RequirementStatus.MISSING
+    assert by_id["req-3"]["evidence_quote"] is None
+
+    assert len(body["project_brief"]["deliverables"]) == 1
+    assert body["project_brief"]["deliverables"][0]["source_requirement_id"] == "req-1"
+    assert "Stripe integration" not in " ".join(body["project_brief"]["confirmed_scope"])
+    assert any(q["target_item_id"] == "req-2" for q in body["clarification_questions"])
+    assert len(body["warnings"]) >= 2
+
+
+@pytest.mark.parametrize(
+    ("raw_text", "expected_status", "expected_code"),
+    [
+        (None, 502, "ai_response_invalid"),
+        ("not json", 502, "ai_response_invalid"),
+        ('{"requirements": [{"title": "A", "description": "B", "proposed_status": "BAD"}]}', 502, "ai_response_invalid"),
+    ],
+)
+def test_analyze_endpoint_maps_invalid_ai_outputs_to_502(
+    test_settings: Settings,
+    raw_text: str | None,
+    expected_status: int,
+    expected_code: str,
+) -> None:
+    """Empty, malformed JSON, and schema-invalid Gemini payloads return structured 502 errors."""
+    mock_client = _make_mock_client(lambda **_: _async_return(SimpleNamespace(text=raw_text)))
+
+    for client in _build_test_client(test_settings, lambda _: mock_client):
+        response = client.post(
+            "/api/analyze",
+            json={"client_request": "Build an online portal for event registrations."},
+        )
+
+    assert response.status_code == expected_status
+    assert response.json()["error_code"] == expected_code
+
+
+def test_analyze_endpoint_handles_missing_key_and_model() -> None:
+    """Missing API key or model returns 503 ai_not_configured without exposing credentials."""
+    no_key_settings = Settings(_env_file=None, gemini_api_key=None, gemini_model="gemini-3.5-flash")
+    for client in _build_test_client(no_key_settings):
+        resp = client.post("/api/analyze", json={"client_request": "Build a landing page for our app."})
+        assert resp.status_code == 503
+        assert resp.json()["error_code"] == "ai_not_configured"
+
+    no_model_settings = Settings(_env_file=None, gemini_api_key="secret-key", gemini_model="")
+    for client in _build_test_client(no_model_settings):
+        resp = client.post("/api/analyze", json={"client_request": "Build a landing page for our app."})
+        assert resp.status_code == 503
+        assert resp.json()["error_code"] == "ai_not_configured"
+        assert "secret-key" not in resp.text
+
+
+def test_analyze_endpoint_handles_timeout_rate_limit_and_upstream_error_safely(
+    test_settings: Settings,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Timeouts, 429 rate limits, and upstream failures return sanitized errors without leaks."""
+    sensitive_request = "SECRET_CLIENT_BRIEF_TEXT_999 build a customer support portal"
+
+    async def raise_timeout(**_):
+        raise httpx.ReadTimeout("timeout")
+
+    for client in _build_test_client(test_settings, lambda _: _make_mock_client(raise_timeout)):
+        resp = client.post("/api/analyze", json={"client_request": sensitive_request})
+        assert resp.status_code == 504
+        assert resp.json()["error_code"] == "ai_timeout"
+
+    async def raise_429(**_):
+        raise genai_errors.APIError(
+            429,
+            {"error": {"code": 429, "message": "Rate limit", "status": "RESOURCE_EXHAUSTED"}},
+        )
+
+    for client in _build_test_client(test_settings, lambda _: _make_mock_client(raise_429)):
+        resp = client.post("/api/analyze", json={"client_request": sensitive_request})
+        assert resp.status_code == 429
+        assert resp.json()["error_code"] == "rate_limited"
+
+    async def raise_upstream(**_):
+        raise genai_errors.APIError(
+            500,
+            {"error": {"code": 500, "message": "Internal provider trace dummy-test-key", "status": "INTERNAL"}},
+        )
+
+    with caplog.at_level(logging.DEBUG):
+        for client in _build_test_client(test_settings, lambda _: _make_mock_client(raise_upstream)):
+            resp = client.post("/api/analyze", json={"client_request": sensitive_request})
+
+    assert resp.status_code == 502
+    assert resp.json()["error_code"] == "ai_service_unavailable"
+    assert "dummy-test-key" not in resp.text
+    assert "Internal provider trace" not in resp.text
+    assert "SECRET_CLIENT_BRIEF_TEXT_999" not in resp.text
+    assert "dummy-test-key" not in caplog.text
+    assert "SECRET_CLIENT_BRIEF_TEXT_999" not in caplog.text
+
+
+def test_analyze_endpoint_enforces_request_validation_and_configured_limits() -> None:
+    """Empty/malformed inputs return 422, configured char limit returns 422, body limit returns 413."""
+    strict_settings = Settings(
+        _env_file=None,
+        allowed_hosts=["testserver", "localhost"],
+        min_request_chars=15,
+        max_request_chars=120,
+        max_body_bytes=1024,
+        gemini_api_key="dummy-key",
+        gemini_model="gemini-3.5-flash",
+    )
+
+    for client in _build_test_client(strict_settings):
+        empty_resp = client.post("/api/analyze", json={"client_request": "   "})
+        assert empty_resp.status_code == 422
+        assert empty_resp.json()["error_code"] == "validation_error"
+
+        malformed_json = client.post(
+            "/api/analyze",
+            content="{not valid json",
+            headers={"Content-Type": "application/json"},
+        )
+        assert malformed_json.status_code == 422
+        assert malformed_json.json()["error_code"] == "validation_error"
+
+        too_long_chars = client.post("/api/analyze", json={"client_request": "a" * 150})
+        assert too_long_chars.status_code == 422
+        assert too_long_chars.json()["error_code"] == "validation_error"
+
+        too_large_body = client.post("/api/analyze", json={"client_request": "a" * 1200})
+        assert too_large_body.status_code == 413
+        assert too_large_body.json()["error_code"] == "payload_too_large"

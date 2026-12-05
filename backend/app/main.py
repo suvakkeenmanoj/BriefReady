@@ -13,6 +13,8 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from app.api import api_router
 from app.core.config import Settings, get_settings
 from app.schemas.brief import ErrorResponse
+from app.services.analyzer import RequestLimitValidationError
+from app.services.gemini_client import GeminiIntegrationError
 
 logger = logging.getLogger(__name__)
 
@@ -100,6 +102,28 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             content=payload.model_dump(),
         )
+
+    @app.exception_handler(RequestLimitValidationError)
+    async def handle_limit_validation_error(
+        _: Request, exc: RequestLimitValidationError
+    ) -> JSONResponse:
+        payload = ErrorResponse(
+            error_code="validation_error",
+            message="Request validation failed.",
+            details=[exc.message],
+        )
+        return JSONResponse(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            content=payload.model_dump(),
+        )
+
+    @app.exception_handler(GeminiIntegrationError)
+    async def handle_gemini_error(_: Request, exc: GeminiIntegrationError) -> JSONResponse:
+        payload = ErrorResponse(
+            error_code=exc.error_code,
+            message=exc.message,
+        )
+        return JSONResponse(status_code=exc.status_code, content=payload.model_dump())
 
     @app.exception_handler(HTTPException)
     async def handle_http_exception(_: Request, exc: HTTPException) -> JSONResponse:

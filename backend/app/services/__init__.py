@@ -1,5 +1,6 @@
-"""Deterministic domain services for evidence verification and brief assembly."""
+"""Domain and external integration services for BriefReady."""
 
+from app.services.analyzer import RequestLimitValidationError, analyze_client_request
 from app.services.brief_builder import (
     build_analysis_response,
     build_clarification_questions,
@@ -13,10 +14,18 @@ from app.services.evidence_verifier import (
     verify_reclassification,
     verify_requirements,
 )
+from app.services.gemini_client import (
+    GeminiIntegrationError,
+    GeminiRequirementExtractor,
+)
 
 __all__ = [
+    "GeminiIntegrationError",
+    "GeminiRequirementExtractor",
     "QuoteVerificationResult",
+    "RequestLimitValidationError",
     "VerificationOutcome",
+    "analyze_client_request",
     "build_analysis_response",
     "build_clarification_questions",
     "build_deliverables",
