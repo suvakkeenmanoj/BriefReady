@@ -15,7 +15,7 @@ from app.schemas.brief import (
     RequirementItem,
     RequirementStatus,
 )
-from app.services.evidence_verifier import verify_requirements
+from app.services.evidence_verifier import OUT_OF_CURRENT_SCOPE_RE, verify_requirements
 
 _WHITESPACE_RE = re.compile(r"\s+")
 
@@ -77,11 +77,118 @@ _EXISTING_OWNERSHIP_PRECONDITION_RE = re.compile(
     r"\b("
     r"(?:existing|registered)\s+(?:domain(?:\s+ownership)?|infrastructure|hosting|server|servers|"
     r"cloud\s+(?:account|setup|infrastructure)|aws|gcp|azure)"
-    r"|domain\s+ownership"
-    r"|already\s+(?:own(?:s|ed)?|have|has|registered|purchased|provisioned|hosted\s+on)\s+"
+    r"|domain\s+(?:name\s+)?(?:already\s+owned|ownership)"
+    r"|(?:already\s+)?(?:own(?:s|ed)?|have|has|registered|purchased|provisioned|hosted\s+on)\s+"
     r"(?:(?:a|an|our|the|existing|registered|active|live|dedicated)\s+)*"
     r"(?:domain(?:\s+name)?|hosting|server|servers|infrastructure|aws|gcp|azure|cloud)"
     r")\b",
+    re.IGNORECASE,
+)
+
+_NEGATED_TITLE_EXCLUSION_RE = re.compile(
+    r"(?:"
+    r"^\s*(?:no|exclude[sd]?|excluding|without|omit(?:ted)?|out\s+of\s+scope)\b"
+    r"|\b(?:not\s+(?:required|needed|included|applicable)|excluded(?:\s+from\s+(?:current\s+)?scope)?)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+_PAYMENT_EXCLUSION_IN_ITEM_RE = re.compile(
+    r"(?:"
+    r"\b(?:does|do|will)\s+not\s+(?:require|need|include|support)\s+"
+    r"(?:any\s+)?(?:(?:online|digital|card|upi|electronic)\s+){0,3}"
+    r"(?:payments?|checkout|billing|subscriptions?|upi|stripe|razorpay|paypal)\b"
+    r"|\b(?:(?:online|digital)\s+payments?|payments?|checkout|billing)\s+"
+    r"(?:is|are|will\s+not\s+be)\s+(?:not\s+(?:required|needed|included|applicable)|excluded)\b"
+    r"|\bno\s+(?:online\s+)?payments?\b(?!\s+(?:fee|fees|limit|cap|page|step))"
+    r")",
+    re.IGNORECASE,
+)
+
+_DELIVERY_EXCLUSION_IN_ITEM_RE = re.compile(
+    r"(?:"
+    r"\b(?:does|do|will)\s+not\s+(?:require|need|include|support)\s+"
+    r"(?:any\s+)?(?:(?:physical|product|international|courier)\s+){0,3}"
+    r"(?:deliver(?:y|ies)|shipping|fulfil?lment|courier)\b"
+    r"|\b(?:(?:physical\s+(?:product\s+)?)?delivery|shipping|fulfil?lment|courier)\s+"
+    r"(?:is|are|will\s+not\s+be)\s+(?:not\s+(?:required|needed|included|applicable)|excluded)\b"
+    r"|\bno\s+(?:physical\s+(?:product\s+)?)?delivery\b"
+    r"|\bno\s+shipping\b(?!\s+(?:address|fee|fees|charge|charges|cost|costs|zone|zones|option|options|method|methods))"
+    r")",
+    re.IGNORECASE,
+)
+
+_ANALYTICS_EXCLUSION_IN_ITEM_RE = re.compile(
+    r"(?:"
+    r"\b(?:does|do|will)\s+not\s+(?:require|need|include|support)\s+(?:any\s+)?(?:google\s+)?analytics\b"
+    r"|\b(?:google\s+)?analytics\s+(?:is|are|will\s+not\s+be)\s+(?:not\s+(?:required|needed|included|applicable)|excluded)\b"
+    r"|\bno\s+(?:google\s+)?analytics\b"
+    r")",
+    re.IGNORECASE,
+)
+
+_PAYMENT_TITLE_RE = re.compile(
+    r"\b(?:payment|payments|checkout|billing|pay|upi|stripe|razorpay|paypal|invoic\w*)\b",
+    re.IGNORECASE,
+)
+
+_DELIVERY_TITLE_RE = re.compile(
+    r"\b(?:shipping|delivery|fulfil?lment|courier|dispatch)\b",
+    re.IGNORECASE,
+)
+
+_ANALYTICS_TITLE_RE = re.compile(
+    r"\b(?:analytics|tracking)\b",
+    re.IGNORECASE,
+)
+
+_SCOPE_CONSTRAINT_TITLE_RE = re.compile(
+    r"\b(?:scope|exclusion|constraint|rule|policy)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_explicitly_out_of_current_scope(item: RequirementItem) -> bool:
+    combined = f"{item.title} {item.description} {item.evidence_quote or ''}"
+    return bool(OUT_OF_CURRENT_SCOPE_RE.search(combined))
+
+_INTERNAL_INFRA_CONSTRAINT_RE = re.compile(
+    r"(?:"
+    r"\b(?:runs?|hosted|deployed|operating|operates?)\s+(?:strictly|exclusively|only|currently)?\s*"
+    r"(?:on|within|in)\s+(?:our|the|an|client(?:'s)?)\s+"
+    r"(?:existing\s+|internal\s+|private\s+|on[- ]premise\s+)?"
+    r"(?:azure|aws|gcp|kubernetes|k8s|cloud|server|servers|infrastructure|cluster|vpc|network)\b"
+    r"|\b(?:existing|internal|client[- ]owned)\s+"
+    r"(?:azure|aws|gcp|kubernetes|k8s|cloud\s+(?:environment|cluster|infrastructure)|infrastructure)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+_EXPLICIT_INFRA_BUILD_VERB_RE = re.compile(
+    r"\b(?:setup|set\s+up|configure|configuration|provision(?:ing)?|build|create|migrate|migration|ci/cd|pipeline)\b",
+    re.IGNORECASE,
+)
+
+_HOSTING_CONSTRAINT_TITLE_RE = re.compile(
+    r"\b(?:hosting(?:\s+environment)?|infrastructure|deployment\s+environment|cloud\s+environment|environment)\b",
+    re.IGNORECASE,
+)
+
+_CAPACITY_CONSTRAINT_TITLE_RE = re.compile(
+    r"\b(?:(?:initial|user|employee|staff|member|concurrent)\s+){1,2}capacity\b",
+    re.IGNORECASE,
+)
+
+_CAPACITY_CONSTRAINT_TEXT_RE = re.compile(
+    r"\b(?:must\s+|should\s+)?(?:initially\s+)?(?:support|handle|serve|accommodate)\s+"
+    r"(?:up\s+to\s+|at\s+least\s+)?\d[\d,]*\+?\s+"
+    r"(?:employees?|users?|staff|members?|customers?|patients?|concurrent\s+users?)(?:\s+initially)?\b",
+    re.IGNORECASE,
+)
+
+_BUILDABLE_CAPACITY_FEATURE_TITLE_RE = re.compile(
+    r"\b(?:dashboard|portal|management|directory|tracking|tracker|workflow|module|"
+    r"report|reporting|onboarding|billing|booking|chat|cart|checkout|admin)\b",
     re.IGNORECASE,
 )
 
@@ -147,6 +254,10 @@ def build_clarification_questions(
             )
             continue
 
+        if _is_explicitly_out_of_current_scope(target_item):
+            covered_item_ids.add(target_item.id)
+            continue
+
         question_key = _normalize_question_key(candidate.question)
         if target_item.id in covered_item_ids:
             continue
@@ -174,6 +285,8 @@ def build_clarification_questions(
     next_index = len(questions) + 1
     for item in requirements:
         if item.status == RequirementStatus.CONFIRMED or item.id in covered_item_ids:
+            continue
+        if _is_explicitly_out_of_current_scope(item):
             continue
 
         if item.id in suggestions:
@@ -247,6 +360,36 @@ def is_deliverable_eligible(
         return False
 
     if _TECH_PREFERENCE_CONSTRAINT_RE.search(combined) and not _FEATURE_NOUN_GUARD_RE.search(title):
+        return False
+
+    if (
+        _INTERNAL_INFRA_CONSTRAINT_RE.search(combined)
+        and not _EXPLICIT_INFRA_BUILD_VERB_RE.search(title)
+        and (_HOSTING_CONSTRAINT_TITLE_RE.search(title) or not _FEATURE_NOUN_GUARD_RE.search(title))
+    ):
+        return False
+
+    if (
+        (_CAPACITY_CONSTRAINT_TITLE_RE.search(title) or _CAPACITY_CONSTRAINT_TEXT_RE.search(combined))
+        and not _BUILDABLE_CAPACITY_FEATURE_TITLE_RE.search(title)
+    ):
+        return False
+
+    if OUT_OF_CURRENT_SCOPE_RE.search(combined) or _NEGATED_TITLE_EXCLUSION_RE.search(title):
+        return False
+
+    non_deliverable_title = bool(_SCOPE_CONSTRAINT_TITLE_RE.search(title) or not _FEATURE_NOUN_GUARD_RE.search(title))
+    if _PAYMENT_EXCLUSION_IN_ITEM_RE.search(combined) and (
+        _PAYMENT_TITLE_RE.search(title) or non_deliverable_title
+    ):
+        return False
+    if _DELIVERY_EXCLUSION_IN_ITEM_RE.search(combined) and (
+        _DELIVERY_TITLE_RE.search(title) or non_deliverable_title
+    ):
+        return False
+    if _ANALYTICS_EXCLUSION_IN_ITEM_RE.search(combined) and (
+        _ANALYTICS_TITLE_RE.search(title) or non_deliverable_title
+    ):
         return False
 
     return True

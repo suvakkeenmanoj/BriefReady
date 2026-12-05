@@ -57,6 +57,59 @@ _MIXED_CAPACITY_SCALING_RE = re.compile(
     re.IGNORECASE,
 )
 
+_DOMAIN_OWNED_CLAUSE_RE = re.compile(
+    r"\b(?:(?:i|we)\s+)?(?:already\s+)?(?:own(?:s|ed)?|have|has|registered|purchased)\s+"
+    r"(?:(?:a|an|our|the)\s+)?(?:(?:existing|registered|active|live|personal|company)\s+)?domain(?:\s+name)?\b",
+    re.IGNORECASE,
+)
+
+_HOSTING_UNDECIDED_CLAUSE_RE = re.compile(
+    r"(?:"
+    r"[^.;\n]*\b(?:have\s+not\s+(?:been\s+)?(?:decided|selected|chosen|picked|finalized)"
+    r"|has\s+not\s+been\s+(?:decided|selected|chosen|picked|finalized)"
+    r"|haven'?t\s+(?:decided|selected|chosen|picked)"
+    r"|not\s+(?:yet\s+)?(?:decided|selected|chosen|picked|sure)"
+    r"|undecided|tbd|pending|no\s+idea(?:\s+(?:where|which|what|about))?"
+    r"|open\s+to(?:\s+(?:hosting\s+)?recommendations?)?"
+    r"|need\s+advice(?:\s+(?:on|about|for))?"
+    r"|still\s+(?:deciding|choosing|selecting|undecided)"
+    r"|need\s+to\s+(?:select|choose|pick|decide))\b"
+    r"[^.;\n]*\b(?:where\s+to\s+host|hosting(?:\s+provider|\s+recommendations?)?|host|server|cloud(?:\s+provider)?|deployment(?:\s+platform)?|platform)\b[^.;\n]*"
+    r"|"
+    r"[^.;\n]*\b(?:where\s+to\s+host|hosting(?:\s+provider|\s+recommendations?)?|host|server|cloud(?:\s+provider)?|deployment(?:\s+platform)?|platform)\b"
+    r"[^.;\n]*\b(?:have\s+not\s+(?:been\s+)?(?:decided|selected|chosen|picked|finalized)"
+    r"|has\s+not\s+been\s+(?:decided|selected|chosen|picked|finalized)"
+    r"|haven'?t\s+(?:decided|selected|chosen|picked)"
+    r"|not\s+(?:yet\s+)?(?:decided|selected|chosen|picked)"
+    r"|(?:is|are)\s+(?:still\s+)?undecided|undecided|tbd|pending|recommendations?\s+welcome)\b[^.;\n]*"
+    r")",
+    re.IGNORECASE,
+)
+
+_DOMAIN_HOSTING_SEGMENT_SPLIT_RE = re.compile(
+    r"\s*(?:,\s*(?:but|however|though|although|yet|and)\s+"
+    r"|\s+\b(?:but|however|though|although|yet)\s+"
+    r"|\s+\band\s+(?=(?:(?:i|we)\s+)?(?:have|has|haven'?t|not|still|already|own|registered|purchased|hosting|no\s+idea|open\s+to|need\s+advice)\b)"
+    r"|[.!?;]+\s*)",
+    re.IGNORECASE,
+)
+
+OUT_OF_CURRENT_SCOPE_RE = re.compile(
+    r"\b("
+    r"not\s+part\s+of\s+(?:the\s+)?(?:current|initial|phase\s*1|mvp|this)\s+scope"
+    r"|not\s+in\s+(?:the\s+)?(?:current|initial|phase\s*1|mvp|this)\s+scope"
+    r"|excluded\s+from\s+(?:the\s+)?(?:current|initial|phase\s*1|mvp|this)\s+scope"
+    r"|out\s+of\s+(?:the\s+)?(?:current\s+)?scope"
+    r"|outside\s+(?:the\s+)?(?:current|initial|phase\s*1|mvp|this)\s+scope"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_FUTURE_CONSIDERATION_RE = re.compile(
+    r"\b(?:may|might|could)\s+(?:consider|add|integrate|include)|future\s+phase|phase\s*2|later\s+phase\b",
+    re.IGNORECASE,
+)
+
 
 @dataclass(frozen=True)
 class QuoteVerificationResult:
@@ -272,6 +325,100 @@ def _split_mixed_unclear_item(
     return None
 
 
+def _split_mixed_domain_hosting_item(
+    original_request: str,
+    item: RequirementItem,
+    used_ids: set[str],
+    category_by_id: dict[str, str],
+) -> list[RequirementItem] | None:
+    """Split a verified item combining domain ownership with an undecided hosting provider in either order."""
+    if item.evidence_status != EvidenceStatus.VERIFIED or not item.evidence_quote:
+        return None
+    if item.status not in (RequirementStatus.CONFIRMED, RequirementStatus.UNCLEAR):
+        return None
+
+    segments = [
+        seg.strip()
+        for seg in _DOMAIN_HOSTING_SEGMENT_SPLIT_RE.split(item.evidence_quote)
+        if seg and seg.strip()
+    ]
+    domain_quote: str | None = None
+    hosting_quote: str | None = None
+    for seg in segments:
+        has_domain = _DOMAIN_OWNED_CLAUSE_RE.search(seg)
+        has_hosting = _HOSTING_UNDECIDED_CLAUSE_RE.search(seg)
+        if has_domain and not has_hosting and domain_quote is None:
+            domain_quote = has_domain.group(0)
+        elif has_hosting and hosting_quote is None:
+            hosting_quote = seg
+            if has_domain and domain_quote is None:
+                domain_quote = has_domain.group(0)
+
+    if domain_quote is None or hosting_quote is None:
+        return None
+
+    left_res = verify_quote(original_request, domain_quote)
+    right_res = verify_quote(original_request, hosting_quote)
+    if (
+        not left_res.is_verified
+        or left_res.matched_quote is None
+        or not right_res.is_verified
+        or right_res.matched_quote is None
+    ):
+        return None
+
+    domain_id = _resolve_unique_id(f"{item.id}-domain", len(used_ids), used_ids)
+    category_by_id.setdefault(domain_id, "infrastructure_hosting")
+    category_by_id[item.id] = "infrastructure_hosting"
+    return [
+        RequirementItem(
+            id=domain_id,
+            title="Existing Domain Ownership",
+            description="Client already owns a domain name for the project.",
+            status=RequirementStatus.CONFIRMED,
+            evidence_quote=left_res.matched_quote,
+            evidence_status=EvidenceStatus.VERIFIED,
+        ),
+        RequirementItem(
+            id=item.id,
+            title="Hosting Provider Selection",
+            description="Hosting provider has not yet been selected for the application.",
+            status=RequirementStatus.MISSING,
+            evidence_quote=None,
+            evidence_status=EvidenceStatus.NOT_APPLICABLE,
+            evidence_note="Hosting provider is undecided in the original request; classified as MISSING without a quotation.",
+        ),
+    ]
+
+
+def _is_duplicate_domain_ownership_item(
+    item: RequirementItem,
+    existing_items: Sequence[RequirementItem],
+) -> bool:
+    """Return True if an identical verified CONFIRMED domain-ownership claim was already added."""
+    if (
+        item.status != RequirementStatus.CONFIRMED
+        or item.evidence_status != EvidenceStatus.VERIFIED
+        or not item.evidence_quote
+    ):
+        return False
+    if not _DOMAIN_OWNED_CLAUSE_RE.search(item.evidence_quote) or _HOSTING_UNDECIDED_CLAUSE_RE.search(
+        item.evidence_quote
+    ):
+        return False
+    normalized_quote = re.sub(r"^(?:i|we)\s+", "", _normalize_with_spans(item.evidence_quote)[0])
+    for existing in existing_items:
+        if (
+            existing.status == RequirementStatus.CONFIRMED
+            and existing.evidence_quote
+            and _DOMAIN_OWNED_CLAUSE_RE.search(existing.evidence_quote)
+            and re.sub(r"^(?:i|we)\s+", "", _normalize_with_spans(existing.evidence_quote)[0])
+            == normalized_quote
+        ):
+            return True
+    return False
+
+
 def verify_requirements(
     original_request: str,
     candidates: Sequence[ExtractedRequirementCandidate],
@@ -316,16 +463,42 @@ def verify_requirements(
 
         if candidate.proposed_status == RequirementStatus.CONFIRMED:
             if quote_result.is_verified and quote_result.matched_quote is not None:
-                verified_items.append(
-                    RequirementItem(
-                        id=resolved_id,
-                        title=candidate.title,
-                        description=candidate.description,
-                        status=RequirementStatus.CONFIRMED,
-                        evidence_quote=quote_result.matched_quote,
-                        evidence_status=EvidenceStatus.VERIFIED,
-                    )
+                confirmed_item = RequirementItem(
+                    id=resolved_id,
+                    title=candidate.title,
+                    description=candidate.description,
+                    status=RequirementStatus.CONFIRMED,
+                    evidence_quote=quote_result.matched_quote,
+                    evidence_status=EvidenceStatus.VERIFIED,
                 )
+                split_items = _split_mixed_domain_hosting_item(
+                    original_request,
+                    confirmed_item,
+                    used_ids,
+                    category_by_id,
+                )
+                if split_items is not None:
+                    for split_item in split_items:
+                        if not _is_duplicate_domain_ownership_item(split_item, verified_items):
+                            verified_items.append(split_item)
+                elif OUT_OF_CURRENT_SCOPE_RE.search(
+                    f"{candidate.title} {candidate.description} {quote_result.matched_quote}"
+                ) and _FUTURE_CONSIDERATION_RE.search(
+                    f"{candidate.title} {candidate.description} {quote_result.matched_quote}"
+                ):
+                    verified_items.append(
+                        RequirementItem(
+                            id=resolved_id,
+                            title=candidate.title,
+                            description=candidate.description,
+                            status=RequirementStatus.UNCLEAR,
+                            evidence_quote=quote_result.matched_quote,
+                            evidence_status=EvidenceStatus.VERIFIED,
+                            evidence_note="Future-phase consideration explicitly excluded from the current project scope.",
+                        )
+                    )
+                elif not _is_duplicate_domain_ownership_item(confirmed_item, verified_items):
+                    verified_items.append(confirmed_item)
             else:
                 reason = quote_result.reason or "Supporting quotation could not be verified."
                 warnings.append(
@@ -346,6 +519,13 @@ def verify_requirements(
 
         # proposed_status == RequirementStatus.UNCLEAR
         if quote_result.is_verified and quote_result.matched_quote is not None:
+            out_of_scope_note = (
+                "Future-phase consideration explicitly excluded from the current project scope."
+                if OUT_OF_CURRENT_SCOPE_RE.search(
+                    f"{candidate.title} {candidate.description} {quote_result.matched_quote}"
+                )
+                else None
+            )
             unclear_item = RequirementItem(
                 id=resolved_id,
                 title=candidate.title,
@@ -353,15 +533,23 @@ def verify_requirements(
                 status=RequirementStatus.UNCLEAR,
                 evidence_quote=quote_result.matched_quote,
                 evidence_status=EvidenceStatus.VERIFIED,
+                evidence_note=out_of_scope_note,
             )
-            split_items = _split_mixed_unclear_item(
+            split_items = _split_mixed_domain_hosting_item(
+                original_request,
+                unclear_item,
+                used_ids,
+                category_by_id,
+            ) or _split_mixed_unclear_item(
                 original_request,
                 unclear_item,
                 used_ids,
                 category_by_id,
             )
             if split_items is not None:
-                verified_items.extend(split_items)
+                for split_item in split_items:
+                    if not _is_duplicate_domain_ownership_item(split_item, verified_items):
+                        verified_items.append(split_item)
             else:
                 verified_items.append(unclear_item)
         else:

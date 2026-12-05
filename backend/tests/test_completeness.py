@@ -1133,7 +1133,8 @@ def test_cross_domain_seven_project_regression_matrix() -> None:
             },
             "expect_gaps": {"req-gap-timeline_constraints", "req-gap-users_roles", "req-gap-maintenance_support"},
             "forbid_gaps": {"req-gap-budget", "req-gap-payments", "req-gap-delivery_fulfillment"},
-            "expect_deliverables": {"r1", "r2-confirmed", "r3-confirmed"},
+            # Non-functional initial user capacity stays in confirmed_scope, not deliverables.
+            "expect_deliverables": {"r1", "r2-confirmed"},
         },
     ]
 
@@ -1155,3 +1156,966 @@ def test_cross_domain_seven_project_regression_matrix() -> None:
                 assert gap.status == RequirementStatus.MISSING
                 assert gap.evidence_quote is None
                 assert gap.evidence_status == EvidenceStatus.NOT_APPLICABLE
+
+
+def test_clause_aware_exclusions_preserve_positive_capabilities() -> None:
+    """Explicit negations suppress inapplicable gaps without blocking positively stated capabilities in other clauses."""
+    assert len(COMPLETENESS_DIMENSIONS) == 12
+
+    # 1) Both payments and physical delivery explicitly excluded, plus contradictory LLM MISSING items
+    excluded_req = (
+        "Build an architectural portfolio website. "
+        "The website does not require online payments or physical product delivery."
+    )
+    contradictory_llm_items = [
+        RequirementItem(
+            id="req-1",
+            title="Portfolio Website",
+            description="Showcase architectural portfolio projects.",
+            status=RequirementStatus.CONFIRMED,
+            evidence_quote="architectural portfolio website",
+            evidence_status=EvidenceStatus.VERIFIED,
+        ),
+        RequirementItem(
+            id="req-bad-pay",
+            title="Online Payments",
+            description="Accepted payment methods not specified.",
+            status=RequirementStatus.MISSING,
+            evidence_quote=None,
+            evidence_status=EvidenceStatus.NOT_APPLICABLE,
+        ),
+        RequirementItem(
+            id="req-bad-ship",
+            title="Shipping and Delivery",
+            description="Physical delivery zones missing.",
+            status=RequirementStatus.MISSING,
+            evidence_quote=None,
+            evidence_status=EvidenceStatus.NOT_APPLICABLE,
+        ),
+    ]
+    excluded_outcome = evaluate_completeness(
+        excluded_req,
+        contradictory_llm_items,
+        {"req-1": "functional_scope", "req-bad-pay": "payments", "req-bad-ship": "delivery_fulfillment"},
+    )
+    excluded_ids = {r.id for r in excluded_outcome.requirements}
+    assert "req-bad-pay" not in excluded_ids
+    assert "req-bad-ship" not in excluded_ids
+    assert "req-gap-payments" not in excluded_ids
+    assert "req-gap-delivery_fulfillment" not in excluded_ids
+
+    # 2) Negated delivery in one clause MUST NOT suppress positively requested payments in another clause
+    mixed_req = (
+        "Build a digital design download store. "
+        "The website does not require physical product delivery, but customers should pay online for downloads."
+    )
+    mixed_items = [
+        RequirementItem(
+            id="req-1",
+            title="Online Checkout for Downloads",
+            description="Customers pay online for digital downloads.",
+            status=RequirementStatus.CONFIRMED,
+            evidence_quote="customers should pay online for downloads",
+            evidence_status=EvidenceStatus.VERIFIED,
+        )
+    ]
+    mixed_outcome = evaluate_completeness(
+        mixed_req,
+        mixed_items,
+        {"req-1": "functional_scope"},
+    )
+    mixed_ids = {r.id for r in mixed_outcome.requirements}
+    assert "req-gap-delivery_fulfillment" not in mixed_ids
+    assert "req-gap-payments" in mixed_ids  # payment method/gateway rules still discovered for positive payments
+
+    # 3) Positive delivery + partial shipping restriction still keeps delivery dimension applicable
+    partial_ship_req = (
+        "Build an online chocolate store where customers place physical orders with online payments, "
+        "though no international shipping."
+    )
+    partial_outcome = evaluate_completeness(
+        partial_ship_req,
+        [
+            RequirementItem(
+                id="req-1",
+                title="Chocolate Store Orders",
+                description="Online orders with payments.",
+                status=RequirementStatus.CONFIRMED,
+                evidence_quote="place physical orders with online payments",
+                evidence_status=EvidenceStatus.VERIFIED,
+            )
+        ],
+        {"req-1": "functional_scope"},
+    )
+    partial_ids = {r.id for r in partial_outcome.requirements}
+    assert "req-gap-payments" in partial_ids
+    assert "req-gap-delivery_fulfillment" in partial_ids
+
+
+def test_portfolio_website_end_to_end_five_findings() -> None:
+    """Full portfolio workflow enforces exclusions, splits domain vs hosting, protects owner-only admin, and avoids out-of-scope questions."""
+    settings = Settings(_env_file=None, gemini_api_key="dummy-key", gemini_model="gemini-3.5-flash")
+    raw_request = (
+        "I need a personal portfolio website to showcase my photography projects, bio, and client testimonials, "
+        "with a contact form for inquiries. The website does not require online payments or physical product delivery. "
+        "I already own a domain name, but I have not selected a hosting provider yet. "
+        "We may consider adding Google Analytics in a future phase, but it is not part of the current scope. "
+        "The admin area should be accessible only to me."
+    )
+    gemini_payload = {
+        "requirements": [
+            {
+                "id": "r1",
+                "title": "Photography Portfolio Showcase and Contact Form",
+                "description": "Showcase projects, bio, testimonials, and inquiry form.",
+                "proposed_status": "CONFIRMED",
+                "evidence_quote": "personal portfolio website to showcase my photography projects, bio, and client testimonials, with a contact form for inquiries",
+                "category": "functional_scope",
+            },
+            {
+                "id": "r2",
+                "title": "Domain Ownership and Hosting Selection",
+                "description": "Client owns domain name but hosting provider is undecided.",
+                "proposed_status": "CONFIRMED",
+                "evidence_quote": "I already own a domain name, but I have not selected a hosting provider yet",
+                "category": "infrastructure_hosting",
+            },
+            {
+                "id": "r3",
+                "title": "Future Google Analytics Consideration",
+                "description": "Google Analytics may be added later; not part of current scope.",
+                "proposed_status": "CONFIRMED",
+                "evidence_quote": "We may consider adding Google Analytics in a future phase, but it is not part of the current scope.",
+                "category": "integrations",
+            },
+            {
+                "id": "r4",
+                "title": "Owner-Only Admin Area",
+                "description": "Admin area restricted to the portfolio owner.",
+                "proposed_status": "CONFIRMED",
+                "evidence_quote": "The admin area should be accessible only to me.",
+                "category": "users_roles",
+            },
+            {
+                "id": "r5",
+                "title": "Online Payment Gateway",
+                "description": "Payment methods missing.",
+                "proposed_status": "MISSING",
+                "evidence_quote": None,
+                "category": "payments",
+            },
+        ],
+        "clarification_questions": [
+            {
+                "id": "q-ga",
+                "question": "Should Google Analytics be added in this release?",
+                "target_item_id": "r3",
+                "rationale": "Clarify analytics.",
+            }
+        ],
+    }
+
+    result = asyncio.run(
+        analyze_client_request(
+            AnalysisRequest(client_request=raw_request),
+            settings,
+            extractor=_make_extractor(gemini_payload),
+        )
+    )
+
+    assert len(COMPLETENESS_DIMENSIONS) == 12
+    assert result.original_request == raw_request
+
+    by_id = {r.id: r for r in result.requirements}
+    # Payments & physical delivery excluded cleanly
+    assert "r5" not in by_id
+    assert "req-gap-payments" not in by_id
+    assert "req-gap-delivery_fulfillment" not in by_id
+
+    # Domain confirmed (not deliverable); hosting MISSING without quote and gets question
+    assert by_id["r2-domain"].status == RequirementStatus.CONFIRMED
+    assert by_id["r2-domain"].evidence_status == EvidenceStatus.VERIFIED
+    assert by_id["r2-domain"].evidence_quote == "I already own a domain name"
+
+    assert by_id["r2"].status == RequirementStatus.MISSING
+    assert by_id["r2"].evidence_quote is None
+    assert by_id["r2"].evidence_status == EvidenceStatus.NOT_APPLICABLE
+
+    # Future Google Analytics preserved as UNCLEAR with VERIFIED quote, not deliverable, no question
+    assert by_id["r3"].status == RequirementStatus.UNCLEAR
+    assert by_id["r3"].evidence_status == EvidenceStatus.VERIFIED
+    assert "r3" not in {d.source_requirement_id for d in result.project_brief.deliverables}
+    assert "r2-domain" not in {d.source_requirement_id for d in result.project_brief.deliverables}
+    assert "r1" in {d.source_requirement_id for d in result.project_brief.deliverables}
+
+    # Single-owner admin satisfies users_roles while keeping security_privacy discoverable
+    assert "req-gap-users_roles" not in by_id
+    assert "req-gap-security_privacy" in by_id
+
+    question_targets = {q.target_item_id for q in result.clarification_questions}
+    assert "r2" in question_targets
+    assert "req-gap-security_privacy" in question_targets
+    assert "r3" not in question_targets
+    assert all(
+        "payment" not in q.question.lower() and "shipping" not in q.question.lower() and "analytics" not in q.question.lower()
+        for q in result.clarification_questions
+    )
+
+
+def test_ambiguous_future_phase_notifications_still_generates_question() -> None:
+    """Ambiguous future-phase integration requests without explicit scope exclusion still prompt clarification."""
+    settings = Settings(_env_file=None, gemini_api_key="dummy-key", gemini_model="gemini-3.5-flash")
+    raw_request = (
+        "Build an interior design studio website showcasing past projects and client testimonials. "
+        "We may add WhatsApp notifications in a future phase."
+    )
+    payload = {
+        "requirements": [
+            {
+                "id": "r1",
+                "title": "Design Portfolio Website",
+                "description": "Showcase projects and testimonials.",
+                "proposed_status": "CONFIRMED",
+                "evidence_quote": "interior design studio website showcasing past projects and client testimonials",
+                "category": "functional_scope",
+            },
+            {
+                "id": "r2",
+                "title": "Future WhatsApp Notifications",
+                "description": "Tentative future notification integration.",
+                "proposed_status": "UNCLEAR",
+                "evidence_quote": "We may add WhatsApp notifications in a future phase.",
+                "category": "integrations",
+            },
+        ],
+        "clarification_questions": [],
+    }
+
+    result = asyncio.run(
+        analyze_client_request(
+            AnalysisRequest(client_request=raw_request),
+            settings,
+            extractor=_make_extractor(payload),
+        )
+    )
+    assert any(q.target_item_id == "r2" for q in result.clarification_questions)
+
+
+def test_generic_negations_and_anaphoric_exclusions_preserve_positive_capabilities() -> None:
+    """Bug 1 & Bug 2 regression: general negations and trailing scope exclusions never drop earlier positive clauses."""
+    from app.services.completeness import _is_delivery_applicable, _is_payments_applicable
+
+    # Bug 1: General UI/complexity/admin negations without commas do not strip positive payments/delivery
+    simple_shop = "I don't want anything complicated for my online chocolate shop with cart and UPI payments."
+    assert _is_payments_applicable(simple_shop, []) is True
+    assert _is_delivery_applicable(simple_shop, []) is True
+
+    app_needs_payments = "The app doesn't have an admin panel yet and needs Stripe payments and order delivery."
+    assert _is_payments_applicable(app_needs_payments, []) is True
+    assert _is_delivery_applicable(app_needs_payments, []) is True
+
+    # Bug 2: Unrelated earlier positive clause survives anaphoric current-scope exclusion
+    mixed_future = (
+        "We need Stripe payments now and may add Google Analytics in a future phase, "
+        "but it is not part of the current scope."
+    )
+    assert _is_payments_applicable(mixed_future, []) is True
+    assert _is_delivery_applicable(mixed_future, []) is False
+
+    # Mixed positive/negative pairs in both directions
+    pos_pay_neg_del = "The website does not require physical delivery, but customers should pay online via UPI."
+    assert _is_payments_applicable(pos_pay_neg_del, []) is True
+    assert _is_delivery_applicable(pos_pay_neg_del, []) is False
+
+    neg_pay_pos_del = "We do not require online payments, however we need physical product shipping."
+    assert _is_payments_applicable(neg_pay_pos_del, []) is False
+    assert _is_delivery_applicable(neg_pay_pos_del, []) is True
+    neg_pay_outcome = evaluate_completeness(
+        neg_pay_pos_del,
+        [
+            RequirementItem(
+                id="r1",
+                title="Physical Product Shipping",
+                description="Ship products physically.",
+                status=RequirementStatus.CONFIRMED,
+                evidence_quote="physical product shipping",
+                evidence_status=EvidenceStatus.VERIFIED,
+            )
+        ],
+        {"r1": "delivery_fulfillment"},
+    )
+    assert "req-gap-payments" not in {r.id for r in neg_pay_outcome.requirements}
+    assert "req-gap-delivery_fulfillment" in {r.id for r in neg_pay_outcome.requirements}
+
+
+def test_only_explicitly_excluded_missing_items_pruned_and_valid_findings_retained() -> None:
+    """Bug 3 regression: valid Missing integrations/design/security findings are preserved when not excluded."""
+    req = "Build a personal portfolio website where clients can message me to book design consultations."
+    items = [
+        RequirementItem(
+            id="r1",
+            title="Portfolio Website",
+            description="Portfolio with booking messages.",
+            status=RequirementStatus.CONFIRMED,
+            evidence_quote="personal portfolio website",
+            evidence_status=EvidenceStatus.VERIFIED,
+        ),
+        RequirementItem(
+            id="r-int",
+            title="Notification Email Service",
+            description="Email provider for consultation inquiries.",
+            status=RequirementStatus.MISSING,
+            evidence_quote=None,
+            evidence_status=EvidenceStatus.NOT_APPLICABLE,
+        ),
+        RequirementItem(
+            id="r-ux",
+            title="Portfolio Visual Style",
+            description="No visual style guidelines stated.",
+            status=RequirementStatus.MISSING,
+            evidence_quote=None,
+            evidence_status=EvidenceStatus.NOT_APPLICABLE,
+        ),
+        RequirementItem(
+            id="r-sec",
+            title="Client Privacy Compliance",
+            description="Privacy rules for consultation messages missing.",
+            status=RequirementStatus.MISSING,
+            evidence_quote=None,
+            evidence_status=EvidenceStatus.NOT_APPLICABLE,
+        ),
+    ]
+    outcome = evaluate_completeness(
+        req,
+        items,
+        {"r1": "functional_scope", "r-int": "integrations", "r-ux": "design_ux", "r-sec": "security_privacy"},
+    )
+    ids = {r.id for r in outcome.requirements}
+    assert {"r-int", "r-ux", "r-sec"}.issubset(ids)
+
+
+def test_single_owner_portfolio_admin_wording_variations() -> None:
+    """Single-owner admin phrasings satisfy users_roles while keeping security_privacy discoverable."""
+    variations = [
+        "Build a portfolio site to showcase my photography. Only I should log into the admin panel.",
+        "Build a personal portfolio website with a contact form. I manage content through the admin dashboard alone.",
+    ]
+    for raw_request in variations:
+        outcome = evaluate_completeness(
+            raw_request,
+            [
+                RequirementItem(
+                    id="r1",
+                    title="Portfolio Showcase",
+                    description="Personal portfolio website.",
+                    status=RequirementStatus.CONFIRMED,
+                    evidence_quote="portfolio",
+                    evidence_status=EvidenceStatus.VERIFIED,
+                )
+            ],
+            {"r1": "functional_scope"},
+        )
+        gap_ids = {r.id for r in outcome.requirements if r.id.startswith("req-gap-")}
+        assert "req-gap-users_roles" not in gap_ids
+        assert "req-gap-security_privacy" in gap_ids
+
+
+def test_cross_domain_ecom_out_of_scope_analytics_still_discovers_integrations() -> None:
+    """Finding A: out-of-current-scope Google Analytics must not suppress Phase 1 integration discovery."""
+    settings = Settings(_env_file=None, gemini_api_key="dummy-key", gemini_model="gemini-3.5-flash")
+    raw_request = (
+        "Build an e-commerce store with Razorpay payments and shipping. "
+        "Google Analytics may be added in a future phase, but it is not part of the current scope."
+    )
+    payload = {
+        "requirements": [
+            {
+                "id": "r1",
+                "title": "E-Commerce Storefront",
+                "description": "Online store with shipping.",
+                "proposed_status": "CONFIRMED",
+                "evidence_quote": "e-commerce store with Razorpay payments and shipping",
+                "category": "functional_scope",
+            },
+            {
+                "id": "r2",
+                "title": "Razorpay Payment Gateway",
+                "description": "Accept Razorpay payments.",
+                "proposed_status": "CONFIRMED",
+                "evidence_quote": "Razorpay payments",
+                "category": "payments",
+            },
+            {
+                "id": "r3",
+                "title": "Google Analytics (Future Phase)",
+                "description": "Optional future analytics outside current scope.",
+                "proposed_status": "UNCLEAR",
+                "evidence_quote": "Google Analytics may be added in a future phase, but it is not part of the current scope.",
+                "category": "integrations",
+            },
+        ],
+        "clarification_questions": [
+            {
+                "id": "q-ga",
+                "question": "Should Google Analytics be added now?",
+                "target_item_id": "r3",
+                "rationale": "Clarify analytics.",
+            }
+        ],
+    }
+
+    result = asyncio.run(
+        analyze_client_request(
+            AnalysisRequest(client_request=raw_request),
+            settings,
+            extractor=_make_extractor(payload),
+        )
+    )
+    req_ids = {r.id for r in result.requirements}
+    assert "req-gap-integrations" in req_ids
+    q_targets = {q.target_item_id for q in result.clarification_questions}
+    assert "req-gap-integrations" in q_targets
+    assert "r3" not in q_targets
+    assert "r3" not in {d.source_requirement_id for d in result.project_brief.deliverables}
+
+
+def test_portfolio_with_contact_form_and_deferred_analytics_keeps_valid_missing_integrations() -> None:
+    """Finding B: excluding Google Analytics must not prune unrelated Missing integrations like Contact Form Email Provider."""
+    settings = Settings(_env_file=None, gemini_api_key="dummy-key", gemini_model="gemini-3.5-flash")
+    raw_request = (
+        "Build a personal portfolio website with a contact form. "
+        "We may consider adding Google Analytics in a future phase, but it is not part of the current scope."
+    )
+    payload = {
+        "requirements": [
+            {
+                "id": "r1",
+                "title": "Portfolio with Contact Form",
+                "description": "Showcase work and provide a contact form.",
+                "proposed_status": "CONFIRMED",
+                "evidence_quote": "personal portfolio website with a contact form",
+                "category": "functional_scope",
+            },
+            {
+                "id": "r-email",
+                "title": "Contact Form Email Provider",
+                "description": "Email delivery provider for contact form submissions is unspecified.",
+                "proposed_status": "MISSING",
+                "evidence_quote": None,
+                "category": "integrations",
+            },
+            {
+                "id": "r-bad-ga",
+                "title": "Google Analytics Integration",
+                "description": "Analytics provider missing.",
+                "proposed_status": "MISSING",
+                "evidence_quote": None,
+                "category": "integrations",
+            },
+            {
+                "id": "r-ux",
+                "title": "Brand Color Palette",
+                "description": "No color palette or guidelines provided.",
+                "proposed_status": "MISSING",
+                "evidence_quote": None,
+                "category": "design_ux",
+            },
+            {
+                "id": "r-sec",
+                "title": "Contact Form Spam & Privacy Protection",
+                "description": "Data handling policy for inquiries not specified.",
+                "proposed_status": "MISSING",
+                "evidence_quote": None,
+                "category": "security_privacy",
+            },
+        ],
+        "clarification_questions": [],
+    }
+
+    result = asyncio.run(
+        analyze_client_request(
+            AnalysisRequest(client_request=raw_request),
+            settings,
+            extractor=_make_extractor(payload),
+        )
+    )
+    req_ids = {r.id for r in result.requirements}
+    assert {"r-email", "r-ux", "r-sec"}.issubset(req_ids)
+    assert "r-bad-ga" not in req_ids
+    q_targets = {q.target_item_id for q in result.clarification_questions}
+    assert "r-email" in q_targets
+
+
+def test_compound_exclusions_em_dash_and_chocolate_photography_boundaries() -> None:
+    """Finding C & Finding E regression tests covering Oxford commas, em dashes, brochure negations, and portfolio photography."""
+    from app.services.completeness import _is_delivery_applicable, _is_payments_applicable
+
+    # C1: Oxford comma + adjacent capability nouns ('courier delivery')
+    c1 = "We do not require online payments, physical shipping, or courier delivery."
+    assert _is_payments_applicable(c1, []) is False
+    assert _is_delivery_applicable(c1, []) is False
+
+    # C2: Em-dash deferred clause preserves earlier Stripe payment requirement
+    c2 = "We need Stripe payments now \u2014 Google Analytics may be added later, though it is not part of the current scope."
+    assert _is_payments_applicable(c2, []) is True
+    assert _is_delivery_applicable(c2, []) is False
+
+    # C3: Brochure site excluding e-commerce and checkout
+    c3 = "No e-commerce or checkout needed for this brochure site."
+    assert _is_payments_applicable(c3, []) is False
+    assert _is_delivery_applicable(c3, []) is False
+
+    # C4: Mixed negative payment and positive physical delivery in same sentence
+    c4 = "The website does not require online payments, and physical delivery is included."
+    assert _is_payments_applicable(c4, []) is False
+    assert _is_delivery_applicable(c4, []) is True
+
+    # E1: Portfolio for chocolate photography does not trigger physical delivery
+    photo_req = "Build a portfolio site for chocolate photography and client testimonials."
+    assert _is_delivery_applicable(photo_req, []) is False
+    photo_outcome = evaluate_completeness(
+        photo_req,
+        [
+            RequirementItem(
+                id="r1",
+                title="Chocolate Photography Portfolio",
+                description="Showcase chocolate photography and client testimonials.",
+                status=RequirementStatus.CONFIRMED,
+                evidence_quote="portfolio site for chocolate photography",
+                evidence_status=EvidenceStatus.VERIFIED,
+            )
+        ],
+        {"r1": "functional_scope"},
+    )
+    assert "req-gap-delivery_fulfillment" not in {r.id for r in photo_outcome.requirements}
+    assert "req-gap-payments" not in {r.id for r in photo_outcome.requirements}
+
+    # E2: Real food commerce with chocolates still triggers physical delivery
+    shop_req = "Build an online store to sell handmade chocolates with cart and order placement."
+    assert _is_delivery_applicable(shop_req, []) is True
+    assert _is_payments_applicable(shop_req, []) is True
+
+
+def test_hosting_indecision_expressions_and_sole_admin_variations() -> None:
+    """Finding F: hosting advice/recommendations/no-idea expressions and explicit sole-admin variants."""
+    for hosting_text in (
+        "Build a company website. I have no idea where to host it.",
+        "Build a company website. I am open to hosting recommendations.",
+        "Build a company website. I need advice on hosting.",
+    ):
+        outcome = evaluate_completeness(
+            hosting_text,
+            [
+                RequirementItem(
+                    id="r1",
+                    title="Company Website",
+                    description="Web presence.",
+                    status=RequirementStatus.CONFIRMED,
+                    evidence_quote="company website",
+                    evidence_status=EvidenceStatus.VERIFIED,
+                )
+            ],
+            {"r1": "functional_scope"},
+        )
+        assert "req-gap-infrastructure_hosting" in {r.id for r in outcome.requirements}
+
+    # Additional sole-admin portfolio variation
+    sole_req = "Build a personal portfolio website. I am the sole administrator of the admin panel."
+    sole_outcome = evaluate_completeness(
+        sole_req,
+        [
+            RequirementItem(
+                id="r1",
+                title="Portfolio Website",
+                description="Personal portfolio.",
+                status=RequirementStatus.CONFIRMED,
+                evidence_quote="personal portfolio website",
+                evidence_status=EvidenceStatus.VERIFIED,
+            )
+        ],
+        {"r1": "functional_scope"},
+    )
+    sole_gaps = {r.id for r in sole_outcome.requirements if r.id.startswith("req-gap-")}
+    assert "req-gap-users_roles" not in sole_gaps
+    assert "req-gap-security_privacy" in sole_gaps
+
+
+def test_delivery_exclusions_and_ecommerce_courier_facet_policy() -> None:
+    """Findings A & E: storefront/customer shipping negations stay excluded and 2+ delivery facets avoid courier noise unless undecided."""
+    from app.services.completeness import _is_delivery_applicable, _is_payments_applicable
+
+    for text in (
+        "We do not need a web storefront or physical product shipping.",
+        "There is no customer shipping.",
+        "No public storefront or courier delivery is required.",
+        "We need a mobile dog-walking app and do not need physical product shipping.",
+    ):
+        assert _is_delivery_applicable(text, []) is False, f"Unexpected delivery trigger on: {text}"
+        assert _is_payments_applicable(text, []) is False
+
+    # Coverage + delivery-fee policy satisfies delivery without adding an automatic courier question
+    ecom_req = (
+        "We want an e-commerce store where customers browse products, add to cart, and pay via UPI. "
+        "We ship nationwide for orders under ₹999 with a ₹60 shipping fee."
+    )
+    covered_out = evaluate_completeness(
+        ecom_req,
+        [
+            RequirementItem(
+                id="r1",
+                title="E-Commerce Shipping Rules",
+                description="Ship nationwide with ₹60 fee.",
+                status=RequirementStatus.CONFIRMED,
+                evidence_quote="ship nationwide for orders under ₹999 with a ₹60 shipping fee",
+                evidence_status=EvidenceStatus.VERIFIED,
+            )
+        ],
+        {"r1": "delivery_fulfillment"},
+    )
+    assert "req-gap-delivery_fulfillment" not in {r.id for r in covered_out.requirements}
+
+    # Explicit courier partner indecision STILL triggers clarification even when zones & fees exist
+    undecided_courier_req = (
+        f"{ecom_req} We haven't decided on a courier partner yet."
+    )
+    undecided_out = evaluate_completeness(
+        undecided_courier_req,
+        [
+            RequirementItem(
+                id="r1",
+                title="E-Commerce Shipping Rules",
+                description="Ship nationwide with ₹60 fee.",
+                status=RequirementStatus.CONFIRMED,
+                evidence_quote="ship nationwide for orders under ₹999 with a ₹60 shipping fee",
+                evidence_status=EvidenceStatus.VERIFIED,
+            )
+        ],
+        {"r1": "delivery_fulfillment"},
+    )
+    assert "req-gap-delivery_fulfillment" in {r.id for r in undecided_out.requirements}
+
+
+def test_live_scenario_4_mobile_app_end_to_end_pipeline() -> None:
+    """Reproduce live Scenario 4: dog-walking mobile app must not emit delivery, roles, or integration false positives."""
+    settings = Settings(_env_file=None, gemini_api_key="dummy-key", gemini_model="gemini-3.5-flash")
+    raw_request = (
+        "We want a cross-platform mobile app for iOS and Android where pet owners book local dog-walking visits, "
+        "pay online via Apple Pay or cards, and chat with walkers in real time. "
+        "Walkers need an app mode to accept bookings and share live GPS walks. "
+        "Push notifications via Firebase are required for booking reminders. "
+        "We do not need a web storefront or physical product shipping. "
+        "Our budget is five lakh rupees, launch target is within 60 days, and we need advice on backend hosting."
+    )
+    payload = {
+        "requirements": [
+            {
+                "id": "REQ-1",
+                "title": "Cross-Platform Mobile App",
+                "description": "Mobile app for iOS and Android.",
+                "proposed_status": "CONFIRMED",
+                "evidence_quote": "cross-platform mobile app for iOS and Android",
+                "category": "functional_scope",
+            },
+            {
+                "id": "REQ-2",
+                "title": "Pet Owner Bookings",
+                "description": "Pet owners book local dog-walking visits.",
+                "proposed_status": "CONFIRMED",
+                "evidence_quote": "pet owners book local dog-walking visits",
+                "category": "functional_scope",
+            },
+            {
+                "id": "REQ-3",
+                "title": "Online Payments",
+                "description": "Pay via Apple Pay or cards.",
+                "proposed_status": "CONFIRMED",
+                "evidence_quote": "pay online via Apple Pay or cards",
+                "category": "payments",
+            },
+            {
+                "id": "REQ-5",
+                "title": "Walker Mode and Live GPS",
+                "description": "Walkers need an app mode to accept bookings and share live GPS walks.",
+                "proposed_status": "CONFIRMED",
+                "evidence_quote": "Walkers need an app mode to accept bookings and share live GPS walks",
+                "category": "functional_scope",
+            },
+            {
+                "id": "REQ-6",
+                "title": "Firebase Push Notifications",
+                "description": "Push notifications via Firebase for booking reminders.",
+                "proposed_status": "CONFIRMED",
+                "evidence_quote": "Push notifications via Firebase are required for booking reminders",
+                "category": "integrations",
+            },
+            {
+                "id": "REQ-7",
+                "title": "Budget",
+                "description": "Five lakh rupees.",
+                "proposed_status": "CONFIRMED",
+                "evidence_quote": "budget is five lakh rupees",
+                "category": "budget",
+            },
+            {
+                "id": "REQ-8",
+                "title": "Launch Timeline",
+                "description": "Within 60 days.",
+                "proposed_status": "CONFIRMED",
+                "evidence_quote": "launch target is within 60 days",
+                "category": "timeline_constraints",
+            },
+        ],
+        "clarification_questions": [],
+    }
+    result = asyncio.run(
+        analyze_client_request(
+            AnalysisRequest(client_request=raw_request),
+            settings,
+            extractor=_make_extractor(payload),
+        )
+    )
+    assert result.original_request == raw_request
+    req_ids = {r.id for r in result.requirements}
+    assert "req-gap-delivery_fulfillment" not in req_ids
+    assert "req-gap-users_roles" not in req_ids
+    assert "req-gap-integrations" not in req_ids
+    assert "req-gap-infrastructure_hosting" in req_ids
+    assert "req-gap-security_privacy" in req_ids
+
+
+def test_live_scenario_5_food_delivery_end_to_end_pipeline() -> None:
+    """Reproduce live Scenario 5: customers + kitchen partners + delivery riders and WhatsApp order confirmations satisfy coverage."""
+    settings = Settings(_env_file=None, gemini_api_key="dummy-key", gemini_model="gemini-3.5-flash")
+    raw_request = (
+        "We are building a neighborhood food delivery app where customers order meals from local tiffin kitchens, "
+        "track rider status, and pay via UPI or cash on delivery. "
+        "Kitchen partners need a portal to update daily menus, and delivery riders need an assignment view. "
+        "We also require WhatsApp order confirmations for customers and delivery zones within a 5 km radius, "
+        "with a ₹30 delivery charge. Budget is flexible right now and we have no idea where to host it."
+    )
+    payload = {
+        "requirements": [
+            {
+                "id": "REQ-001",
+                "title": "Customer Meal Ordering and Payments",
+                "description": "Customers order meals, track riders, and pay via UPI or cash on delivery.",
+                "proposed_status": "CONFIRMED",
+                "evidence_quote": "customers order meals from local tiffin kitchens, track rider status, and pay via UPI or cash on delivery",
+                "category": "functional_scope",
+            },
+            {
+                "id": "REQ-002",
+                "title": "Kitchen Partner Portal",
+                "description": "Kitchen partners portal to update daily menus.",
+                "proposed_status": "CONFIRMED",
+                "evidence_quote": "Kitchen partners need a portal to update daily menus",
+                "category": "functional_scope",
+            },
+            {
+                "id": "REQ-003",
+                "title": "Delivery Rider Assignment View",
+                "description": "Delivery riders need an assignment view.",
+                "proposed_status": "CONFIRMED",
+                "evidence_quote": "delivery riders need an assignment view",
+                "category": "functional_scope",
+            },
+            {
+                "id": "REQ-004",
+                "title": "WhatsApp Order Confirmations",
+                "description": "WhatsApp order confirmations for customers.",
+                "proposed_status": "CONFIRMED",
+                "evidence_quote": "WhatsApp order confirmations for customers",
+                "category": "integrations",
+            },
+            {
+                "id": "REQ-005",
+                "title": "Delivery Zones and Fees",
+                "description": "5 km radius with ₹30 delivery charge.",
+                "proposed_status": "CONFIRMED",
+                "evidence_quote": "delivery zones within a 5 km radius, with a ₹30 delivery charge",
+                "category": "delivery_fulfillment",
+            },
+            {
+                "id": "REQ-006",
+                "title": "Flexible Budget",
+                "description": "Budget is flexible.",
+                "proposed_status": "UNCLEAR",
+                "evidence_quote": "Budget is flexible right now",
+                "category": "budget",
+            },
+        ],
+        "clarification_questions": [],
+    }
+    result = asyncio.run(
+        analyze_client_request(
+            AnalysisRequest(client_request=raw_request),
+            settings,
+            extractor=_make_extractor(payload),
+        )
+    )
+    req_ids = {r.id for r in result.requirements}
+    assert "req-gap-users_roles" not in req_ids
+    assert "req-gap-integrations" not in req_ids
+    assert "req-gap-security_privacy" in req_ids
+    assert "req-gap-infrastructure_hosting" in req_ids
+    assert "req-gap-timeline_constraints" in req_ids
+
+
+def test_live_scenario_6_enterprise_erp_end_to_end_pipeline() -> None:
+    """Reproduce live Scenario 6: internal ERP suppresses customer shipping and B2C role prompts and excludes existing infra from deliverables."""
+    settings = Settings(_env_file=None, gemini_api_key="dummy-key", gemini_model="gemini-3.5-flash")
+    raw_request = (
+        "We need an internal enterprise ERP portal for our manufacturing company to manage raw-material procurement, "
+        "warehouse stock transfers, and purchase approvals across warehouse clerks, finance managers, and system admins. "
+        "The system runs strictly on our internal Azure Kubernetes infrastructure, requires SSO with 2FA, "
+        "and must sync nightly with our existing SAP accounting API. "
+        "There is no public storefront, no online payments, and no customer shipping. "
+        "Budget is fixed at $40,000, and our target go-live is Q3 2026."
+    )
+    payload = {
+        "requirements": [
+            {
+                "id": "REQ-001",
+                "title": "Internal Enterprise ERP Portal",
+                "description": "Manage procurement, stock transfers, and purchase approvals.",
+                "proposed_status": "CONFIRMED",
+                "evidence_quote": "internal enterprise ERP portal for our manufacturing company to manage raw-material procurement, warehouse stock transfers, and purchase approvals",
+                "category": "functional_scope",
+            },
+            {
+                "id": "REQ-002",
+                "title": "Operational Roles",
+                "description": "Warehouse clerks, finance managers, and system admins.",
+                "proposed_status": "CONFIRMED",
+                "evidence_quote": "across warehouse clerks, finance managers, and system admins.",
+                "category": "users_roles",
+            },
+            {
+                "id": "REQ-003",
+                "title": "Hosting Environment",
+                "description": "Runs strictly on internal Azure Kubernetes infrastructure.",
+                "proposed_status": "CONFIRMED",
+                "evidence_quote": "runs strictly on our internal Azure Kubernetes infrastructure",
+                "category": "infrastructure_hosting",
+            },
+            {
+                "id": "REQ-004",
+                "title": "Authentication & Security",
+                "description": "SSO with 2FA.",
+                "proposed_status": "CONFIRMED",
+                "evidence_quote": "requires SSO with 2FA",
+                "category": "security_privacy",
+            },
+            {
+                "id": "REQ-005",
+                "title": "SAP Accounting API Sync",
+                "description": "Nightly sync with SAP accounting API.",
+                "proposed_status": "CONFIRMED",
+                "evidence_quote": "must sync nightly with our existing SAP accounting API.",
+                "category": "integrations",
+            },
+            {
+                "id": "REQ-006",
+                "title": "Fixed Budget",
+                "description": "Fixed at $40,000.",
+                "proposed_status": "CONFIRMED",
+                "evidence_quote": "Budget is fixed at $40,000",
+                "category": "budget",
+            },
+            {
+                "id": "REQ-007",
+                "title": "Target Go-Live",
+                "description": "Q3 2026.",
+                "proposed_status": "CONFIRMED",
+                "evidence_quote": "our target go-live is Q3 2026.",
+                "category": "timeline_constraints",
+            },
+        ],
+        "clarification_questions": [],
+    }
+    result = asyncio.run(
+        analyze_client_request(
+            AnalysisRequest(client_request=raw_request),
+            settings,
+            extractor=_make_extractor(payload),
+        )
+    )
+    req_ids = {r.id for r in result.requirements}
+    assert "req-gap-delivery_fulfillment" not in req_ids
+    assert "req-gap-payments" not in req_ids
+    assert "req-gap-users_roles" not in req_ids
+    deliverable_sources = {d.source_requirement_id for d in result.project_brief.deliverables}
+    assert "REQ-003" not in deliverable_sources  # existing internal Azure infra constraint
+    assert {"REQ-001", "REQ-002", "REQ-004", "REQ-005"}.issubset(deliverable_sources)
+    assert any("Hosting Environment" in cs for cs in result.project_brief.confirmed_scope)
+
+
+def test_role_and_integration_guardrails_retain_questions_when_genuinely_unclear() -> None:
+    """Findings B & C negative tests: arbitrary nouns, unclear permissions, generic notifications, and partial integrations retain questions."""
+    # Arbitrary nouns do not satisfy roles
+    arbitrary_nouns = evaluate_completeness(
+        "Build a dashboard tracking coffee sales and shipping boxes for retail stores.",
+        [
+            RequirementItem(
+                id="r1",
+                title="Sales Dashboard",
+                description="Track coffee sales.",
+                status=RequirementStatus.CONFIRMED,
+                evidence_quote="dashboard tracking coffee sales",
+                evidence_status=EvidenceStatus.VERIFIED,
+            )
+        ],
+        {"r1": "functional_scope"},
+    )
+    assert "req-gap-users_roles" in {r.id for r in arbitrary_nouns.requirements}
+
+    # Explicit role groups still keep users_roles gap when permissions/account rules remain undecided
+    unclear_perms = evaluate_completeness(
+        "Build an ERP portal for warehouse clerks and finance managers approve requests, though permission levels are not decided yet.",
+        [
+            RequirementItem(
+                id="r1",
+                title="ERP Portal",
+                description="Warehouse clerks and finance managers.",
+                status=RequirementStatus.CONFIRMED,
+                evidence_quote="warehouse clerks and finance managers",
+                evidence_status=EvidenceStatus.VERIFIED,
+            )
+        ],
+        {"r1": "functional_scope"},
+    )
+    assert "req-gap-users_roles" in {r.id for r in unclear_perms.requirements}
+
+    # WhatsApp order confirmations + tentative later integration still keeps integration question open
+    partial_int = evaluate_completeness(
+        "Build a food delivery app with WhatsApp order confirmations, and we may add ERP sync later.",
+        [
+            RequirementItem(
+                id="r1",
+                title="WhatsApp Order Confirmations",
+                description="WhatsApp confirmations.",
+                status=RequirementStatus.CONFIRMED,
+                evidence_quote="WhatsApp order confirmations",
+                evidence_status=EvidenceStatus.VERIFIED,
+            )
+        ],
+        {"r1": "integrations"},
+    )
+    assert "req-gap-integrations" in {r.id for r in partial_int.requirements}
+
+    # Generic notifications without a named service still ask for integration provider
+    generic_notif = evaluate_completeness(
+        "Build a booking app that sends push notifications for appointments.",
+        [
+            RequirementItem(
+                id="r1",
+                title="Appointment Notifications",
+                description="Push notifications for appointments.",
+                status=RequirementStatus.CONFIRMED,
+                evidence_quote="push notifications for appointments",
+                evidence_status=EvidenceStatus.VERIFIED,
+            )
+        ],
+        {"r1": "functional_scope"},
+    )
+    assert "req-gap-integrations" in {r.id for r in generic_notif.requirements}

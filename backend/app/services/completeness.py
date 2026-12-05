@@ -5,13 +5,15 @@ from dataclasses import dataclass, field
 import re
 
 from app.schemas.brief import EvidenceStatus, RequirementItem, RequirementStatus
+from app.services.evidence_verifier import OUT_OF_CURRENT_SCOPE_RE
 
 # --- Domain & Context Applicability Patterns ---
 
 _COMMERCE_PAYMENT_TRIGGER_RE = re.compile(
     r"\b("
     r"e-?commerce|online\s+(?:store|shop)|shopify|woocommerce|checkout|"
-    r"shopping\s+cart|add\s+to\s+cart|payment|payments|"
+    r"shopping\s+cart|add\s+to\s+cart|payment|payments|pay\s+online|"
+    r"stripe|razorpay|paypal|payu|cashfree|upi|cash\s+on\s+delivery|"
     r"paid\s+(?:booking|consultation|plan|appointment)|"
     r"subscriptions?|recurring\s+billing|billing|invoice|invoicing|pricing\s+plan|"
     r"food\s+delivery|meal\s+ordering|restaurant\s+marketplace|order\s+(?:food|meals?)|"
@@ -124,7 +126,8 @@ _VAGUE_BUDGET_RE = re.compile(
 _INDECISION_OR_DEFERRAL_RE = re.compile(
     r"\b("
     r"flexible|negotiable|undecided|tbd|to\s+be\s+(?:decided|determined|confirmed|finalized)"
-    r"|not\s+(?:sure|decided|finalized|fixed)|haven'?t\s+decided|has\s+not\s+been\s+decided"
+    r"|not\s+(?:sure|decided|finalized|fixed)|not\s+(?:yet\s+)?(?:selected|chosen|picked)"
+    r"|haven'?t\s+(?:decided|selected|chosen|picked)|have\s+not\s+(?:decided|selected|chosen|picked|finalized)|has\s+not\s+been\s+decided"
     r"|no\s+idea|open\s+to|pending|later(?:\s+on)?|phase\s*2|future\s+phase|eventually"
     r"|down\s+the\s+line|maybe|might|could|asap|as\s+soon\s+as\s+possible|soon|no\s+rush"
     r")\b",
@@ -160,8 +163,8 @@ _CONCRETE_HOSTING_RE = re.compile(
 
 _HOSTING_INDECISION_RE = re.compile(
     r"(?:"
-    r"\b(?:not\s+sure|haven'?t\s+decided|has\s+not\s+been\s+decided|undecided|no\s+idea|open\s+to|tbd|pending|need\s+advice)\b.{0,45}\b(?:hosting|domain|server|cloud|deployment|platform)\b"
-    r"|\b(?:hosting|domain|server|cloud|deployment|platform)\b.{0,45}\b(?:not\s+sure|haven'?t\s+decided|has\s+not\s+been\s+decided|undecided|tbd|pending)\b"
+    r"\b(?:not\s+sure|not\s+(?:yet\s+)?(?:decided|selected|chosen|picked)|haven'?t\s+(?:decided|selected|chosen|picked)|have\s+not\s+(?:decided|selected|chosen|picked|finalized)|has\s+not\s+been\s+decided|undecided|no\s+idea|open\s+to|tbd|pending|need\s+advice|still\s+(?:deciding|choosing|selecting))\b.{0,55}\b(?:where\s+to\s+host|hosting(?:\s+provider|\s+recommendations?)?|host|domain|server|cloud|deployment|platform)\b"
+    r"|\b(?:where\s+to\s+host|hosting(?:\s+provider|\s+recommendations?)?|host|domain|server|cloud|deployment|platform)\b.{0,45}\b(?:not\s+sure|not\s+(?:yet\s+)?(?:decided|selected|chosen|picked)|haven'?t\s+(?:decided|selected|chosen|picked)|have\s+not\s+(?:decided|selected|chosen|picked|finalized)|has\s+not\s+been\s+decided|undecided|tbd|pending|recommendations?\s+welcome)\b"
     r")",
     re.IGNORECASE,
 )
@@ -231,12 +234,28 @@ _ADMIN_DASHBOARD_RE = re.compile(
 
 _ADMIN_ROLE_RE = re.compile(
     r"\b("
-    r"admin\s+(?:dashboard|panel|portal|console|role|access|controls)"
-    r"|administrator(?:\s+(?:role|access|dashboard|panel))?"
-    r"|hr\s+admin|store\s+admin|store\s+owner|superadmin"
+    r"admin\s+(?:dashboard|panel|portal|console|role|access|controls|area|section|page)"
+    r"|administrator(?:\s+(?:role|access|dashboard|panel|area))?"
+    r"|hr\s+admin|store\s+admin|store\s+owner|superadmin|system\s+admins?|it\s+admins?|enterprise\s+admins?"
     r"|staff\s+(?:roles?|permissions?|access|workflow|workflows|portal)"
     r"|manager\s+(?:roles?|access|approval|portal)"
     r"|back[- ]?office"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_SINGLE_OWNER_ADMIN_RE = re.compile(
+    r"\b("
+    r"accessible\s+only\s+to\s+me|only\s+(?:accessible\s+to\s+|for\s+)?me"
+    r"|(?:restricted|limited)\s+(?:exclusively|solely|only)\s+to\s+me"
+    r"|(?:just|solely|exclusively)\s+(?:for\s+)?me\b|for\s+my\s+(?:personal\s+|own\s+)?use\s+only"
+    r"|only\s+(?:the\s+)?(?:owner|myself)\b"
+    r"|only\s+(?:i|the\s+owner|myself)\s+(?:can|should|will|need\s+to|have\s+to)?\s*"
+    r"(?:access|log\s+in(?:to)?|sign\s+in(?:to)?|manage|edit|update|use)\b"
+    r"|only\s+i\b[^.;\n]{0,35}\b(?:admin|panel|dashboard|area|login|access)\b"
+    r"|(?:manage|managed|access(?:ed)?|used|edited)\b[^.;\n]{0,40}\b(?:by\s+me\s+alone|solely\s+by\s+me|alone)\b"
+    r"|(?:i\s+am|as)\s+the\s+(?:only|sole)\s+(?:admin|administrator)\b"
+    r"|single[- ]owner(?:\s+admin)?|owner[- ]only(?:\s+admin)?|sole\s+(?:admin|owner)"
     r")\b",
     re.IGNORECASE,
 )
@@ -280,10 +299,31 @@ _OPERATIONAL_ROLE_GROUPS: tuple[re.Pattern[str], ...] = (
     _CUSTOMER_ACCOUNT_RE,
     _GUEST_CHECKOUT_RE,
     re.compile(r"\b(?:employees?|staff\s+members?)\b.{0,35}\b(?:submit|check\s*in|portal|account|role|request)\b|\b(?:employee|staff)\s+(?:portal|account|role)\b", re.IGNORECASE),
-    re.compile(r"\b(?:line\s+managers?|managers?|approvers?)\b.{0,35}\b(?:approve|approval|review|portal|role|access)\b", re.IGNORECASE),
+    re.compile(r"\b(?:line\s+managers?|finance\s+managers?|managers?|approvers?)\b.{0,40}\b(?:approve|approval|review|portal|role|access)\b|\b(?:approvals?|procurement|review|transfers?)\b.{0,65}\b(?:finance\s+managers?|line\s+managers?|department\s+managers?)\b", re.IGNORECASE),
+    re.compile(r"\b(?:warehouse\s+(?:clerks?|staff|operators?)|inventory\s+(?:clerks?|staff))\b.{0,45}\b(?:manage|handle|process|update|transfers?|stock|portal|access|role)\b|\b(?:procurement|stock|inventory|warehouse|manage|transfers?|approvals?|portal|access|roles?)\b.{0,75}\b(?:warehouse\s+(?:clerks?|staff|operators?)|inventory\s+(?:clerks?|staff))\b", re.IGNORECASE),
     re.compile(r"\b(?:doctors?|clinicians?|practitioners?|receptionists?)\b.{0,35}\b(?:portal|dashboard|panel|login|account|role|access|manage)\b", re.IGNORECASE),
-    re.compile(r"\b(?:patients?|students?|instructors?|vendors?|sellers?|drivers?|riders?)\b.{0,35}\b(?:portal|dashboard|panel|login|account|role|access)\b", re.IGNORECASE),
+    re.compile(r"\b(?:patients?|students?|instructors?)\b.{0,35}\b(?:portal|dashboard|panel|login|account|role|access)\b", re.IGNORECASE),
+    re.compile(r"\b(?:kitchen\s+partners?|restaurant\s+partners?|vendors?|sellers?|merchants?)\b.{0,45}\b(?:portal|dashboard|panel|login|account|role|access|update|menus?|manage|accept|orders?)\b", re.IGNORECASE),
+    re.compile(r"\b(?:delivery\s+riders?|riders?|drivers?|dog\s+walkers?|walkers?)\b.{0,45}\b(?:portal|dashboard|panel|view|app(?:\s+mode)?|assignment|accept|share|gps|deliver|login|account|role|access)\b", re.IGNORECASE),
     re.compile(r"\b(?:editor|viewer|moderator)\s+(?:roles?|access|permissions?)\b|\b(?:editors?|viewers?)\b.{0,20}\b(?:roles?|permissions?)\b", re.IGNORECASE),
+)
+
+_MARKETPLACE_PARTNER_OR_PROVIDER_RE = re.compile(
+    r"\b(?:kitchen\s+partners?|restaurant\s+partners?|vendors?|sellers?|merchants?|delivery\s+riders?|riders?|drivers?|dog\s+walkers?|walkers?)\b.{0,45}\b(?:portal|dashboard|panel|view|app(?:\s+mode)?|assignment|accept|share|gps|update|menus?|manage|deliver|orders?)\b",
+    re.IGNORECASE,
+)
+
+_MARKETPLACE_CONSUMER_WORKFLOW_RE = re.compile(
+    r"\b(?:pet\s+owners?\s+(?:book|pay|chat|schedule|request)|customers?\s+(?:order\s+(?:meals?|food|from)|book\s+(?:appointments?|visits?|services?)))\b",
+    re.IGNORECASE,
+)
+
+_ROLE_PERMISSION_INDECISION_RE = re.compile(
+    r"(?:"
+    r"\b(?:account\s+registration|customer\s+accounts?|guest\s+(?:access|checkout)|permission\s+levels?|access\s+(?:levels?|rights|rules)|roles?\s+and\s+permissions?)\b[^.;\n]{0,50}\b(?:not\s+(?:yet\s+)?(?:decided|defined|specified|finalized|clear)|undecided|tbd|to\s+be\s+(?:decided|determined|confirmed)|unclear)\b"
+    r"|\b(?:not\s+(?:yet\s+)?(?:decided|defined|specified|finalized|clear)|undecided|tbd|unclear)\b[^.;\n]{0,50}\b(?:account\s+registration|customer\s+accounts?|guest\s+(?:access|checkout)|permission\s+levels?|access\s+(?:levels?|rights|rules)|roles?\s+and\s+permissions?)\b"
+    r")",
+    re.IGNORECASE,
 )
 
 _USERS_ROLES_UNRESOLVED_RE = re.compile(
@@ -367,10 +407,12 @@ _NON_PAYMENT_INTEGRATION_RE = re.compile(
     r"(?:(?:crm|erp|analytics|accounting|inventory|calendar)\s+(?:integration|integrations|sync|api|connector|software|system))"
     r"|(?:crm\s+and\s+erp|erp\s+and\s+crm)(?:\s+(?:integration|integrations|sync|systems?))?"
     r"|(?:integrat(?:e|es|ed|ing)|connect(?:s|ed|ing)?|sync(?:s|ed|ing)?|external|third[- ]party|existing)\s+(?:(?:with|to|into)\s+)?(?:[a-z0-9_-]+\s+){0,3}(?:crm|erp|analytics|accounting|inventory|calendar)"
-    r"|salesforce|hubspot|zoho|quickbooks|xero|sap\s+erp|tally"
+    r"|salesforce|hubspot|zoho|quickbooks|xero|sap(?:\s+(?:erp|accounting))?(?:\s+(?:api|integration|sync))?|tally"
     r"|google\s+analytics|ga4|mixpanel|posthog|segment|amplitude"
     r"|smtp|sendgrid|mailgun|postmark|mailchimp|email\s+(?:alert|notification|confirmation)s?"
-    r"|twilio|whatsapp\s+(?:notifications?|alerts?|messages?|api|business)"
+    r"|twilio|whatsapp(?:\s+(?:business|cloud))?\s+(?:(?:order|booking|delivery|status|payment)\s+)?(?:notifications?|alerts?|messages?|confirmations?|updates?|api|integration)"
+    r"|firebase(?:\s+(?:push\s+)?notifications?|\s+cloud\s+messaging|\s+integration)?"
+    r"|push\s+notifications?\s+(?:via|with|using)\s+(?:firebase|fcm|onesignal|apns)"
     r"|sms\s+(?:notifications?|alerts?|gateway|api)"
     r"|slack\s+(?:notifications?|integration|alerts?)|microsoft\s+teams|google\s+calendar"
     r"|courier\s+api|shiprocket|delhivery|zapier"
@@ -394,6 +436,7 @@ _DELIVERY_ZONES_RE = re.compile(
     r"shipping\s+(?:zones?|regions?|coverage)|delivery\s+(?:zones?|regions?|radius|areas?|coverage)"
     r"|within\s+\d+\s*(?:km|kilometers?|miles?)"
     r"|local\s+delivery\s+only|city[- ]wide\s+delivery"
+    r"|ship(?:ping)?\s+(?:nationwide|locally|internationally|pan[- ]india)"
     r"|nationwide\s+(?:shipping|delivery)|pan[- ]india\s+(?:shipping|delivery)|international\s+shipping"
     r")\b",
     re.IGNORECASE,
@@ -429,6 +472,14 @@ _DELIVERY_LOGISTICS_GAP_RE = re.compile(
     r"|fulfil?lment\s+(?:rules?|workflow|arrangements?)|courier|dispatch\s+rules?"
     r"|perishable\s+goods|pickup\s+options?"
     r")\b",
+    re.IGNORECASE,
+)
+
+_COURIER_OR_DELIVERY_INDECISION_RE = re.compile(
+    r"(?:"
+    r"\b(?:not\s+sure|haven'?t\s+(?:decided|selected|chosen|picked)|have\s+not\s+(?:decided|selected|chosen|picked)|undecided|tbd|pending|open\s+to|need\s+advice)\b.{0,45}\b(?:courier(?:\s+partner)?|delivery\s+partner|fulfil?lment\s+partner|shipping\s+provider)\b"
+    r"|\b(?:courier(?:\s+partner)?|delivery\s+partner|fulfil?lment\s+partner|shipping\s+provider)\b.{0,45}\b(?:not\s+sure|haven'?t\s+(?:decided|selected|chosen|picked)|have\s+not\s+(?:decided|selected|chosen|picked)|undecided|tbd|pending)\b"
+    r")",
     re.IGNORECASE,
 )
 
@@ -473,8 +524,190 @@ def _strip_non_physical_delivery(text: str) -> str:
     return _NON_PHYSICAL_DELIVERY_PHRASE_RE.sub(" ", text)
 
 
+_NON_COMMERCE_SHOWCASE_MENTION_RE = re.compile(
+    r"\b(?:chocolate|chocolates|food|bakery|cake|cakes|pastry|pastries|culinary|apparel|clothing|fashion|product|products|merchandise)\s+"
+    r"(?:photography|photos?|pictures?|videography|shoots?|portfolio|gallery|art|artwork|styling)\b",
+    re.IGNORECASE,
+)
+
+
+def _strip_non_commerce_subject_mentions(text: str) -> str:
+    """Remove artistic portfolio showcase terms ('chocolate photography') before physical delivery checks."""
+    return _NON_COMMERCE_SHOWCASE_MENTION_RE.sub(" ", text)
+
+
+_EXCLUSION_CLAUSE_SPLIT_RE = re.compile(
+    r"(?:,\s*(?:but|however|though|although|yet|whereas|while|so|and)\b"
+    r"|\s+\b(?:but|however|though|although|whereas)\b"
+    r"|,\s*(?=\b(?:without|excluding|except(?:\s+for)?|which\s+(?:is|are))\b)"
+    r"|\s+(?=\b(?:without|excluding|except(?:\s+for)?)\b)"
+    r"|,\s*(?:and\s+)?(?=\bno\b)"
+    r"|\s+\b(?:and|with)\s+(?=\bno\b)"
+    r"|\s*[\u2014\u2013]\s*|\s+--\s+"
+    r"|[()])",
+    re.IGNORECASE,
+)
+
+_ANAPHORIC_OUT_OF_SCOPE_CLAUSE_RE = re.compile(
+    r"^\s*(?:it|this|that|they|these|those|which|such\s+(?:features?|integrations?))\s+"
+    r"(?:is|are|will\s+not\s+be|won'?t\s+be|should\s+not\s+be)\s+"
+    r"(?:not\s+(?:part\s+of|in)|excluded\s+from|outside\s+(?:of\s+)?|out\s+of)\s+"
+    r"(?:the\s+)?(?:(?:current|initial|phase\s*1|mvp|this)\s+)?scope\b",
+    re.IGNORECASE,
+)
+
+_EXCLUDED_CAPABILITY_OBJECT_PHRASE = (
+    r"(?:(?:any|a|an|the|online|digital|electronic|virtual|card|upi|physical|product|"
+    r"international|domestic|local|third[- ]party|external|courier|postal|parcel|express|"
+    r"web|public|customer|client)\s+){0,5}"
+    r"(?:(?:(?:web|public|online|e-?commerce)\s+)?storefronts?"
+    r"|e-?commerce(?:\s+(?:features?|functionality|store|capabilities?))?"
+    r"|online\s+(?:store|shop|ordering)"
+    r"|payment\s+(?:processing|gateways?|methods?|integrations?)"
+    r"|payments?|checkout|billing|subscriptions?"
+    r"|stripe|razorpay|paypal|upi|cash\s+on\s+delivery"
+    r"|deliver(?:y|ies)|shipping|fulfil?lment|logistics|courier"
+    r"|google\s+analytics|analytics|integrations?)"
+)
+
+_EXCLUDED_LIST_SEP = r"(?:\s*(?:,\s*(?:or|nor)?|or|nor)\s*)"
+_PASSIVE_LIST_SEP = r"(?:\s*(?:,\s*(?:or|and)?|or|and)\s*)"
+
+_NEGATED_EXCLUDED_SPAN_RE = re.compile(
+    rf"(?:"
+    rf"\b(?:do(?:es)?\s+not|don'?t|doesn'?t|did\s+not|didn'?t|will\s+not|won'?t)\s+"
+    rf"(?:require|need|include|have|support|use|want|offer|handle|accept|process)\s+"
+    rf"{_EXCLUDED_CAPABILITY_OBJECT_PHRASE}(?:{_EXCLUDED_LIST_SEP}{_EXCLUDED_CAPABILITY_OBJECT_PHRASE})*"
+    rf"|\b(?:exclude[sd]?|skip(?:ped)?|omit(?:ted)?)\s+"
+    rf"{_EXCLUDED_CAPABILITY_OBJECT_PHRASE}(?:{_EXCLUDED_LIST_SEP}{_EXCLUDED_CAPABILITY_OBJECT_PHRASE})*"
+    rf"|\b{_EXCLUDED_CAPABILITY_OBJECT_PHRASE}(?:{_PASSIVE_LIST_SEP}{_EXCLUDED_CAPABILITY_OBJECT_PHRASE})*"
+    rf"\s+(?:is|are|will\s+not\s+be|won'?t\s+be)?\s*not\s+(?:required|needed|included|applicable|supported)\b"
+    rf"|\bno\s+{_EXCLUDED_CAPABILITY_OBJECT_PHRASE}(?:{_EXCLUDED_LIST_SEP}{_EXCLUDED_CAPABILITY_OBJECT_PHRASE})*"
+    rf")",
+    re.IGNORECASE,
+)
+
+_NEGATED_WHOLE_CLAUSE_RE = re.compile(
+    rf"(?:"
+    rf"^\s*(?:without|excluding|except(?:\s+for)?)\b"
+    rf"|^\s*no\s+{_EXCLUDED_CAPABILITY_OBJECT_PHRASE}\b"
+    rf")",
+    re.IGNORECASE,
+)
+
+_DEFERRED_SUBCLAUSE_SPLIT_RE = re.compile(
+    r"\s+\b(?:and|or|while|plus)\b\s+(?=(?:(?:we|they|i|you|the\s+client)\s+)?(?:may|might|could|would|plan\s+to|consider(?:ing)?|add(?:ing)?|integrat(?:e|ing)|includ(?:e|ing)))",
+    re.IGNORECASE,
+)
+
+_DEFERRED_CONSIDERATION_SIGNAL_RE = re.compile(
+    r"\b(?:may|might|could|consider|future\s+phase|phase\s*2|later(?:\s+phase)?|analytics)\b",
+    re.IGNORECASE,
+)
+
+
+def _strip_anaphoric_preceding_clause(clause: str) -> str:
+    """Drop only the trailing deferred subclause if `clause` coordinates earlier positive items with `and`."""
+    parts = _DEFERRED_SUBCLAUSE_SPLIT_RE.split(clause)
+    if len(parts) > 1 and _DEFERRED_CONSIDERATION_SIGNAL_RE.search(parts[-1]):
+        return " ".join(part.strip() for part in parts[:-1] if part.strip())
+    return ""
+
+
+def _strip_excluded_clauses(text: str) -> str:
+    """Drop explicitly negated capabilities and out-of-current-scope clauses while keeping positive clauses."""
+    kept_clauses: list[str] = []
+    for sentence in re.split(r"[.!?\n;]+", text):
+        trimmed_sentence = sentence.strip()
+        if not trimmed_sentence:
+            continue
+        clauses = [
+            clause.strip()
+            for clause in _EXCLUSION_CLAUSE_SPLIT_RE.split(trimmed_sentence)
+            if clause and clause.strip()
+        ]
+        processed_clauses = list(clauses)
+        excluded_flags = [
+            bool(
+                _NEGATED_WHOLE_CLAUSE_RE.search(clause)
+                or OUT_OF_CURRENT_SCOPE_RE.search(clause)
+            )
+            for clause in clauses
+        ]
+        for idx, clause in enumerate(clauses):
+            if _ANAPHORIC_OUT_OF_SCOPE_CLAUSE_RE.search(clause):
+                excluded_flags[idx] = True
+                if idx > 0 and not excluded_flags[idx - 1]:
+                    trimmed_prev = _strip_anaphoric_preceding_clause(processed_clauses[idx - 1])
+                    if trimmed_prev:
+                        processed_clauses[idx - 1] = trimmed_prev
+                    else:
+                        excluded_flags[idx - 1] = True
+        for clause, is_excluded in zip(processed_clauses, excluded_flags):
+            if is_excluded:
+                continue
+            cleaned_clause = _NEGATED_EXCLUDED_SPAN_RE.sub(" ", clause).strip()
+            if cleaned_clause:
+                kept_clauses.append(cleaned_clause)
+    return " ".join(kept_clauses)
+
+
+def _extract_excluded_clauses_text(text: str) -> str:
+    """Collect only the negated/out-of-scope spans and clauses from `text`."""
+    excluded_parts: list[str] = []
+    for sentence in re.split(r"[.!?\n;]+", text):
+        trimmed_sentence = sentence.strip()
+        if not trimmed_sentence:
+            continue
+        clauses = [
+            clause.strip()
+            for clause in _EXCLUSION_CLAUSE_SPLIT_RE.split(trimmed_sentence)
+            if clause and clause.strip()
+        ]
+        excluded_flags = [
+            bool(_NEGATED_WHOLE_CLAUSE_RE.search(clause) or OUT_OF_CURRENT_SCOPE_RE.search(clause))
+            for clause in clauses
+        ]
+        deferred_tails: list[str] = []
+        for idx, clause in enumerate(clauses):
+            if _ANAPHORIC_OUT_OF_SCOPE_CLAUSE_RE.search(clause):
+                excluded_flags[idx] = True
+                if idx > 0 and not excluded_flags[idx - 1]:
+                    parts = _DEFERRED_SUBCLAUSE_SPLIT_RE.split(clauses[idx - 1])
+                    if len(parts) > 1 and _DEFERRED_CONSIDERATION_SIGNAL_RE.search(parts[-1]):
+                        deferred_tails.append(parts[-1])
+                    else:
+                        excluded_flags[idx - 1] = True
+        excluded_parts.extend(deferred_tails)
+        for clause, is_excluded in zip(clauses, excluded_flags):
+            if is_excluded:
+                excluded_parts.append(clause)
+            else:
+                for span in _NEGATED_EXCLUDED_SPAN_RE.finditer(clause):
+                    excluded_parts.append(span.group(0))
+    return " ".join(excluded_parts)
+
+
+def _active_trigger_context(
+    original_request: str,
+    requirements: Sequence[RequirementItem],
+) -> str:
+    """Collect active request and non-MISSING item text stripped of comparative and excluded clauses."""
+    parts = [_strip_excluded_clauses(_strip_comparative_references(original_request))]
+    for item in requirements:
+        if item.status == RequirementStatus.MISSING:
+            continue
+        raw_text = _combined_req_text(item)
+        if OUT_OF_CURRENT_SCOPE_RE.search(raw_text):
+            continue
+        cleaned = _strip_excluded_clauses(_strip_comparative_references(raw_text))
+        if cleaned:
+            parts.append(cleaned)
+    return " ".join(part for part in parts if part)
+
+
 def _is_portfolio_only(original_request: str, requirements: Sequence[RequirementItem]) -> bool:
-    combined = _strip_comparative_references(_combined_context(original_request, requirements))
+    combined = _active_trigger_context(original_request, requirements)
     if not _PORTFOLIO_SIGNAL_RE.search(combined):
         return False
     return not bool(
@@ -544,17 +777,27 @@ def _is_payments_applicable(
     original_request: str,
     requirements: Sequence[RequirementItem],
 ) -> bool:
-    combined = _strip_comparative_references(_combined_context(original_request, requirements))
+    combined = _active_trigger_context(original_request, requirements)
     return bool(_COMMERCE_PAYMENT_TRIGGER_RE.search(combined))
+
+
+_DELIVERY_LOGISTICS_EXPLICIT_RE = re.compile(
+    r"\b(?:e-?commerce|online\s+(?:store|shop)|shipping|ship\s+(?:nationwide|locally|orders|products)|delivery|deliveries|fulfil?lment|courier|tracking\s+number|food\s+delivery|food\s+order|meal\s+ordering|order\s+meals?)\b",
+    re.IGNORECASE,
+)
 
 
 def _is_delivery_applicable(
     original_request: str,
     requirements: Sequence[RequirementItem],
 ) -> bool:
-    combined = _strip_non_physical_delivery(
-        _strip_comparative_references(_combined_context(original_request, requirements))
+    combined = _strip_non_commerce_subject_mentions(
+        _strip_non_physical_delivery(_active_trigger_context(original_request, requirements))
     )
+    if _is_portfolio_only(original_request, requirements) and not _DELIVERY_LOGISTICS_EXPLICIT_RE.search(
+        combined
+    ):
+        return False
     return bool(_PHYSICAL_DELIVERY_TRIGGER_RE.search(combined))
 
 
@@ -562,7 +805,7 @@ def _is_integrations_applicable(
     original_request: str,
     requirements: Sequence[RequirementItem],
 ) -> bool:
-    combined = _strip_comparative_references(_combined_context(original_request, requirements))
+    combined = _active_trigger_context(original_request, requirements)
     return bool(_INTEGRATIONS_TRIGGER_RE.search(combined))
 
 
@@ -617,6 +860,21 @@ def _confirmed_context(
     )
 
 
+def _is_confirmed_portfolio_single_owner(
+    original_request: str,
+    requirements: Sequence[RequirementItem],
+) -> bool:
+    """Return True when a personal portfolio states single-owner content management or admin access."""
+    if not _is_portfolio_only(original_request, requirements):
+        return False
+    confirmed_context = _confirmed_context(original_request, requirements)
+    if _PORTFOLIO_CONTENT_OWNERSHIP_RE.search(confirmed_context):
+        return True
+    return bool(
+        _ADMIN_ROLE_RE.search(confirmed_context) and _SINGLE_OWNER_ADMIN_RE.search(confirmed_context)
+    )
+
+
 def _users_roles_covered(
     original_request: str,
     requirements: Sequence[RequirementItem],
@@ -629,9 +887,13 @@ def _users_roles_covered(
         if category_by_id.get(item.id) == "users_roles" or _USERS_ROLES_UNRESOLVED_RE.search(text):
             return True
 
-    confirmed_context = _confirmed_context(original_request, requirements)
     if _is_portfolio_only(original_request, requirements):
-        return bool(_PORTFOLIO_CONTENT_OWNERSHIP_RE.search(confirmed_context))
+        return _is_confirmed_portfolio_single_owner(original_request, requirements)
+
+    if _ROLE_PERMISSION_INDECISION_RE.search(original_request):
+        return False
+
+    confirmed_context = _confirmed_context(original_request, requirements)
 
     if _ROLE_MODEL_EXPLICIT_RE.search(confirmed_context):
         return True
@@ -646,6 +908,11 @@ def _users_roles_covered(
     for pattern in _OPERATIONAL_ROLE_GROUPS[3:]:
         if pattern.search(confirmed_context):
             distinct_role_groups += 1
+
+    if _MARKETPLACE_PARTNER_OR_PROVIDER_RE.search(confirmed_context) and _MARKETPLACE_CONSUMER_WORKFLOW_RE.search(
+        confirmed_context
+    ):
+        distinct_role_groups += 1
 
     return distinct_role_groups >= 2
 
@@ -769,9 +1036,13 @@ def _integrations_covered(
     requirements: Sequence[RequirementItem],
     category_by_id: Mapping[str, str],
 ) -> bool:
-    has_tentative_signal = bool(_TENTATIVE_INTEGRATION_RE.search(original_request))
+    active_request = _strip_excluded_clauses(_strip_comparative_references(original_request))
+    has_tentative_signal = bool(_TENTATIVE_INTEGRATION_RE.search(active_request))
     for item in requirements:
         text = _combined_req_text(item)
+        # Explicitly out-of-current-scope future items never cover Phase 1 integration discovery.
+        if OUT_OF_CURRENT_SCOPE_RE.search(text):
+            continue
         has_non_payment_integration = bool(_NON_PAYMENT_INTEGRATION_RE.search(text))
         # Payment gateway or billing integrations do not satisfy non-payment third-party integration discovery.
         is_payment_centric = category_by_id.get(item.id) == "payments" or (
@@ -793,10 +1064,10 @@ def _integrations_covered(
         ):
             return True
 
-    if not has_tentative_signal and _NON_PAYMENT_INTEGRATION_RE.search(original_request):
+    if not has_tentative_signal and _NON_PAYMENT_INTEGRATION_RE.search(active_request):
         return True
 
-    return bool(_STANDALONE_INTEGRATION_RE.search(original_request))
+    return bool(_STANDALONE_INTEGRATION_RE.search(active_request))
 
 
 def _payments_covered(
@@ -855,6 +1126,10 @@ def _delivery_covered(
     confirmed_context = _confirmed_context(original_request, requirements)
     if _DELIVERY_PICKUP_ONLY_RE.search(confirmed_context):
         return True
+
+    # Courier partner selection stays covered when 2+ client policies exist unless explicitly undecided.
+    if _COURIER_OR_DELIVERY_INDECISION_RE.search(original_request):
+        return False
 
     # Delivery tracking alone does not resolve zones, fees, or fulfillment partner responsibilities.
     covered_facets = (
@@ -923,7 +1198,7 @@ def _build_payments_question(
     original_request: str,
     requirements: Sequence[RequirementItem],
 ) -> tuple[str, str]:
-    combined = _combined_context(original_request, requirements)
+    combined = _strip_non_physical_delivery(_active_trigger_context(original_request, requirements))
     if _SAAS_SUBSCRIPTION_RE.search(combined) and not _PHYSICAL_DELIVERY_TRIGGER_RE.search(combined):
         return (
             "Which payment gateway (such as Stripe or Razorpay), billing cadence (monthly/annual), plan tiers, and tax or invoicing rules should be supported?",
@@ -1112,6 +1387,119 @@ def _next_synthetic_id(dimension_id: str, used_ids: set[str]) -> str:
     return unique
 
 
+_EXPLICIT_PAYMENT_EXCLUSION_RE = re.compile(
+    r"(?:"
+    r"\b(?:do(?:es)?\s+not|don'?t|doesn'?t|will\s+not|won'?t)\s+"
+    r"(?:require|need|include|have|support|accept|process)\b[^.;\n]{0,60}\b(?:payments?|checkout|upi|stripe|razorpay|paypal|billing)\b"
+    r"|\bno\s+(?:online\s+)?payments?\b"
+    r"|\b(?:without|excluding|exclude[sd]?)\b[^.;\n]{0,40}\b(?:online\s+)?payments?\b"
+    r"|\b(?:online\s+)?payments?\b[^.;\n]{0,30}\b(?:not\s+(?:required|needed|included)|excluded)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+_EXPLICIT_DELIVERY_EXCLUSION_RE = re.compile(
+    r"(?:"
+    r"\b(?:do(?:es)?\s+not|don'?t|doesn'?t|will\s+not|won'?t)\s+"
+    r"(?:require|need|include|have|support|offer)\b[^.;\n]{0,75}\b(?:physical\s+(?:product\s+)?delivery|delivery|shipping|fulfil?lment)\b"
+    r"|\bno\s+(?:(?:customer|public|physical|product|international|express)\s+){0,3}(?:delivery|shipping)\b"
+    r"|\b(?:without|excluding|exclude[sd]?)\b[^.;\n]{0,40}\b(?:physical\s+(?:product\s+)?delivery|shipping|fulfil?lment)\b"
+    r"|\b(?:physical\s+(?:product\s+)?delivery|shipping|fulfil?lment)\b[^.;\n]{0,30}\b(?:not\s+(?:required|needed|included)|excluded)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+_PAYMENT_GAP_FALLBACK_RE = re.compile(
+    r"\b(?:payment(?:s|\s+methods?|\s+gateway|\s+processing)?|checkout\s+payment|tax\s+or\s+invoicing)\b",
+    re.IGNORECASE,
+)
+
+_DELIVERY_GAP_FALLBACK_RE = re.compile(
+    r"\b(?:shipping|physical\s+(?:product\s+)?delivery|delivery\s+(?:zones?|fees?|fulfil?lment|logistics)|fulfil?lment)\b",
+    re.IGNORECASE,
+)
+
+
+_SPECIFIC_INTEGRATION_TOKEN_RE = re.compile(
+    r"\b("
+    r"analytics|hubspot|salesforce|zoho|crm|erp|sendgrid|mailgun|"
+    r"whatsapp|sms|twilio|webhook|slack|calendar|accounting|quickbooks"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def _explicitly_excluded_dimensions(
+    original_request: str,
+    requirements: Sequence[RequirementItem],
+    inapplicable_dims: set[str],
+) -> set[str]:
+    """Return only payment/delivery dimensions that are inapplicable AND explicitly excluded by client text."""
+    excluded: set[str] = set()
+    combined_req_and_items = _combined_context(original_request, requirements)
+
+    if "payments" in inapplicable_dims and (
+        _EXPLICIT_PAYMENT_EXCLUSION_RE.search(original_request)
+        or _EXPLICIT_PAYMENT_EXCLUSION_RE.search(combined_req_and_items)
+    ):
+        excluded.add("payments")
+
+    if "delivery_fulfillment" in inapplicable_dims and (
+        _EXPLICIT_DELIVERY_EXCLUSION_RE.search(original_request)
+        or _EXPLICIT_DELIVERY_EXCLUSION_RE.search(combined_req_and_items)
+    ):
+        excluded.add("delivery_fulfillment")
+
+    return excluded
+
+
+def _mentions_specifically_excluded_integration(
+    item_text: str,
+    original_request: str,
+    requirements: Sequence[RequirementItem],
+) -> bool:
+    """Return True only when a MISSING item names a specific integration explicitly excluded in the request."""
+    excluded_text = _extract_excluded_clauses_text(_combined_context(original_request, requirements))
+    if not excluded_text:
+        return False
+    excluded_tokens = {m.group(1).casefold() for m in _SPECIFIC_INTEGRATION_TOKEN_RE.finditer(excluded_text)}
+    if not excluded_tokens:
+        return False
+    active_text = _active_trigger_context(original_request, requirements)
+    active_tokens = {m.group(1).casefold() for m in _SPECIFIC_INTEGRATION_TOKEN_RE.finditer(active_text)}
+    item_tokens = {m.group(1).casefold() for m in _SPECIFIC_INTEGRATION_TOKEN_RE.finditer(item_text)}
+    return bool(item_tokens & (excluded_tokens - active_tokens))
+
+
+def _should_prune_inapplicable_missing(
+    item: RequirementItem,
+    resolved_categories: Mapping[str, str],
+    explicitly_excluded_dims: set[str],
+    original_request: str,
+    requirements: Sequence[RequirementItem],
+) -> bool:
+    if item.status != RequirementStatus.MISSING or item.id.startswith("req-gap-"):
+        return False
+    category = resolved_categories.get(item.id)
+    text = f"{item.title} {item.description}"
+
+    if category in explicitly_excluded_dims:
+        return True
+    if "payments" in explicitly_excluded_dims and _PAYMENT_GAP_FALLBACK_RE.search(text):
+        return True
+    if "delivery_fulfillment" in explicitly_excluded_dims and _DELIVERY_GAP_FALLBACK_RE.search(text):
+        return True
+
+    if _mentions_specifically_excluded_integration(text, original_request, requirements):
+        return True
+
+    if category == "users_roles" and _is_confirmed_portfolio_single_owner(
+        original_request, requirements
+    ):
+        return True
+    return False
+
+
 def evaluate_completeness(
     original_request: str,
     verified_requirements: Sequence[RequirementItem],
@@ -1119,14 +1507,48 @@ def evaluate_completeness(
 ) -> CompletenessOutcome:
     """Identify uncovered applicable software project dimensions as synthetic MISSING items."""
     resolved_categories = category_by_id or {}
+    inapplicable_dims = {
+        dimension.id
+        for dimension in COMPLETENESS_DIMENSIONS
+        if not dimension.is_applicable(original_request, verified_requirements)
+    }
+    explicitly_excluded_dims = _explicitly_excluded_dimensions(
+        original_request,
+        verified_requirements,
+        inapplicable_dims,
+    )
+    base_requirements = [
+        item
+        for item in verified_requirements
+        if not _should_prune_inapplicable_missing(
+            item,
+            resolved_categories,
+            explicitly_excluded_dims,
+            original_request,
+            verified_requirements,
+        )
+    ]
     synthetic_items: list[RequirementItem] = []
-    used_ids = {item.id for item in verified_requirements}
+    used_ids = {item.id for item in base_requirements}
     suggested_questions: dict[str, tuple[str, str]] = {}
 
     for dimension in COMPLETENESS_DIMENSIONS:
-        if not dimension.is_applicable(original_request, verified_requirements):
+        if dimension.id in inapplicable_dims:
             continue
-        if dimension.is_covered(original_request, verified_requirements, resolved_categories):
+
+        dimension_question = (
+            dimension.question_builder(original_request, base_requirements)
+            if dimension.question_builder is not None
+            else (dimension.default_question, dimension.rationale)
+        )
+        for existing in base_requirements:
+            if (
+                existing.status == RequirementStatus.MISSING
+                and resolved_categories.get(existing.id) == dimension.id
+            ):
+                suggested_questions.setdefault(existing.id, dimension_question)
+
+        if dimension.is_covered(original_request, base_requirements, resolved_categories):
             continue
 
         item_id = _next_synthetic_id(dimension.id, used_ids)
@@ -1140,14 +1562,9 @@ def evaluate_completeness(
             evidence_note="Identified by software project completeness check (not stated in the original request).",
         )
         synthetic_items.append(synthetic_item)
-        if dimension.question_builder is not None:
-            suggested_questions[item_id] = dimension.question_builder(
-                original_request, verified_requirements
-            )
-        else:
-            suggested_questions[item_id] = (dimension.default_question, dimension.rationale)
+        suggested_questions[item_id] = dimension_question
 
     return CompletenessOutcome(
-        requirements=[*verified_requirements, *synthetic_items],
+        requirements=[*base_requirements, *synthetic_items],
         suggested_questions=suggested_questions,
     )

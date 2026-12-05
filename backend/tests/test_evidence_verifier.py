@@ -278,3 +278,151 @@ def test_split_mixed_compound_platform_and_capacity_requirements_with_verified_q
     assert by_id["req-trivial"].status == RequirementStatus.UNCLEAR
     assert by_id["req-trivial"].evidence_status == EvidenceStatus.UNSUPPORTED
     assert by_id["req-trivial"].evidence_quote is None
+
+
+def test_split_compound_domain_ownership_and_unselected_hosting() -> None:
+    """Owned domain paired with unselected hosting separates into CONFIRMED domain and MISSING hosting without quotes."""
+    original = "I already own a domain name, but I have not selected a hosting provider yet."
+
+    for proposed_status in (RequirementStatus.CONFIRMED, RequirementStatus.UNCLEAR):
+        outcome = verify_requirements(
+            original,
+            [
+                ExtractedRequirementCandidate(
+                    id="req-host",
+                    title="Domain and Hosting",
+                    description="Client owns domain name but hosting provider is undecided.",
+                    proposed_status=proposed_status,
+                    evidence_quote="I already own a domain name, but I have not selected a hosting provider yet",
+                    category="infrastructure_hosting",
+                )
+            ],
+        )
+        by_id = {item.id: item for item in outcome.requirements}
+        domain_item = by_id["req-host-domain"]
+        hosting_item = by_id["req-host"]
+
+        assert domain_item.status == RequirementStatus.CONFIRMED
+        assert domain_item.evidence_status == EvidenceStatus.VERIFIED
+        assert domain_item.evidence_quote == "I already own a domain name"
+
+        assert hosting_item.status == RequirementStatus.MISSING
+        assert hosting_item.evidence_status == EvidenceStatus.NOT_APPLICABLE
+        assert hosting_item.evidence_quote is None
+        assert outcome.category_by_id[domain_item.id] == "infrastructure_hosting"
+        assert outcome.category_by_id[hosting_item.id] == "infrastructure_hosting"
+
+
+def test_future_phase_explicit_out_of_scope_preserved_as_unclear_not_confirmed() -> None:
+    """Deferred future-phase features explicitly excluded from current scope become UNCLEAR with VERIFIED evidence."""
+    original = "We may consider adding Google Analytics in a future phase, but it is not part of the current scope."
+    outcome = verify_requirements(
+        original,
+        [
+            ExtractedRequirementCandidate(
+                id="req-ga",
+                title="Google Analytics (Future Phase)",
+                description="May consider Google Analytics in a future phase, not part of current scope.",
+                proposed_status=RequirementStatus.CONFIRMED,
+                evidence_quote=original,
+                category="integrations",
+            )
+        ],
+    )
+    assert len(outcome.requirements) == 1
+    item = outcome.requirements[0]
+    assert item.status == RequirementStatus.UNCLEAR
+    assert item.evidence_status == EvidenceStatus.VERIFIED
+    assert item.evidence_quote == original
+    assert item.evidence_note is not None
+    assert "excluded from the current project scope" in item.evidence_note.lower()
+
+
+def test_split_domain_and_hosting_in_either_word_order_and_deduplicate_duplicates() -> None:
+    """Combined domain + undecided hosting splits in any order and deduplicates duplicate domain claims."""
+    variants = [
+        ("We own a registered domain, yet hosting is still undecided.", "We own a registered domain"),
+        ("I have not selected a hosting provider yet, though I already own a domain name.", "I already own a domain name"),
+    ]
+    for raw_text, expected_domain_quote in variants:
+        outcome = verify_requirements(
+            raw_text,
+            [
+                ExtractedRequirementCandidate(
+                    id="req-host",
+                    title="Domain and Hosting",
+                    description="Domain owned, hosting undecided.",
+                    proposed_status=RequirementStatus.CONFIRMED,
+                    evidence_quote=raw_text,
+                    category="infrastructure_hosting",
+                )
+            ],
+        )
+        by_id = {item.id: item for item in outcome.requirements}
+        assert by_id["req-host-domain"].status == RequirementStatus.CONFIRMED
+        assert by_id["req-host-domain"].evidence_status == EvidenceStatus.VERIFIED
+        assert by_id["req-host-domain"].evidence_quote == expected_domain_quote
+        assert by_id["req-host"].status == RequirementStatus.MISSING
+        assert by_id["req-host"].evidence_quote is None
+        assert by_id["req-host"].evidence_status == EvidenceStatus.NOT_APPLICABLE
+
+    # Duplicate standalone domain ownership + combined domain/hosting must produce one CONFIRMED domain + one MISSING hosting
+    dup_request = "I already own a domain name, but I have not selected a hosting provider yet."
+    dup_outcome = verify_requirements(
+        dup_request,
+        [
+            ExtractedRequirementCandidate(
+                id="req-dom",
+                title="Domain Ownership",
+                description="Already owns domain name.",
+                proposed_status=RequirementStatus.CONFIRMED,
+                evidence_quote="I already own a domain name",
+                category="infrastructure_hosting",
+            ),
+            ExtractedRequirementCandidate(
+                id="req-host",
+                title="Domain and Hosting",
+                description="Domain owned, hosting unselected.",
+                proposed_status=RequirementStatus.CONFIRMED,
+                evidence_quote="I already own a domain name, but I have not selected a hosting provider yet",
+                category="infrastructure_hosting",
+            ),
+        ],
+    )
+    confirmed_items = [item for item in dup_outcome.requirements if item.status == RequirementStatus.CONFIRMED]
+    missing_items = [item for item in dup_outcome.requirements if item.status == RequirementStatus.MISSING]
+    assert len(confirmed_items) == 1
+    assert confirmed_items[0].evidence_quote == "I already own a domain name"
+    assert len(missing_items) == 1
+    assert missing_items[0].id == "req-host"
+    assert missing_items[0].evidence_quote is None
+
+
+def test_split_reversed_multi_sentence_and_recommendation_hosting_indecision() -> None:
+    """Finding F: reversed multi-sentence domain+hosting and advice/recommendation phrases separate cleanly."""
+    cases = [
+        ("Hosting is undecided. I already own a domain name.", "I already own a domain name"),
+        ("I already own a domain name, and I am open to hosting recommendations.", "I already own a domain name"),
+        ("I need advice on hosting, though I already own a domain name.", "I already own a domain name"),
+    ]
+    for raw_text, expected_domain in cases:
+        outcome = verify_requirements(
+            raw_text,
+            [
+                ExtractedRequirementCandidate(
+                    id="req-dh",
+                    title="Domain and Hosting",
+                    description="Domain owned; hosting undecided.",
+                    proposed_status=RequirementStatus.CONFIRMED,
+                    evidence_quote=raw_text,
+                    category="infrastructure_hosting",
+                )
+            ],
+        )
+        by_id = {item.id: item for item in outcome.requirements}
+        assert by_id["req-dh-domain"].status == RequirementStatus.CONFIRMED
+        assert by_id["req-dh-domain"].evidence_status == EvidenceStatus.VERIFIED
+        assert by_id["req-dh-domain"].evidence_quote == expected_domain
+        assert by_id["req-dh"].status == RequirementStatus.MISSING
+        assert by_id["req-dh"].evidence_quote is None
+        assert by_id["req-dh"].evidence_status == EvidenceStatus.NOT_APPLICABLE

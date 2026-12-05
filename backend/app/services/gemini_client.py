@@ -34,19 +34,19 @@ Rules you must follow strictly:
 7. Systematically check these 12 software project completeness dimensions and set `category` to the matching key (or null if none fits):
    - budget: Total budget, budget range, or pricing model. Never treat "affordable" or "low cost" as resolved.
    - timeline_constraints: Target launch date, milestones, or schedule constraints. Never treat "ASAP" or "soon" as resolved.
-   - users_roles: End users, customer accounts/guest access, and staff or admin roles.
+   - users_roles: End users, customer accounts/guest access, and staff or admin roles (do not invent customer or staff roles for a single-owner personal portfolio).
    - functional_scope: Core user workflows, features, and business rules.
    - design_ux: Brand assets, visual direction, and responsive/device UX.
    - infrastructure_hosting: Domain ownership, hosting platform, and deployment responsibility.
    - security_privacy: Client-specific privacy, compliance (e.g. GDPR/PCI/HIPAA/DPDP), or organization access policies (e.g. 2FA/SSO). Never ask whether developers should implement basic HTTPS, password hashing, or input validation.
    - maintenance_support: Post-launch content/data ownership and support arrangements (not routine developer backups).
    - acceptance_criteria: Business acceptance criteria and launch sign-off expectations.
-   - integrations: Relevant third-party services (email/SMS/WhatsApp notifications, analytics, CRM, ERP, APIs) when implied by workflows; flag tentative/future-phase items ("may add later") as UNCLEAR.
-   - payments: Payment methods, gateways, currency, and tax/invoicing ONLY when commerce, checkout, paid bookings, food delivery, or subscriptions apply.
-   - delivery_fulfillment: Shipping zones, delivery fees, pickup, or perishable handling ONLY when physical goods, food delivery, or e-commerce fulfillment apply.
-8. Only emit MISSING items for dimensions that are genuinely applicable to the requested project and not already resolved in <client_request>. Do not emit irrelevant dimensions (e.g. shipping or payments for an unpaid internal staff tool).
-9. For clarification_questions, generate at most one clear, specific, non-duplicate question per UNCLEAR or MISSING item linked via target_item_id. Never repeat information already stated. Do not include priority or impact scores.
-10. If a single sentence combines an independently verifiable concrete requirement with a subjective, ambiguous, or tentative expectation (e.g. "work on desktop and mobile browsers and have a clean, professional interface" or "support 200 users initially and scale smoothly later"), separate them into distinct requirement items when each part is independently assessable, attaching each item's exact verbatim substring as evidence_quote (CONFIRMED for concrete browser support or explicit user counts; UNCLEAR for subjective UI aesthetics or undefined future scaling). Never split trivial word pairs or fabricate quotations."""
+   - integrations: Relevant third-party services (email/SMS/WhatsApp notifications, analytics, CRM, ERP, APIs) when implied by workflows; flag tentative items ("may add later") as UNCLEAR, and treat items explicitly excluded from current scope ("not part of the current scope") as out of scope rather than Phase 1 commitments.
+   - payments: Payment methods, gateways, currency, and tax/invoicing ONLY when commerce, checkout, paid bookings, food delivery, or subscriptions apply and are not explicitly excluded.
+   - delivery_fulfillment: Shipping zones, delivery fees, pickup, or perishable handling ONLY when physical goods, food delivery, or e-commerce fulfillment apply and are not explicitly excluded.
+8. Only emit MISSING items for dimensions that are genuinely applicable to the requested project and not already resolved or explicitly excluded in <client_request>. Never treat an explicit exclusion (e.g. "does not require online payments" or "no physical product delivery") as a MISSING gap or an implementation deliverable.
+9. For clarification_questions, generate at most one clear, specific, non-duplicate question per relevant UNCLEAR or MISSING item linked via target_item_id. Never ask about capabilities explicitly excluded from current scope, never repeat information already stated, and do not include priority or impact scores.
+10. If a single sentence combines two distinct statements — such as an independently verifiable requirement paired with a subjective/tentative expectation (e.g. "work on desktop and mobile browsers and have a clean, professional interface" or "support 200 users initially and scale smoothly later") OR a verified existing fact paired with an undecided decision (e.g. "I already own a domain name, but I have not selected a hosting provider yet") — separate them into distinct requirement items: attach the exact verbatim substring as evidence_quote for CONFIRMED/UNCLEAR items, and use proposed_status=MISSING with evidence_quote=null for any undecided item. Never fabricate quotations."""
 
 
 class GeminiIntegrationError(Exception):

@@ -497,3 +497,210 @@ def test_confirmed_implementation_features_remain_deliverables_while_unverified_
     assert not is_deliverable_eligible(requirements[2])
     assert not is_deliverable_eligible(requirements[6])
     assert not is_deliverable_eligible(requirements[7])
+
+
+def test_out_of_current_scope_unclear_suppresses_question_while_ambiguous_future_phase_keeps_question() -> None:
+    """Explicit out-of-scope future items omit questions, while ambiguous future items keep clarifying questions."""
+    excluded_future = RequirementItem(
+        id="req-ga",
+        title="Google Analytics (Future Phase)",
+        description="Optional future analytics integration excluded from current scope.",
+        status=RequirementStatus.UNCLEAR,
+        evidence_quote="We may consider adding Google Analytics in a future phase, but it is not part of the current scope.",
+        evidence_status=EvidenceStatus.VERIFIED,
+        evidence_note="Future-phase consideration explicitly excluded from the current project scope.",
+    )
+    ambiguous_future = RequirementItem(
+        id="req-wa",
+        title="WhatsApp Notifications",
+        description="Tentative future notification integration.",
+        status=RequirementStatus.UNCLEAR,
+        evidence_quote="We may add WhatsApp notifications in a future phase.",
+        evidence_status=EvidenceStatus.VERIFIED,
+    )
+
+    questions, _ = build_clarification_questions(
+        [excluded_future, ambiguous_future],
+        [
+            ExtractedClarificationCandidate(
+                id="cq-ga",
+                question="Do you want Google Analytics integrated now?",
+                target_item_id="req-ga",
+                rationale="Clarify analytics.",
+            ),
+            ExtractedClarificationCandidate(
+                id="cq-wa",
+                question="Should WhatsApp notifications be included in Phase 1 or deferred?",
+                target_item_id="req-wa",
+                rationale="Clarify phase boundary.",
+            ),
+        ],
+    )
+
+    assert [q.target_item_id for q in questions] == ["req-wa"]
+
+
+def test_negated_exclusion_and_owned_domain_excluded_from_deliverables() -> None:
+    """Owned domain preconditions and explicit scope exclusions stay out of actionable deliverables."""
+    raw_request = (
+        "Build a portfolio website. The website does not require online payments. "
+        "I already own a domain name. We may consider adding Google Analytics in a future phase, "
+        "but it is not part of the current scope."
+    )
+    payload = ExtractedAnalysisPayload(
+        requirements=[
+            ExtractedRequirementCandidate(
+                id="req-portfolio",
+                title="Portfolio Showcase",
+                description="Showcase design portfolio work.",
+                proposed_status=RequirementStatus.CONFIRMED,
+                evidence_quote="Build a portfolio website",
+                category="functional_scope",
+            ),
+            ExtractedRequirementCandidate(
+                id="req-domain",
+                title="Existing Domain Ownership",
+                description="Client already owns domain.",
+                proposed_status=RequirementStatus.CONFIRMED,
+                evidence_quote="I already own a domain name",
+                category="infrastructure_hosting",
+            ),
+            ExtractedRequirementCandidate(
+                id="req-no-pay",
+                title="No Online Payments",
+                description="Website does not require online payments.",
+                proposed_status=RequirementStatus.CONFIRMED,
+                evidence_quote="The website does not require online payments.",
+                category="payments",
+            ),
+            ExtractedRequirementCandidate(
+                id="req-ga",
+                title="Google Analytics (Future Phase)",
+                description="Deferred to a future phase and excluded from current scope.",
+                proposed_status=RequirementStatus.UNCLEAR,
+                evidence_quote="We may consider adding Google Analytics in a future phase, but it is not part of the current scope.",
+                category="integrations",
+            ),
+        ],
+        clarification_questions=[],
+    )
+
+    response = build_analysis_response(raw_request, payload)
+    deliverable_source_ids = [d.source_requirement_id for d in response.project_brief.deliverables]
+    assert deliverable_source_ids == ["req-portfolio"]
+    assert "Existing Domain Ownership" in response.project_brief.rendered_markdown
+    assert all("analytics" not in q.question.lower() for q in response.clarification_questions)
+
+
+def test_deliverables_preserve_positive_features_with_incidental_negation_while_blocking_exclusions() -> None:
+    """Bug 4 regression: positive deliverables mentioning incidental negation remain eligible, while capability exclusions do not."""
+    requirements = [
+        RequirementItem(
+            id="del-tax",
+            title="Optional Tax Handling",
+            description="Digital goods not required to calculate physical weight.",
+            status=RequirementStatus.CONFIRMED,
+            evidence_quote="Digital goods not required to calculate physical weight.",
+            evidence_status=EvidenceStatus.VERIFIED,
+        ),
+        RequirementItem(
+            id="del-guest",
+            title="Guest Checkout Flow",
+            description="No shipping address required for e-books.",
+            status=RequirementStatus.CONFIRMED,
+            evidence_quote="no shipping needed for e-books",
+            evidence_status=EvidenceStatus.VERIFIED,
+        ),
+        RequirementItem(
+            id="excl-pay",
+            title="Online Payments",
+            description="The website does not require online payments.",
+            status=RequirementStatus.CONFIRMED,
+            evidence_quote="The website does not require online payments.",
+            evidence_status=EvidenceStatus.VERIFIED,
+        ),
+        RequirementItem(
+            id="excl-ship",
+            title="No Physical Product Delivery",
+            description="Physical delivery is excluded.",
+            status=RequirementStatus.CONFIRMED,
+            evidence_quote="no physical product delivery",
+            evidence_status=EvidenceStatus.VERIFIED,
+        ),
+    ]
+    assert is_deliverable_eligible(requirements[0]) is True
+    assert is_deliverable_eligible(requirements[1]) is True
+    assert is_deliverable_eligible(requirements[2]) is False
+    assert is_deliverable_eligible(requirements[3]) is False
+    assert [d.source_requirement_id for d in build_deliverables(requirements)] == ["del-tax", "del-guest"]
+
+
+def test_deliverable_eligibility_matches_capability_noun_domains_accurately() -> None:
+    """Finding D: cross-domain incidental negation stays eligible while capability-matched exclusions are blocked."""
+    digital_receipts = RequirementItem(
+        id="del-receipts",
+        title="Digital Payment Receipts",
+        description="Digital goods have no shipping.",
+        status=RequirementStatus.CONFIRMED,
+        evidence_quote="Digital goods have no shipping.",
+        evidence_status=EvidenceStatus.VERIFIED,
+    )
+    checkout_scope_rule = RequirementItem(
+        id="excl-checkout-scope",
+        title="Checkout Scope Rule",
+        description="Does not require online payments.",
+        status=RequirementStatus.CONFIRMED,
+        evidence_quote="Does not require online payments.",
+        evidence_status=EvidenceStatus.VERIFIED,
+    )
+    assert is_deliverable_eligible(digital_receipts) is True
+    assert is_deliverable_eligible(checkout_scope_rule) is False
+    assert [d.source_requirement_id for d in build_deliverables([digital_receipts, checkout_scope_rule])] == [
+        "del-receipts"
+    ]
+
+
+def test_existing_infrastructure_and_capacity_constraints_excluded_while_buildable_features_remain() -> None:
+    """Finding D: internal infra & initial capacity constraints stay out of deliverables while buildable infra & feature modules remain."""
+    items = [
+        RequirementItem(
+            id="c-azure",
+            title="Hosting Environment",
+            description="Must run strictly on internal Azure Kubernetes infrastructure.",
+            status=RequirementStatus.CONFIRMED,
+            evidence_quote="runs strictly on our internal Azure Kubernetes infrastructure",
+            evidence_status=EvidenceStatus.VERIFIED,
+        ),
+        RequirementItem(
+            id="c-cap",
+            title="Initial Employee Capacity",
+            description="The system must support 350 employees initially.",
+            status=RequirementStatus.CONFIRMED,
+            evidence_quote="It must initially support 350 employees",
+            evidence_status=EvidenceStatus.VERIFIED,
+        ),
+        RequirementItem(
+            id="d-aws",
+            title="Configure AWS Cloud Environment",
+            description="Set up and configure AWS VPC, ECS, and RDS infrastructure.",
+            status=RequirementStatus.CONFIRMED,
+            evidence_quote="configure AWS VPC and ECS hosting",
+            evidence_status=EvidenceStatus.VERIFIED,
+        ),
+        RequirementItem(
+            id="d-dir",
+            title="Employee Directory Dashboard",
+            description="Build an employee directory dashboard supporting up to 350 employees.",
+            status=RequirementStatus.CONFIRMED,
+            evidence_quote="employee directory dashboard for up to 350 employees",
+            evidence_status=EvidenceStatus.VERIFIED,
+        ),
+    ]
+    assert is_deliverable_eligible(items[0], "infrastructure_hosting") is False
+    assert is_deliverable_eligible(items[1], "functional_scope") is False
+    assert is_deliverable_eligible(items[2], "infrastructure_hosting") is True
+    assert is_deliverable_eligible(items[3], "functional_scope") is True
+
+    brief = build_project_brief(items, {"c-azure": "infrastructure_hosting", "c-cap": "functional_scope"})
+    assert len(brief.confirmed_scope) == 4
+    assert [d.source_requirement_id for d in brief.deliverables] == ["d-aws", "d-dir"]
