@@ -1,5 +1,15 @@
 "use client";
 
+import { ActionFeedbackBanner } from "@/components/ActionFeedbackBanner";
+import {
+  BRIEF_EXPORT_FILENAME,
+  BRIEF_EXPORT_MIME_TYPE,
+  copyTextToClipboard,
+  downloadTextFile,
+  isBriefEdited,
+  validateBriefDraft,
+} from "@/lib/export";
+import { useTimedFeedback } from "@/lib/useTimedFeedback";
 import type { ProjectBrief } from "@/types/brief";
 
 interface EditableBriefPanelProps {
@@ -15,22 +25,64 @@ export function EditableBriefPanel({
   onChangeDraft,
   onResetDraft,
 }: EditableBriefPanelProps) {
-  const isEdited = draftMarkdown !== brief.rendered_markdown;
+  const { feedback, showFeedback } = useTimedFeedback();
+
+  const edited = isBriefEdited(draftMarkdown, brief.rendered_markdown);
+  const draftValidationError = validateBriefDraft(draftMarkdown);
+  const canExport = draftValidationError === null;
+
+  async function handleCopyMarkdown() {
+    const result = await copyTextToClipboard(draftMarkdown);
+    if (result.ok) {
+      showFeedback({ kind: "success", message: "Copied Markdown brief to clipboard." });
+    } else {
+      showFeedback({ kind: "error", message: result.error });
+    }
+  }
+
+  function handleDownloadMarkdown() {
+    const result = downloadTextFile(
+      draftMarkdown,
+      BRIEF_EXPORT_FILENAME,
+      BRIEF_EXPORT_MIME_TYPE
+    );
+    if (result.ok) {
+      showFeedback({ kind: "success", message: `Downloaded ${BRIEF_EXPORT_FILENAME}.` });
+    } else {
+      showFeedback({ kind: "error", message: result.error });
+    }
+  }
+
+  function handleReset() {
+    onResetDraft();
+    showFeedback({ kind: "success", message: "Restored generated project brief." });
+  }
 
   return (
     <section
       id="project-brief"
       aria-labelledby="project-brief-heading"
-      className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs"
+      className="scroll-mt-6 rounded-xl border border-slate-200 bg-white p-5 shadow-xs"
     >
-      <div className="mb-4 flex flex-wrap items-baseline justify-between gap-2 border-b border-slate-100 pb-3">
+      <div className="mb-4 flex flex-col gap-3 border-b border-slate-100 pb-3 sm:flex-row sm:items-start sm:justify-between">
         <div>
-          <h2
-            id="project-brief-heading"
-            className="text-base font-semibold text-slate-900"
-          >
-            Project brief
-          </h2>
+          <div className="flex flex-wrap items-center gap-2">
+            <h2
+              id="project-brief-heading"
+              className="text-base font-semibold text-slate-900"
+            >
+              Project brief
+            </h2>
+            <span
+              className={`inline-flex items-center rounded-md border px-2 py-0.5 text-xs font-medium ${
+                edited
+                  ? "border-amber-200 bg-amber-50 text-amber-800"
+                  : "border-slate-200 bg-slate-100 text-slate-700"
+              }`}
+            >
+              {edited ? "Unsaved edits" : "Generated version"}
+            </span>
+          </div>
           <p className="mt-0.5 text-xs text-slate-600">
             Built exclusively from verified confirmed requirements; unresolved items stay marked{" "}
             <code className="rounded bg-slate-100 px-1 py-0.5 text-[11px] text-slate-800">
@@ -40,16 +92,40 @@ export function EditableBriefPanel({
           </p>
         </div>
 
-        {isEdited ? (
+        <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            onClick={onResetDraft}
-            className="rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
+            onClick={handleCopyMarkdown}
+            disabled={!canExport}
+            className="rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-800 transition-colors hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 disabled:cursor-not-allowed disabled:opacity-50"
           >
-            Restore generated brief
+            Copy markdown
           </button>
-        ) : null}
+          <button
+            type="button"
+            onClick={handleDownloadMarkdown}
+            disabled={!canExport}
+            className="rounded-md border border-indigo-200 bg-indigo-50 px-2.5 py-1.5 text-xs font-medium text-indigo-800 transition-colors hover:bg-indigo-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            Download .md
+          </button>
+          {edited ? (
+            <button
+              type="button"
+              onClick={handleReset}
+              className="rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
+            >
+              Restore generated brief
+            </button>
+          ) : null}
+        </div>
       </div>
+
+      {feedback ? (
+        <div className="mb-4">
+          <ActionFeedbackBanner feedback={feedback} />
+        </div>
+      ) : null}
 
       <div className="space-y-4">
         <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3.5">
@@ -104,7 +180,7 @@ export function EditableBriefPanel({
               Editable brief draft (Markdown)
             </label>
             <span className="text-xs text-slate-500">
-              {isEdited ? "Edited locally" : "Matches verified brief"}
+              {edited ? "Edited locally" : "Matches generated brief"}
             </span>
           </div>
           <textarea
@@ -112,11 +188,27 @@ export function EditableBriefPanel({
             rows={10}
             value={draftMarkdown}
             onChange={(event) => onChangeDraft(event.target.value)}
-            className="block w-full resize-y rounded-lg border border-slate-300 bg-white px-3.5 py-3 font-mono text-xs leading-relaxed text-slate-900 focus:border-indigo-600 focus:outline-none focus:ring-2 focus:ring-indigo-600/20"
+            aria-invalid={draftValidationError !== null}
+            aria-describedby="editable-brief-help"
+            className={`block w-full resize-y rounded-lg border bg-white px-3.5 py-3 font-mono text-xs leading-relaxed text-slate-900 focus:outline-none focus:ring-2 ${
+              draftValidationError
+                ? "border-amber-400 focus:border-amber-600 focus:ring-amber-500/20"
+                : "border-slate-300 focus:border-indigo-600 focus:ring-indigo-600/20"
+            }`}
           />
-          <p className="mt-1.5 text-xs text-slate-500">
-            Editing this draft never alters the preserved original client request or source quotations.
-          </p>
+          {draftValidationError ? (
+            <p
+              id="editable-brief-help"
+              role="alert"
+              className="mt-1.5 text-xs font-medium text-amber-800"
+            >
+              {draftValidationError}
+            </p>
+          ) : (
+            <p id="editable-brief-help" className="mt-1.5 text-xs text-slate-500">
+              Editing this draft never alters the preserved original client request or verified requirement records.
+            </p>
+          )}
         </div>
       </div>
     </section>

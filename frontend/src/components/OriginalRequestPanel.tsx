@@ -40,8 +40,9 @@ export function OriginalRequestPanel({
 }: OriginalRequestPanelProps) {
   return (
     <aside
+      id="original-request-panel"
       aria-labelledby="original-request-heading"
-      className="space-y-4 lg:sticky lg:top-6"
+      className="scroll-mt-6 space-y-4 lg:sticky lg:top-6"
     >
       <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs">
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2">

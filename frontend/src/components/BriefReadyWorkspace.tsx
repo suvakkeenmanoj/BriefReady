@@ -9,7 +9,31 @@ import { OriginalRequestPanel } from "@/components/OriginalRequestPanel";
 import { RequestInputForm } from "@/components/RequestInputForm";
 import { RequirementsBoard } from "@/components/RequirementsBoard";
 import { ApiClientError, analyzeClientRequest } from "@/lib/api";
+import { toggleDeliverableById } from "@/lib/export";
 import type { AnalysisResponse, DeliverableItem, RequirementItem } from "@/types/brief";
+
+function scrollToTargetElement(elementId: string, shouldFocus: boolean) {
+  if (typeof document === "undefined" || typeof window === "undefined") {
+    return;
+  }
+
+  const target = document.getElementById(elementId);
+  if (!target) {
+    return;
+  }
+
+  const prefersReducedMotion = window.matchMedia(
+    "(prefers-reduced-motion: reduce)"
+  ).matches;
+  target.scrollIntoView({
+    behavior: prefersReducedMotion ? "auto" : "smooth",
+    block: "start",
+  });
+
+  if (shouldFocus && target instanceof HTMLElement) {
+    target.focus({ preventScroll: true });
+  }
+}
 
 export function BriefReadyWorkspace() {
   const [requestText, setRequestText] = useState("");
@@ -118,11 +142,22 @@ export function BriefReadyWorkspace() {
   }
 
   function handleToggleDeliverable(deliverableId: string) {
-    setDeliverables((prev) =>
-      prev.map((item) =>
-        item.id === deliverableId ? { ...item, completed: !item.completed } : item
-      )
-    );
+    setDeliverables((prev) => toggleDeliverableById(prev, deliverableId));
+  }
+
+  function handleSelectRequirement(requirementId: string) {
+    setHighlightedRequirementId(requirementId);
+    scrollToTargetElement(`req-${requirementId}`, true);
+  }
+
+  function handleHighlightQuote(quote: string) {
+    setHighlightedQuote(quote);
+    if (
+      typeof window !== "undefined" &&
+      window.matchMedia("(max-width: 1023px)").matches
+    ) {
+      scrollToTargetElement("original-request-panel", false);
+    }
   }
 
   return (
@@ -195,13 +230,13 @@ export function BriefReadyWorkspace() {
                   unclear={groupedRequirements.unclear}
                   missing={groupedRequirements.missing}
                   highlightedRequirementId={highlightedRequirementId}
-                  onHighlightQuote={(quote) => setHighlightedQuote(quote)}
+                  onHighlightQuote={handleHighlightQuote}
                 />
 
                 <ClarificationQuestionsPanel
                   questions={analysis.clarification_questions}
                   requirementMap={requirementMap}
-                  onSelectRequirement={(id) => setHighlightedRequirementId(id)}
+                  onSelectRequirement={handleSelectRequirement}
                 />
 
                 <EditableBriefPanel
@@ -217,7 +252,7 @@ export function BriefReadyWorkspace() {
                   deliverables={deliverables}
                   requirementMap={requirementMap}
                   onToggleDeliverable={handleToggleDeliverable}
-                  onSelectRequirement={(id) => setHighlightedRequirementId(id)}
+                  onSelectRequirement={handleSelectRequirement}
                 />
               </div>
             </div>

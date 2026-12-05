@@ -53,9 +53,10 @@ export function RequirementCard({
   return (
     <article
       id={`req-${item.id}`}
-      className={`rounded-lg border p-4 transition-colors ${
+      tabIndex={-1}
+      className={`scroll-mt-6 rounded-lg border p-4 transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 ${
         isHighlighted
-          ? "border-indigo-400 bg-indigo-50/40"
+          ? "border-indigo-400 bg-indigo-50/40 ring-2 ring-indigo-500/20"
           : "border-slate-200 bg-white"
       }`}
     >
