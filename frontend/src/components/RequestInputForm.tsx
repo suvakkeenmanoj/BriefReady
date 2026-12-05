@@ -1,6 +1,6 @@
 "use client";
 
-import type { FormEvent } from "react";
+import type { FormEvent, KeyboardEvent } from "react";
 import {
   MAX_CLIENT_REQUEST_CHARS,
   MIN_CLIENT_REQUEST_CHARS,
@@ -40,6 +40,15 @@ export function RequestInputForm({
     }
   }
 
+  function handleTextareaKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
+    if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
+      event.preventDefault();
+      if (canSubmit) {
+        event.currentTarget.form?.requestSubmit();
+      }
+    }
+  }
+
   return (
     <section
       id="request-input"
@@ -76,6 +85,7 @@ export function RequestInputForm({
             rows={hasAnalysis ? 5 : 8}
             value={value}
             onChange={(event) => onChange(event.target.value)}
+            onKeyDown={handleTextareaKeyDown}
             disabled={isLoading}
             placeholder={
               "Example:\nHi team, we need a booking website for our dental clinic so patients can pick a dentist and request an appointment slot online. Keep the design clean and super fast. Also send email confirmations. Let us know when you can start."

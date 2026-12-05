@@ -82,7 +82,9 @@ export function BriefReadyWorkspace() {
   }, [analysis]);
 
   async function handleAnalyze() {
-    activeRequestController.current?.abort();
+    if (activeRequestController.current !== null) {
+      return;
+    }
     const controller = new AbortController();
     activeRequestController.current = controller;
 
@@ -139,6 +141,16 @@ export function BriefReadyWorkspace() {
     setDeliverables([]);
     setHighlightedQuote(null);
     setHighlightedRequirementId(null);
+
+    if (typeof window !== "undefined") {
+      window.requestAnimationFrame(() => {
+        scrollToTargetElement("request-input", false);
+        const textarea = document.getElementById("client-request-textarea");
+        if (textarea instanceof HTMLElement) {
+          textarea.focus({ preventScroll: true });
+        }
+      });
+    }
   }
 
   function handleToggleDeliverable(deliverableId: string) {

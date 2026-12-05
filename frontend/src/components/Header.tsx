@@ -29,8 +29,8 @@ export function Header({ hasAnalysis, onResetWorkspace }: HeaderProps) {
           </div>
         </div>
 
-        <div className="flex items-center gap-3">
-          {hasAnalysis ? (
+        {hasAnalysis ? (
+          <div className="flex items-center gap-3">
             <button
               type="button"
               onClick={onResetWorkspace}
@@ -38,15 +38,8 @@ export function Header({ hasAnalysis, onResetWorkspace }: HeaderProps) {
             >
               Start new request
             </button>
-          ) : (
-            <a
-              href="#request-input"
-              className="inline-flex items-center justify-center rounded-lg bg-indigo-700 px-3.5 py-2 text-sm font-medium text-white shadow-xs transition-colors hover:bg-indigo-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
-            >
-              Analyze a request
-            </a>
-          )}
-        </div>
+          </div>
+        ) : null}
       </div>
     </header>
   );
