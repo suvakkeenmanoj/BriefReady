@@ -386,3 +386,83 @@ def test_extract_distinguishes_auth_failure_and_sets_bounded_thinking_for_gemini
         )
     assert exc_info.value.status_code == 502
     assert "authentication" in exc_info.value.message.lower()
+
+
+def test_default_timeout_coordinated_and_bounded_transient_retry_recovers() -> None:
+    """Default 45s timeout matches frontend budget and fast 503/504 recovers cleanly with at most 1 retry."""
+    default_settings = Settings(_env_file=None, gemini_api_key="dummy", gemini_model="gemini-3.5-flash")
+    assert default_settings.gemini_timeout_seconds == 45.0
+
+    attempts = 0
+
+    async def transient_504_then_ok(**_):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise genai_errors.ServerError(
+                504,
+                {"error": {"code": 504, "message": "Temporary gateway timeout", "status": "DEADLINE_EXCEEDED"}},
+            )
+        return SimpleNamespace(text=json.dumps({"requirements": [], "clarification_questions": []}))
+
+    fake_client = _make_fake_client(transient_504_then_ok)
+    result = asyncio.run(
+        GeminiRequirementExtractor(
+            _settings(gemini_timeout_seconds=45.0),
+            client_factory=lambda _: fake_client,
+            retry_backoff_seconds=0.0,
+        ).extract("Build a B2B SaaS project management platform.")
+    )
+    assert attempts == 2
+    assert result.requirements == []
+
+
+def test_non_retryable_errors_and_insufficient_budget_never_retry() -> None:
+    """429, 403, client timeouts, and low-budget 504 never consume extra quota via retries."""
+    for error_factory in (
+        lambda: genai_errors.APIError(
+            429, {"error": {"code": 429, "message": "Quota exceeded", "status": "RESOURCE_EXHAUSTED"}}
+        ),
+        lambda: genai_errors.APIError(
+            403, {"error": {"code": 403, "message": "Forbidden", "status": "PERMISSION_DENIED"}}
+        ),
+        lambda: httpx.ReadTimeout("client timeout"),
+    ):
+        attempts = 0
+
+        async def fail_once(factory=error_factory, **_):
+            nonlocal attempts
+            attempts += 1
+            raise factory()
+
+        with pytest.raises(GeminiIntegrationError):
+            asyncio.run(
+                GeminiRequirementExtractor(
+                    _settings(gemini_timeout_seconds=45.0),
+                    client_factory=lambda _: _make_fake_client(fail_once),
+                    retry_backoff_seconds=0.0,
+                ).extract("Build a SaaS project management workspace.")
+            )
+        assert attempts == 1
+
+    # 504 with insufficient remaining budget (e.g. 5s total < 12s minimum retry headroom) also stays 1 call
+    low_budget_attempts = 0
+
+    async def fail_504(**_):
+        nonlocal low_budget_attempts
+        low_budget_attempts += 1
+        raise genai_errors.ServerError(
+            504,
+            {"error": {"code": 504, "message": "Deadline exceeded", "status": "DEADLINE_EXCEEDED"}},
+        )
+
+    with pytest.raises(GeminiIntegrationError) as exc_info:
+        asyncio.run(
+            GeminiRequirementExtractor(
+                _settings(gemini_timeout_seconds=5.0),
+                client_factory=lambda _: _make_fake_client(fail_504),
+                retry_backoff_seconds=0.0,
+            ).extract("Build a SaaS project management workspace.")
+        )
+    assert exc_info.value.status_code == 504
+    assert low_budget_attempts == 1

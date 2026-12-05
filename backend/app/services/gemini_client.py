@@ -45,7 +45,8 @@ Rules you must follow strictly:
    - payments: Payment methods, gateways, currency, and tax/invoicing ONLY when commerce, checkout, paid bookings, food delivery, or subscriptions apply.
    - delivery_fulfillment: Shipping zones, delivery fees, pickup, or perishable handling ONLY when physical goods, food delivery, or e-commerce fulfillment apply.
 8. Only emit MISSING items for dimensions that are genuinely applicable to the requested project and not already resolved in <client_request>. Do not emit irrelevant dimensions (e.g. shipping or payments for an unpaid internal staff tool).
-9. For clarification_questions, generate at most one clear, specific, non-duplicate question per UNCLEAR or MISSING item linked via target_item_id. Never repeat information already stated. Do not include priority or impact scores."""
+9. For clarification_questions, generate at most one clear, specific, non-duplicate question per UNCLEAR or MISSING item linked via target_item_id. Never repeat information already stated. Do not include priority or impact scores.
+10. If a single sentence combines an independently verifiable concrete requirement with a subjective, ambiguous, or tentative expectation (e.g. "work on desktop and mobile browsers and have a clean, professional interface" or "support 200 users initially and scale smoothly later"), separate them into distinct requirement items when each part is independently assessable, attaching each item's exact verbatim substring as evidence_quote (CONFIRMED for concrete browser support or explicit user counts; UNCLEAR for subjective UI aesthetics or undefined future scaling). Never split trivial word pairs or fabricate quotations."""
 
 
 class GeminiIntegrationError(Exception):
@@ -111,6 +112,10 @@ def _format_extraction_prompt(client_request: str) -> str:
     )
 
 
+_MIN_RETRY_REMAINING_SECONDS = 12.0
+_MAX_504_ELAPSED_FRACTION = 0.55
+
+
 def _is_rate_limit_error(exc: genai_errors.APIError) -> bool:
     """Return True when a Gemini APIError indicates rate limiting or quota exhaustion."""
     return exc.code == 429 or (exc.status or "").upper() == "RESOURCE_EXHAUSTED"
@@ -127,6 +132,40 @@ def _is_auth_error(exc: genai_errors.APIError) -> bool:
         "UNAUTHENTICATED",
         "PERMISSION_DENIED",
     }
+
+
+def _is_transient_retryable_error(exc: Exception) -> bool:
+    """Return True only for transient upstream availability/gateway or connection errors."""
+    if isinstance(exc, (httpx.ConnectError, httpx.RemoteProtocolError)):
+        return True
+    if isinstance(exc, genai_errors.APIError):
+        if _is_rate_limit_error(exc) or _is_auth_error(exc):
+            return False
+        status = (exc.status or "").upper()
+        return exc.code in (503, 504) or status in {"UNAVAILABLE", "DEADLINE_EXCEEDED"}
+    return False
+
+
+def _can_retry_transient(
+    exc: Exception,
+    *,
+    attempt: int,
+    max_retries: int,
+    attempt_elapsed_seconds: float,
+    total_timeout_seconds: float,
+    remaining_seconds: float,
+) -> bool:
+    """Enforce bounded retries with remaining-budget and 504 elapsed safeguards."""
+    if attempt >= max_retries:
+        return False
+    if not _is_transient_retryable_error(exc):
+        return False
+    if remaining_seconds < _MIN_RETRY_REMAINING_SECONDS:
+        return False
+    if isinstance(exc, genai_errors.APIError) and _is_provider_timeout_error(exc):
+        if attempt_elapsed_seconds >= total_timeout_seconds * _MAX_504_ELAPSED_FRACTION:
+            return False
+    return True
 
 
 def _build_thinking_config(model_name: str) -> genai_types.ThinkingConfig | None:
@@ -147,9 +186,14 @@ class GeminiRequirementExtractor:
         self,
         settings: Settings,
         client_factory: Callable[[Settings], Any] | None = None,
+        *,
+        max_transient_retries: int = 1,
+        retry_backoff_seconds: float = 0.4,
     ) -> None:
         self._settings = settings
         self._client_factory = client_factory or _build_default_client
+        self._max_transient_retries = max(0, max_transient_retries)
+        self._retry_backoff_seconds = max(0.0, retry_backoff_seconds)
 
     async def extract(
         self,
@@ -185,7 +229,7 @@ class GeminiRequirementExtractor:
                 message="Gemini model is not configured on the server.",
             )
 
-        client = self._client_factory(self._settings)
+        total_timeout_seconds = self._settings.gemini_timeout_seconds
         config = genai_types.GenerateContentConfig(
             system_instruction=_SYSTEM_INSTRUCTION,
             temperature=0.0,
@@ -196,21 +240,71 @@ class GeminiRequirementExtractor:
         )
         contents = _format_extraction_prompt(client_request)
         started_at = time.perf_counter()
+        deadline = started_at + total_timeout_seconds
         logger.info(
             "stage=gemini_request_start request_id=%s model=%s timeout_s=%.1f",
             trace_id,
             model_name,
-            self._settings.gemini_timeout_seconds,
+            total_timeout_seconds,
         )
 
+        response: Any = None
         try:
-            async with _managed_async_client(client) as async_client:
-                with anyio.fail_after(self._settings.gemini_timeout_seconds):
-                    response = await async_client.models.generate_content(
-                        model=model_name,
-                        contents=contents,
-                        config=config,
+            attempt = 0
+            while True:
+                remaining_seconds = deadline - time.perf_counter()
+                if remaining_seconds <= 0:
+                    raise TimeoutError("Gemini request deadline exceeded.")
+                attempt_settings = (
+                    self._settings
+                    if attempt == 0
+                    else self._settings.model_copy(
+                        update={"gemini_timeout_seconds": min(total_timeout_seconds, remaining_seconds)}
                     )
+                )
+                attempt_started = time.perf_counter()
+                client = self._client_factory(attempt_settings)
+                try:
+                    async with _managed_async_client(client) as async_client:
+                        with anyio.fail_after(remaining_seconds):
+                            response = await async_client.models.generate_content(
+                                model=model_name,
+                                contents=contents,
+                                config=config,
+                            )
+                    break
+                except Exception as exc:
+                    attempt_elapsed = time.perf_counter() - attempt_started
+                    remaining_after = deadline - time.perf_counter()
+                    if _can_retry_transient(
+                        exc,
+                        attempt=attempt,
+                        max_retries=self._max_transient_retries,
+                        attempt_elapsed_seconds=attempt_elapsed,
+                        total_timeout_seconds=total_timeout_seconds,
+                        remaining_seconds=remaining_after,
+                    ):
+                        backoff = min(
+                            self._retry_backoff_seconds,
+                            max(0.0, remaining_after - _MIN_RETRY_REMAINING_SECONDS),
+                        )
+                        provider_status = getattr(exc, "code", None)
+                        logger.warning(
+                            "stage=gemini_request_retry request_id=%s model=%s attempt=%d "
+                            "elapsed_ms=%d provider_status=%s error_category=%s backoff_s=%.2f",
+                            trace_id,
+                            model_name,
+                            attempt + 1,
+                            _elapsed_ms(attempt_started),
+                            provider_status,
+                            type(exc).__name__,
+                            backoff,
+                        )
+                        if backoff > 0:
+                            await anyio.sleep(backoff)
+                        attempt += 1
+                        continue
+                    raise
         except (TimeoutError, httpx.TimeoutException) as exc:
             logger.warning(
                 "stage=gemini_request_failed request_id=%s model=%s elapsed_ms=%d "

@@ -2,6 +2,7 @@
 
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+import re
 import unicodedata
 
 from app.schemas.brief import (
@@ -41,6 +42,20 @@ _PUNCTUATION_MAP = str.maketrans(
 )
 
 _IGNORED_CHARS = frozenset({"\u200b", "\u200c", "\u200d", "\ufeff", "\u00ad"})
+
+_MIXED_PLATFORM_UI_RE = re.compile(
+    r"(?P<left>(?:(?:work(?:s|ing)?\s+on|support(?:s|ing)?)\s+)?(?:desktop\s+and\s+mobile(?:\s+browsers?)?|mobile\s+and\s+desktop(?:\s+browsers?)?|ios\s+and\s+android(?:\s+apps?)?|web\s+and\s+mobile(?:\s+apps?)?))"
+    r"\s*(?:,\s*and|and)\s+"
+    r"(?P<right>(?:have\s+(?:a\s+)?|with\s+(?:a\s+)?|deliver\s+(?:a\s+)?|maintain\s+(?:a\s+)?|be\s+)?(?:clean|professional|modern|sleek|minimalist|premium|intuitive|attractive|user[- ]friendly|fast|super\s+fast)[^.;\n]*)",
+    re.IGNORECASE,
+)
+
+_MIXED_CAPACITY_SCALING_RE = re.compile(
+    r"(?P<left>(?:initially\s+)?(?:support|handle|serve|accommodate|launch\s+(?:for|with))\s+(?:up\s+to\s+|at\s+least\s+)?\d[\d,]*\+?\s+(?:employees?|users?|staff|members?|customers?|patients?|concurrent\s+users?)(?:\s+initially)?)"
+    r"\s*(?:,\s*and|and)\s+"
+    r"(?P<right>[^.;\n]*\b(?:scale|scaling|scalability|grow|growth|expand|expansion|future|as\s+(?:the\s+)?(?:company|team|organization|business)\s+grows)[^.;\n]*)",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -174,6 +189,89 @@ def _resolve_unique_id(raw_id: str, index: int, used_ids: set[str]) -> str:
     return generated
 
 
+def _split_mixed_unclear_item(
+    original_request: str,
+    item: RequirementItem,
+    used_ids: set[str],
+    category_by_id: dict[str, str],
+) -> list[RequirementItem] | None:
+    """Split verified UNCLEAR items containing distinct concrete + subjective clauses."""
+    if (
+        item.status != RequirementStatus.UNCLEAR
+        or item.evidence_status != EvidenceStatus.VERIFIED
+        or not item.evidence_quote
+    ):
+        return None
+
+    platform_match = _MIXED_PLATFORM_UI_RE.search(item.evidence_quote)
+    if platform_match is not None:
+        left_res = verify_quote(original_request, platform_match.group("left"))
+        right_res = verify_quote(original_request, platform_match.group("right"))
+        if (
+            left_res.is_verified
+            and left_res.matched_quote is not None
+            and right_res.is_verified
+            and right_res.matched_quote is not None
+        ):
+            confirmed_id = _resolve_unique_id(f"{item.id}-confirmed", len(used_ids), used_ids)
+            category_by_id.setdefault(confirmed_id, "functional_scope")
+            if item.id not in category_by_id:
+                category_by_id[item.id] = "design_ux"
+            return [
+                RequirementItem(
+                    id=confirmed_id,
+                    title="Responsive Desktop and Mobile Browser Support",
+                    description="Verified cross-device support explicitly stated in the client request.",
+                    status=RequirementStatus.CONFIRMED,
+                    evidence_quote=left_res.matched_quote,
+                    evidence_status=EvidenceStatus.VERIFIED,
+                ),
+                RequirementItem(
+                    id=item.id,
+                    title="Visual Design and Interface Polish",
+                    description=item.description,
+                    status=RequirementStatus.UNCLEAR,
+                    evidence_quote=right_res.matched_quote,
+                    evidence_status=EvidenceStatus.VERIFIED,
+                    evidence_note=item.evidence_note,
+                ),
+            ]
+
+    capacity_match = _MIXED_CAPACITY_SCALING_RE.search(item.evidence_quote)
+    if capacity_match is not None:
+        left_res = verify_quote(original_request, capacity_match.group("left"))
+        right_res = verify_quote(original_request, capacity_match.group("right"))
+        if (
+            left_res.is_verified
+            and left_res.matched_quote is not None
+            and right_res.is_verified
+            and right_res.matched_quote is not None
+        ):
+            confirmed_id = _resolve_unique_id(f"{item.id}-confirmed", len(used_ids), used_ids)
+            category_by_id.setdefault(confirmed_id, "functional_scope")
+            return [
+                RequirementItem(
+                    id=confirmed_id,
+                    title="Initial User Capacity",
+                    description="Concrete initial user capacity stated in the client request.",
+                    status=RequirementStatus.CONFIRMED,
+                    evidence_quote=left_res.matched_quote,
+                    evidence_status=EvidenceStatus.VERIFIED,
+                ),
+                RequirementItem(
+                    id=item.id,
+                    title="Future Scalability Expectations",
+                    description=item.description,
+                    status=RequirementStatus.UNCLEAR,
+                    evidence_quote=right_res.matched_quote,
+                    evidence_status=EvidenceStatus.VERIFIED,
+                    evidence_note=item.evidence_note,
+                ),
+            ]
+
+    return None
+
+
 def verify_requirements(
     original_request: str,
     candidates: Sequence[ExtractedRequirementCandidate],
@@ -248,16 +346,24 @@ def verify_requirements(
 
         # proposed_status == RequirementStatus.UNCLEAR
         if quote_result.is_verified and quote_result.matched_quote is not None:
-            verified_items.append(
-                RequirementItem(
-                    id=resolved_id,
-                    title=candidate.title,
-                    description=candidate.description,
-                    status=RequirementStatus.UNCLEAR,
-                    evidence_quote=quote_result.matched_quote,
-                    evidence_status=EvidenceStatus.VERIFIED,
-                )
+            unclear_item = RequirementItem(
+                id=resolved_id,
+                title=candidate.title,
+                description=candidate.description,
+                status=RequirementStatus.UNCLEAR,
+                evidence_quote=quote_result.matched_quote,
+                evidence_status=EvidenceStatus.VERIFIED,
             )
+            split_items = _split_mixed_unclear_item(
+                original_request,
+                unclear_item,
+                used_ids,
+                category_by_id,
+            )
+            if split_items is not None:
+                verified_items.extend(split_items)
+            else:
+                verified_items.append(unclear_item)
         else:
             reason = quote_result.reason or "Supporting quotation could not be verified."
             if candidate.evidence_quote and candidate.evidence_quote.strip():

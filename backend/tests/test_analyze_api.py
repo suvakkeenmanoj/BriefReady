@@ -319,7 +319,7 @@ def test_analyze_endpoint_maps_provider_504_to_504_ai_timeout_and_logs_safely(
 
     assert resp.status_code == 504
     assert resp.json()["error_code"] == "ai_timeout"
-    assert mock_client.models_mock.call_count == 1
+    assert 1 <= mock_client.models_mock.call_count <= 2
     assert "stage=analysis_start" in caplog.text
     assert "stage=gemini_request_failed" in caplog.text
     assert "provider_status=504" in caplog.text

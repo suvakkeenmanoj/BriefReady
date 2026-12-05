@@ -217,3 +217,64 @@ def test_verify_reclassification_allows_verified_promotion_and_clears_quote_on_m
     assert moved_to_missing.status == RequirementStatus.MISSING
     assert moved_to_missing.evidence_quote is None
     assert moved_to_missing.evidence_status == EvidenceStatus.NOT_APPLICABLE
+
+
+def test_split_mixed_compound_platform_and_capacity_requirements_with_verified_quotes() -> None:
+    """Mixed verifiable + subjective HR statements separate cleanly with exact quotes for each half."""
+    original = (
+        "Build an HR management system. The application should work on desktop and mobile browsers "
+        "and have a clean, professional interface. The platform should initially support 200 employees "
+        "and scale smoothly as the company grows."
+    )
+    candidates = [
+        ExtractedRequirementCandidate(
+            id="req-ui",
+            title="Cross-browser support and interface design",
+            description="Support desktop/mobile browsers with clean professional UI.",
+            proposed_status=RequirementStatus.UNCLEAR,
+            evidence_quote=(
+                "work on desktop and mobile browsers and have a clean, professional interface"
+            ),
+            category="design_ux",
+        ),
+        ExtractedRequirementCandidate(
+            id="req-scale",
+            title="Employee capacity and future scaling",
+            description="Initially 200 employees and scale as company grows.",
+            proposed_status=RequirementStatus.UNCLEAR,
+            evidence_quote="initially support 200 employees and scale smoothly as the company grows",
+        ),
+        ExtractedRequirementCandidate(
+            id="req-trivial",
+            title="Visual pacing",
+            description="Modern and fast UI.",
+            proposed_status=RequirementStatus.CONFIRMED,
+            evidence_quote="modern and fast",  # fabricated: not in original -> downgraded, not split!
+        ),
+    ]
+
+    outcome = verify_requirements(original, candidates)
+    by_id = {item.id: item for item in outcome.requirements}
+
+    # Platform capability confirmed cleanly; subjective UI aesthetics stay UNCLEAR on original ID
+    assert by_id["req-ui-confirmed"].status == RequirementStatus.CONFIRMED
+    assert by_id["req-ui-confirmed"].evidence_status == EvidenceStatus.VERIFIED
+    assert by_id["req-ui-confirmed"].evidence_quote == "work on desktop and mobile browsers"
+
+    assert by_id["req-ui"].status == RequirementStatus.UNCLEAR
+    assert by_id["req-ui"].evidence_status == EvidenceStatus.VERIFIED
+    assert by_id["req-ui"].evidence_quote == "have a clean, professional interface"
+
+    # Initial user count confirmed cleanly; future scaling stays UNCLEAR on original ID
+    assert by_id["req-scale-confirmed"].status == RequirementStatus.CONFIRMED
+    assert by_id["req-scale-confirmed"].evidence_status == EvidenceStatus.VERIFIED
+    assert by_id["req-scale-confirmed"].evidence_quote == "initially support 200 employees"
+
+    assert by_id["req-scale"].status == RequirementStatus.UNCLEAR
+    assert by_id["req-scale"].evidence_status == EvidenceStatus.VERIFIED
+    assert by_id["req-scale"].evidence_quote == "scale smoothly as the company grows"
+
+    # Unverified item downgraded safely without splitting
+    assert by_id["req-trivial"].status == RequirementStatus.UNCLEAR
+    assert by_id["req-trivial"].evidence_status == EvidenceStatus.UNSUPPORTED
+    assert by_id["req-trivial"].evidence_quote is None

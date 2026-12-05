@@ -13,10 +13,27 @@ _COMMERCE_PAYMENT_TRIGGER_RE = re.compile(
     r"e-?commerce|online\s+(?:store|shop)|shopify|woocommerce|checkout|"
     r"shopping\s+cart|add\s+to\s+cart|payment|payments|"
     r"paid\s+(?:booking|consultation|plan|appointment)|"
-    r"subscription|recurring\s+billing|billing|invoice|invoicing|pricing\s+plan|"
+    r"subscriptions?|recurring\s+billing|billing|invoice|invoicing|pricing\s+plan|"
     r"food\s+delivery|meal\s+ordering|restaurant\s+marketplace|order\s+(?:food|meals?)|"
     r"sell\s+(?:products|goods|items|tickets|courses|chocolates?|cakes?|food|meals?|merchandise)|"
     r"accept\s+orders|place\s+orders|buy\s+online|monetiz\w+"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_COMPARATIVE_REFERENCE_RE = re.compile(
+    r"\b("
+    r"(?:simpler|cleaner|easier|faster|cheaper|better|lighter|smaller|stronger|similar|comparable|inspired|alternative)\s+(?:than|to|by)\s+[a-z0-9_-]+(?:\s+[a-z0-9_-]+)?"
+    r"|(?:look|looks|feel|feels|works?|built)\s+like\s+[a-z0-9_-]+(?:\s+[a-z0-9_-]+)?"
+    r"|unlike\s+[a-z0-9_-]+(?:\s+[a-z0-9_-]+)?"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_NON_PHYSICAL_DELIVERY_PHRASE_RE = re.compile(
+    r"\b("
+    r"(?:project|software|service|system|application|solution|feature|continuous|milestone|on[- ]time|sprint|agile|saas)\s+deliver(?:y|ies)"
+    r"|deliver(?:y|ies)\s+(?:timeline|schedule|date|milestone|milestones|pipeline|phase|cadence|model)"
     r")\b",
     re.IGNORECASE,
 )
@@ -38,7 +55,7 @@ _FOOD_DELIVERY_MARKETPLACE_RE = re.compile(
 )
 
 _SAAS_SUBSCRIPTION_RE = re.compile(
-    r"\b(saas|subscription|recurring\s+billing|monthly\s+billing|annual\s+plan|pricing\s+tiers?|seat-?based)\b",
+    r"\b(saas|subscriptions?|recurring\s+billing|monthly\s+billing|annual\s+plan|pricing\s+tiers?|seat-?based)\b",
     re.IGNORECASE,
 )
 
@@ -80,12 +97,20 @@ _UI_SIGNAL_RE = re.compile(
 
 # --- Concrete vs. Vague/Undecided Coverage Patterns ---
 
+_WRITTEN_NUMBER_WORDS = (
+    r"(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|"
+    r"fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|"
+    r"fifty|sixty|seventy|eighty|ninety|hundred|thousand|lakhs?|crores?|million|half|couple)"
+)
+
 _CONCRETE_BUDGET_RE = re.compile(
     r"(?:"
     r"(?:₹|\$|€|£|\b(?:inr|usd|eur|gbp|rs\.?)\b)\s*\d[\d,]*(?:\.\d+)?(?:\s*[kKlLmM]|\s*(?:lakhs?|crores?|thousand|million))?"
     r"|\b\d[\d,]*(?:\.\d+)?\s*(?:[kKlLmM]\b|\b(?:lakhs?|crores?|thousand|million)\b)?\s*(?:₹|\$|€|£|\b(?:inr|usd|eur|gbp|rs\.?)\b)"
     r"|\b\d[\d,]*(?:[kKlL])?\s+(?:budget|cap)\b"
     r"|\b(?:budget|cap)\s*(?:is|of|:|around|under|up\s+to)\s*(?:₹|\$|€|£|rs\.?)?\s*\d"
+    rf"|\b{_WRITTEN_NUMBER_WORDS}(?:[\s-]+{_WRITTEN_NUMBER_WORDS})*\s+(?:rupees?|inr|rs\.?|dollars?|usd|euros?|eur|pounds?|gbp)\b"
+    rf"|\b(?:budget|cap)\s*(?:is|of|:|around|under|up\s+to)\s+(?:{_WRITTEN_NUMBER_WORDS}[\s-]+)*(?:lakhs?|crores?|thousand|million)\b"
     r"|\b(?:fixed[- ]price|time\s+and\s+materials|monthly\s+retainer)\b"
     r")",
     re.IGNORECASE,
@@ -93,6 +118,16 @@ _CONCRETE_BUDGET_RE = re.compile(
 
 _VAGUE_BUDGET_RE = re.compile(
     r"\b(affordable|cheap|low[- ]cost|budget[- ]friendly|inexpensive|reasonable\s+(?:price|cost|budget))\b",
+    re.IGNORECASE,
+)
+
+_INDECISION_OR_DEFERRAL_RE = re.compile(
+    r"\b("
+    r"flexible|negotiable|undecided|tbd|to\s+be\s+(?:decided|determined|confirmed|finalized)"
+    r"|not\s+(?:sure|decided|finalized|fixed)|haven'?t\s+decided|has\s+not\s+been\s+decided"
+    r"|no\s+idea|open\s+to|pending|later(?:\s+on)?|phase\s*2|future\s+phase|eventually"
+    r"|down\s+the\s+line|maybe|might|could|asap|as\s+soon\s+as\s+possible|soon|no\s+rush"
+    r")\b",
     re.IGNORECASE,
 )
 
@@ -428,8 +463,18 @@ def _combined_context(original_request: str, requirements: Sequence[RequirementI
     return " ".join([original_request, *(_combined_req_text(r) for r in requirements)])
 
 
+def _strip_comparative_references(text: str) -> str:
+    """Remove comparative product mentions ('simpler than Shopify') before domain triggers."""
+    return _COMPARATIVE_REFERENCE_RE.sub(" ", text)
+
+
+def _strip_non_physical_delivery(text: str) -> str:
+    """Remove software/project delivery idioms before checking physical shipping triggers."""
+    return _NON_PHYSICAL_DELIVERY_PHRASE_RE.sub(" ", text)
+
+
 def _is_portfolio_only(original_request: str, requirements: Sequence[RequirementItem]) -> bool:
-    combined = _combined_context(original_request, requirements)
+    combined = _strip_comparative_references(_combined_context(original_request, requirements))
     if not _PORTFOLIO_SIGNAL_RE.search(combined):
         return False
     return not bool(
@@ -499,7 +544,7 @@ def _is_payments_applicable(
     original_request: str,
     requirements: Sequence[RequirementItem],
 ) -> bool:
-    combined = _combined_context(original_request, requirements)
+    combined = _strip_comparative_references(_combined_context(original_request, requirements))
     return bool(_COMMERCE_PAYMENT_TRIGGER_RE.search(combined))
 
 
@@ -507,7 +552,9 @@ def _is_delivery_applicable(
     original_request: str,
     requirements: Sequence[RequirementItem],
 ) -> bool:
-    combined = _combined_context(original_request, requirements)
+    combined = _strip_non_physical_delivery(
+        _strip_comparative_references(_combined_context(original_request, requirements))
+    )
     return bool(_PHYSICAL_DELIVERY_TRIGGER_RE.search(combined))
 
 
@@ -515,7 +562,7 @@ def _is_integrations_applicable(
     original_request: str,
     requirements: Sequence[RequirementItem],
 ) -> bool:
-    combined = _combined_context(original_request, requirements)
+    combined = _strip_comparative_references(_combined_context(original_request, requirements))
     return bool(_INTEGRATIONS_TRIGGER_RE.search(combined))
 
 
@@ -532,7 +579,7 @@ def _budget_covered(
         if category_by_id.get(item.id) == "budget" or _BUDGET_REQ_RE.search(text):
             if (
                 item.status == RequirementStatus.CONFIRMED
-                and _VAGUE_BUDGET_RE.search(text)
+                and (_VAGUE_BUDGET_RE.search(text) or _INDECISION_OR_DEFERRAL_RE.search(text))
                 and not _CONCRETE_BUDGET_RE.search(text)
             ):
                 continue
@@ -545,10 +592,16 @@ def _timeline_covered(
     requirements: Sequence[RequirementItem],
     category_by_id: Mapping[str, str],
 ) -> bool:
-    if _matches_any_requirement(
-        requirements, category_by_id, "timeline_constraints", _TIMELINE_REQ_RE
-    ):
-        return True
+    for item in requirements:
+        text = _combined_req_text(item)
+        if category_by_id.get(item.id) == "timeline_constraints" or _TIMELINE_REQ_RE.search(text):
+            if (
+                item.status == RequirementStatus.CONFIRMED
+                and _INDECISION_OR_DEFERRAL_RE.search(text)
+                and not _CONCRETE_TIMELINE_RE.search(text)
+            ):
+                continue
+            return True
     return bool(_CONCRETE_TIMELINE_RE.search(original_request))
 
 
@@ -612,7 +665,13 @@ def _design_ux_covered(
     requirements: Sequence[RequirementItem],
     category_by_id: Mapping[str, str],
 ) -> bool:
-    if _matches_any_requirement(requirements, category_by_id, "design_ux", _DESIGN_UX_REQ_RE):
+    if _matches_any_requirement(
+        requirements,
+        category_by_id,
+        "design_ux",
+        _DESIGN_UX_REQ_RE,
+        exclude_confirmed_if_matches=_INDECISION_OR_DEFERRAL_RE,
+    ):
         return True
     return bool(_DESIGN_UX_CONCRETE_RE.search(original_request))
 
@@ -622,30 +681,36 @@ def _hosting_covered(
     requirements: Sequence[RequirementItem],
     category_by_id: Mapping[str, str],
 ) -> bool:
-    if _HOSTING_INDECISION_RE.search(original_request):
+    cleaned_request = _strip_comparative_references(original_request)
+    if _HOSTING_INDECISION_RE.search(cleaned_request):
         for item in requirements:
             if item.status == RequirementStatus.CONFIRMED:
                 continue
             if category_by_id.get(item.id) == "infrastructure_hosting" or _HOSTING_REQ_RE.search(
-                _combined_req_text(item)
+                _strip_comparative_references(_combined_req_text(item))
             ):
                 return True
         return False
 
     for item in requirements:
         text = _combined_req_text(item)
+        cleaned_text = _strip_comparative_references(text)
         # Registered domain alone does not resolve hosting environment.
         if item.status == RequirementStatus.CONFIRMED:
-            if _HOSTING_INDECISION_RE.search(text):
+            if _HOSTING_INDECISION_RE.search(cleaned_text) or _INDECISION_OR_DEFERRAL_RE.search(
+                cleaned_text
+            ):
                 continue
-            if _HOSTING_REQ_RE.search(text):
+            if _HOSTING_REQ_RE.search(cleaned_text):
                 return True
             continue
 
-        if category_by_id.get(item.id) == "infrastructure_hosting" or _HOSTING_REQ_RE.search(text):
+        if category_by_id.get(item.id) == "infrastructure_hosting" or _HOSTING_REQ_RE.search(
+            cleaned_text
+        ):
             return True
 
-    return bool(_CONCRETE_HOSTING_RE.search(original_request))
+    return bool(_CONCRETE_HOSTING_RE.search(cleaned_request))
 
 
 def _security_covered(
@@ -739,6 +804,7 @@ def _payments_covered(
     requirements: Sequence[RequirementItem],
     category_by_id: Mapping[str, str],
 ) -> bool:
+    has_deferral = bool(_TENTATIVE_INTEGRATION_RE.search(original_request))
     for item in requirements:
         text = _combined_req_text(item)
         if item.status != RequirementStatus.CONFIRMED:
@@ -746,8 +812,26 @@ def _payments_covered(
                 return True
             continue
 
-        if _CONCRETE_PAYMENT_METHOD_RE.search(text):
+        if _CONCRETE_PAYMENT_METHOD_RE.search(text) and not (
+            _INDECISION_OR_DEFERRAL_RE.search(text) or _TENTATIVE_INTEGRATION_RE.search(text)
+        ):
             return True
+
+    if has_deferral or _INDECISION_OR_DEFERRAL_RE.search(original_request):
+        # Verify concrete payment wording outside deferral sentences before treating payments as resolved.
+        for item in requirements:
+            if item.status == RequirementStatus.CONFIRMED:
+                text = _combined_req_text(item)
+                if _CONCRETE_PAYMENT_METHOD_RE.search(text) and not _INDECISION_OR_DEFERRAL_RE.search(
+                    text
+                ):
+                    return True
+        non_deferred_sentences = [
+            sent
+            for sent in re.split(r"[.!?\n]+", original_request)
+            if not _INDECISION_OR_DEFERRAL_RE.search(sent) and not _TENTATIVE_INTEGRATION_RE.search(sent)
+        ]
+        return any(_CONCRETE_PAYMENT_METHOD_RE.search(sent) for sent in non_deferred_sentences)
 
     return bool(_CONCRETE_PAYMENT_METHOD_RE.search(original_request))
 

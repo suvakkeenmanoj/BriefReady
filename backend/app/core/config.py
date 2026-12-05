@@ -44,7 +44,7 @@ class Settings(BaseSettings):
 
     gemini_api_key: SecretStr | None = None
     gemini_model: str = ""
-    gemini_timeout_seconds: float = Field(default=30.0, gt=0.0, le=120.0)
+    gemini_timeout_seconds: float = Field(default=45.0, gt=0.0, le=120.0)
 
     @field_validator("cors_origins", mode="before")
     @classmethod

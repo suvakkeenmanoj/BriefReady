@@ -865,3 +865,293 @@ def test_personal_portfolio_receives_no_irrelevant_integration_or_payment_questi
     assert "req-gap-integrations" not in ids
     assert "req-gap-payments" not in ids
     assert "req-gap-delivery_fulfillment" not in ids
+
+
+def test_written_out_budgets_and_flexible_deferral_indecision_handling() -> None:
+    """Written-out budgets suppress budget gaps; flexible/deferred/ASAP wording keeps gaps open."""
+    for written_req in (
+        "Build a small business website. Our budget is one lakh rupees.",
+        "Build a SaaS dashboard. Our budget is fifty thousand dollars.",
+    ):
+        outcome = evaluate_completeness(written_req, [])
+        assert "req-gap-budget" not in {item.id for item in outcome.requirements}
+
+    flexible_req = (
+        "Build a B2B SaaS app. Target budget and timeline are still flexible. "
+        "We will decide on Stripe payment integration in phase 2 and need it ASAP."
+    )
+    flexible_verified = [
+        RequirementItem(
+            id="req-budget-flex",
+            title="Flexible Budget",
+            description="Target budget is still flexible.",
+            status=RequirementStatus.CONFIRMED,
+            evidence_quote="Target budget and timeline are still flexible",
+            evidence_status=EvidenceStatus.VERIFIED,
+        ),
+        RequirementItem(
+            id="req-timeline-flex",
+            title="ASAP Timeline",
+            description="Timeline is flexible / ASAP.",
+            status=RequirementStatus.CONFIRMED,
+            evidence_quote="timeline are still flexible",
+            evidence_status=EvidenceStatus.VERIFIED,
+        ),
+    ]
+    flex_outcome = evaluate_completeness(
+        flexible_req,
+        flexible_verified,
+        category_by_id={"req-budget-flex": "budget", "req-timeline-flex": "timeline_constraints"},
+    )
+    flex_ids = {item.id for item in flex_outcome.requirements}
+    assert "req-gap-budget" in flex_ids
+    assert "req-gap-timeline_constraints" in flex_ids
+    assert "req-gap-payments" in flex_ids
+
+
+def test_comparative_references_and_software_project_delivery_do_not_mis_trigger() -> None:
+    """Phrases like 'simpler than Shopify' and 'project delivery' never trigger shipping or Shopify hosting."""
+    request = (
+        "Build a SaaS project management workspace simpler than Shopify and cleaner than Asana "
+        "to improve software delivery milestones and project delivery speed."
+    )
+    verified = [
+        RequirementItem(
+            id="req-1",
+            title="Software project delivery workspace",
+            description="Workspace simpler than Shopify for faster project delivery.",
+            status=RequirementStatus.CONFIRMED,
+            evidence_quote="project management workspace simpler than Shopify",
+            evidence_status=EvidenceStatus.VERIFIED,
+        )
+    ]
+
+    outcome = evaluate_completeness(request, verified)
+    ids = {item.id for item in outcome.requirements}
+    assert "req-gap-delivery_fulfillment" not in ids
+    assert "req-gap-payments" not in ids
+    assert "req-gap-infrastructure_hosting" in ids
+
+
+def test_cross_domain_seven_project_regression_matrix() -> None:
+    """Validate applicability, separation, invariants, and deliverables across 7 software project types."""
+    settings = Settings(_env_file=None, gemini_api_key="dummy-key", gemini_model="gemini-3.5-flash")
+
+    scenarios = [
+        {
+            "name": "ecommerce",
+            "request": "Build an e-commerce website to sell handmade chocolates with UPI payments and order tracking.",
+            "payload": {
+                "requirements": [
+                    {
+                        "id": "r1",
+                        "title": "Chocolate e-commerce store",
+                        "description": "Sell handmade chocolates online.",
+                        "proposed_status": "CONFIRMED",
+                        "evidence_quote": "e-commerce website to sell handmade chocolates",
+                        "category": "functional_scope",
+                    },
+                    {
+                        "id": "r2",
+                        "title": "UPI payments",
+                        "description": "Accept UPI payments.",
+                        "proposed_status": "CONFIRMED",
+                        "evidence_quote": "UPI payments",
+                        "category": "payments",
+                    },
+                ],
+                "clarification_questions": [],
+            },
+            "expect_gaps": {"req-gap-delivery_fulfillment", "req-gap-budget"},
+            "forbid_gaps": {"req-gap-payments"},
+            "expect_deliverables": {"r1", "r2"},
+        },
+        {
+            "name": "saas_pm",
+            "request": (
+                "Build a B2B SaaS project management app with monthly subscriptions, "
+                "customer accounts, an admin dashboard, and project delivery tracking."
+            ),
+            "payload": {
+                "requirements": [
+                    {
+                        "id": "r1",
+                        "title": "B2B SaaS project management",
+                        "description": "Monthly subscriptions and project delivery tracking.",
+                        "proposed_status": "CONFIRMED",
+                        "evidence_quote": "B2B SaaS project management app with monthly subscriptions",
+                        "category": "functional_scope",
+                    },
+                    {
+                        "id": "r2",
+                        "title": "Customer accounts and admin dashboard",
+                        "description": "Customer accounts plus admin dashboard.",
+                        "proposed_status": "CONFIRMED",
+                        "evidence_quote": "customer accounts, an admin dashboard",
+                        "category": "users_roles",
+                    },
+                ],
+                "clarification_questions": [],
+            },
+            "expect_gaps": {"req-gap-payments", "req-gap-integrations", "req-gap-maintenance_support"},
+            "forbid_gaps": {"req-gap-delivery_fulfillment", "req-gap-users_roles"},
+            "expect_deliverables": {"r1", "r2"},
+        },
+        {
+            "name": "portfolio",
+            "request": "Create a personal portfolio website to showcase my UI projects.",
+            "payload": {
+                "requirements": [
+                    {
+                        "id": "r1",
+                        "title": "Portfolio website",
+                        "description": "Showcase UI projects.",
+                        "proposed_status": "CONFIRMED",
+                        "evidence_quote": "personal portfolio website to showcase my UI projects",
+                        "category": "functional_scope",
+                    }
+                ],
+                "clarification_questions": [],
+            },
+            "expect_gaps": {"req-gap-users_roles", "req-gap-budget"},
+            "forbid_gaps": {"req-gap-payments", "req-gap-delivery_fulfillment", "req-gap-integrations", "req-gap-security_privacy"},
+            "expect_deliverables": {"r1"},
+        },
+        {
+            "name": "mobile_app",
+            "request": "Build an internal iOS and Android field inspection mobile application for technicians.",
+            "payload": {
+                "requirements": [
+                    {
+                        "id": "r1",
+                        "title": "Field inspection mobile app",
+                        "description": "iOS and Android app for field technicians.",
+                        "proposed_status": "CONFIRMED",
+                        "evidence_quote": "iOS and Android field inspection mobile application",
+                        "category": "functional_scope",
+                    }
+                ],
+                "clarification_questions": [],
+            },
+            "expect_gaps": {"req-gap-budget", "req-gap-timeline_constraints", "req-gap-users_roles"},
+            "forbid_gaps": {"req-gap-payments", "req-gap-delivery_fulfillment"},
+            "expect_deliverables": {"r1"},
+        },
+        {
+            "name": "food_delivery",
+            "request": "We need a food ordering application with online payments and delivery tracking.",
+            "payload": {
+                "requirements": [
+                    {
+                        "id": "r1",
+                        "title": "Food ordering application",
+                        "description": "Meal ordering platform.",
+                        "proposed_status": "CONFIRMED",
+                        "evidence_quote": "food ordering application",
+                        "category": "functional_scope",
+                    },
+                    {
+                        "id": "r2",
+                        "title": "Delivery tracking",
+                        "description": "Track live delivery.",
+                        "proposed_status": "CONFIRMED",
+                        "evidence_quote": "delivery tracking",
+                        "category": "delivery_fulfillment",
+                    },
+                ],
+                "clarification_questions": [],
+            },
+            "expect_gaps": {"req-gap-payments", "req-gap-delivery_fulfillment"},
+            "forbid_gaps": set(),
+            "expect_deliverables": {"r1", "r2"},
+        },
+        {
+            "name": "enterprise_erp",
+            "request": (
+                "Build an enterprise inventory management portal hosted on Azure with RBAC across warehouse staff and admins."
+            ),
+            "payload": {
+                "requirements": [
+                    {
+                        "id": "r1",
+                        "title": "Enterprise inventory portal",
+                        "description": "Inventory portal with RBAC and Azure hosting.",
+                        "proposed_status": "CONFIRMED",
+                        "evidence_quote": "enterprise inventory management portal hosted on Azure with RBAC",
+                        "category": "functional_scope",
+                    }
+                ],
+                "clarification_questions": [],
+            },
+            "expect_gaps": {"req-gap-budget", "req-gap-timeline_constraints", "req-gap-integrations"},
+            "forbid_gaps": {"req-gap-infrastructure_hosting", "req-gap-users_roles", "req-gap-payments", "req-gap-delivery_fulfillment"},
+            "expect_deliverables": {"r1"},
+        },
+        {
+            "name": "hr_management",
+            "request": (
+                "Build an HR management system for attendance and leave tracking. "
+                "The application should work on desktop and mobile browsers and have a clean, professional interface. "
+                "The platform should initially support 200 employees and scale smoothly as the company grows. "
+                "Our budget is one lakh rupees."
+            ),
+            "payload": {
+                "requirements": [
+                    {
+                        "id": "r1",
+                        "title": "HR attendance and leave tracking",
+                        "description": "Attendance and leave workflows.",
+                        "proposed_status": "CONFIRMED",
+                        "evidence_quote": "HR management system for attendance and leave tracking",
+                        "category": "functional_scope",
+                    },
+                    {
+                        "id": "r2",
+                        "title": "Browser compatibility and visual style",
+                        "description": "Desktop/mobile browsers and clean professional interface.",
+                        "proposed_status": "UNCLEAR",
+                        "evidence_quote": "work on desktop and mobile browsers and have a clean, professional interface",
+                        "category": "design_ux",
+                    },
+                    {
+                        "id": "r3",
+                        "title": "User capacity and scaling",
+                        "description": "200 initial employees and future growth.",
+                        "proposed_status": "UNCLEAR",
+                        "evidence_quote": "initially support 200 employees and scale smoothly as the company grows",
+                    },
+                    {
+                        "id": "r4",
+                        "title": "Project budget",
+                        "description": "Fixed budget of one lakh rupees.",
+                        "proposed_status": "CONFIRMED",
+                        "evidence_quote": "Our budget is one lakh rupees.",
+                        "category": "budget",
+                    },
+                ],
+                "clarification_questions": [],
+            },
+            "expect_gaps": {"req-gap-timeline_constraints", "req-gap-users_roles", "req-gap-maintenance_support"},
+            "forbid_gaps": {"req-gap-budget", "req-gap-payments", "req-gap-delivery_fulfillment"},
+            "expect_deliverables": {"r1", "r2-confirmed", "r3-confirmed"},
+        },
+    ]
+
+    for scenario in scenarios:
+        result = asyncio.run(
+            analyze_client_request(
+                AnalysisRequest(client_request=scenario["request"]),
+                settings,
+                extractor=_make_extractor(scenario["payload"]),
+            )
+        )
+        assert result.original_request == scenario["request"]
+        req_ids = {r.id for r in result.requirements}
+        assert scenario["expect_gaps"].issubset(req_ids), f"{scenario['name']} missing {scenario['expect_gaps']}"
+        assert not (scenario["forbid_gaps"] & req_ids), f"{scenario['name']} had forbidden {scenario['forbid_gaps'] & req_ids}"
+        assert {d.source_requirement_id for d in result.project_brief.deliverables} == scenario["expect_deliverables"]
+        for gap in result.requirements:
+            if gap.id.startswith("req-gap-"):
+                assert gap.status == RequirementStatus.MISSING
+                assert gap.evidence_quote is None
+                assert gap.evidence_status == EvidenceStatus.NOT_APPLICABLE

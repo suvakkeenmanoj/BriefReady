@@ -99,7 +99,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             details=details,
         )
         return JSONResponse(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             content=payload.model_dump(),
         )
 
@@ -113,7 +113,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             details=[exc.message],
         )
         return JSONResponse(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             content=payload.model_dump(),
         )
 
