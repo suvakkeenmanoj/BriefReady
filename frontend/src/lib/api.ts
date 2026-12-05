@@ -1,0 +1,279 @@
+import type {
+  AnalysisRequest,
+  AnalysisResponse,
+  ClarificationQuestion,
+  DeliverableItem,
+  ErrorResponse,
+  EvidenceStatus,
+  ProjectBrief,
+  RequirementItem,
+  RequirementStatus,
+} from "@/types/brief";
+
+export const MIN_CLIENT_REQUEST_CHARS = 10;
+export const MAX_CLIENT_REQUEST_CHARS = 15000;
+
+const DEFAULT_LOCAL_API_BASE_URL = "http://127.0.0.1:8000";
+const REQUEST_TIMEOUT_MS = 45000;
+
+const VALID_REQUIREMENT_STATUSES = new Set<RequirementStatus>([
+  "CONFIRMED",
+  "UNCLEAR",
+  "MISSING",
+]);
+
+const VALID_EVIDENCE_STATUSES = new Set<EvidenceStatus>([
+  "VERIFIED",
+  "UNSUPPORTED",
+  "NOT_APPLICABLE",
+]);
+
+export class ApiClientError extends Error {
+  readonly status?: number;
+  readonly errorCode: string;
+  readonly details: string[];
+
+  constructor(
+    message: string,
+    options?: {
+      status?: number;
+      errorCode?: string;
+      details?: string[];
+    }
+  ) {
+    super(message);
+    this.name = "ApiClientError";
+    this.status = options?.status;
+    this.errorCode = options?.errorCode ?? "request_failed";
+    this.details = options?.details ?? [];
+  }
+}
+
+export function getApiBaseUrl(): string {
+  const configured = process.env.NEXT_PUBLIC_API_BASE_URL?.trim();
+  const baseUrl = configured || DEFAULT_LOCAL_API_BASE_URL;
+  return baseUrl.replace(/\/+$/, "");
+}
+
+export function validateClientRequest(value: string): string | null {
+  if (value.includes("\u0000")) {
+    return "The request contains invalid null characters.";
+  }
+
+  const trimmed = value.trim();
+  if (!trimmed) {
+    return "Paste or write a client request before analyzing.";
+  }
+
+  if (trimmed.length < MIN_CLIENT_REQUEST_CHARS) {
+    return `Enter at least ${MIN_CLIENT_REQUEST_CHARS} non-whitespace characters.`;
+  }
+
+  if (value.length > MAX_CLIENT_REQUEST_CHARS) {
+    return `Request exceeds the ${MAX_CLIENT_REQUEST_CHARS.toLocaleString()} character limit.`;
+  }
+
+  const nonSpaceChars = trimmed.replace(/\s+/g, "").length;
+  if (nonSpaceChars < 5) {
+    return "Provide readable requirement text before analyzing.";
+  }
+
+  return null;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((entry) => typeof entry === "string");
+}
+
+function isRequirementItem(value: unknown): value is RequirementItem {
+  if (!isRecord(value)) return false;
+  return (
+    typeof value.id === "string" &&
+    typeof value.title === "string" &&
+    typeof value.description === "string" &&
+    typeof value.status === "string" &&
+    VALID_REQUIREMENT_STATUSES.has(value.status as RequirementStatus) &&
+    (value.evidence_quote === null || typeof value.evidence_quote === "string") &&
+    typeof value.evidence_status === "string" &&
+    VALID_EVIDENCE_STATUSES.has(value.evidence_status as EvidenceStatus) &&
+    (value.evidence_note === null || typeof value.evidence_note === "string")
+  );
+}
+
+function isClarificationQuestion(value: unknown): value is ClarificationQuestion {
+  if (!isRecord(value)) return false;
+  return (
+    typeof value.id === "string" &&
+    typeof value.question === "string" &&
+    typeof value.target_item_id === "string" &&
+    (value.target_status === "UNCLEAR" || value.target_status === "MISSING") &&
+    (value.rationale === null || typeof value.rationale === "string")
+  );
+}
+
+function isDeliverableItem(value: unknown): value is DeliverableItem {
+  if (!isRecord(value)) return false;
+  return (
+    typeof value.id === "string" &&
+    typeof value.title === "string" &&
+    typeof value.description === "string" &&
+    typeof value.source_requirement_id === "string" &&
+    typeof value.completed === "boolean"
+  );
+}
+
+function isProjectBrief(value: unknown): value is ProjectBrief {
+  if (!isRecord(value)) return false;
+  return (
+    typeof value.summary === "string" &&
+    isStringArray(value.confirmed_scope) &&
+    isStringArray(value.unresolved_decisions) &&
+    Array.isArray(value.deliverables) &&
+    value.deliverables.every(isDeliverableItem) &&
+    typeof value.rendered_markdown === "string"
+  );
+}
+
+export function isAnalysisResponse(value: unknown): value is AnalysisResponse {
+  if (!isRecord(value)) return false;
+  return (
+    typeof value.original_request === "string" &&
+    Array.isArray(value.requirements) &&
+    value.requirements.every(isRequirementItem) &&
+    Array.isArray(value.clarification_questions) &&
+    value.clarification_questions.every(isClarificationQuestion) &&
+    isProjectBrief(value.project_brief) &&
+    isStringArray(value.warnings)
+  );
+}
+
+function isErrorResponse(value: unknown): value is ErrorResponse {
+  if (!isRecord(value)) return false;
+  return (
+    typeof value.error_code === "string" &&
+    typeof value.message === "string" &&
+    Array.isArray(value.details)
+  );
+}
+
+function mapStatusFallbackMessage(status: number): string {
+  if (status === 413) {
+    return "The request payload is too large for the analysis server.";
+  }
+  if (status === 422) {
+    return "The submitted request could not be validated.";
+  }
+  if (status === 429) {
+    return "Analysis rate limit reached. Wait a moment and try again.";
+  }
+  if (status === 503) {
+    return "The AI analysis service is not configured or temporarily unavailable.";
+  }
+  if (status === 504) {
+    return "The analysis timed out before completing. Please try again.";
+  }
+  return "The analysis server returned an unexpected error.";
+}
+
+export async function analyzeClientRequest(
+  clientRequest: string,
+  signal?: AbortSignal
+): Promise<AnalysisResponse> {
+  const validationError = validateClientRequest(clientRequest);
+  if (validationError) {
+    throw new ApiClientError(validationError, {
+      status: 422,
+      errorCode: "client_validation_error",
+    });
+  }
+
+  const controller = new AbortController();
+  const onExternalAbort = () => controller.abort();
+  if (signal) {
+    if (signal.aborted) {
+      controller.abort();
+    } else {
+      signal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+  }
+
+  const timeoutId = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+
+  const payload: AnalysisRequest = {
+    client_request: clientRequest,
+  };
+
+  try {
+    const response = await fetch(`${getApiBaseUrl()}/api/analyze`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    });
+
+    let parsedBody: unknown = null;
+    try {
+      parsedBody = await response.json();
+    } catch {
+      if (!response.ok) {
+        throw new ApiClientError(mapStatusFallbackMessage(response.status), {
+          status: response.status,
+          errorCode: "unexpected_response",
+        });
+      }
+      throw new ApiClientError("Server returned a non-JSON response.", {
+        status: response.status,
+        errorCode: "invalid_json",
+      });
+    }
+
+    if (!response.ok) {
+      if (isErrorResponse(parsedBody)) {
+        throw new ApiClientError(parsedBody.message, {
+          status: response.status,
+          errorCode: parsedBody.error_code,
+          details: parsedBody.details.filter((item): item is string => typeof item === "string"),
+        });
+      }
+      throw new ApiClientError(mapStatusFallbackMessage(response.status), {
+        status: response.status,
+        errorCode: "http_error",
+      });
+    }
+
+    if (!isAnalysisResponse(parsedBody)) {
+      throw new ApiClientError(
+        "The analysis server returned an unexpected response structure.",
+        {
+          status: response.status,
+          errorCode: "invalid_response_shape",
+        }
+      );
+    }
+
+    return parsedBody;
+  } catch (error) {
+    if (error instanceof ApiClientError) {
+      throw error;
+    }
+    if (error instanceof DOMException && error.name === "AbortError") {
+      throw new ApiClientError(
+        "The request was cancelled or timed out before the server responded.",
+        { errorCode: "request_aborted" }
+      );
+    }
+    throw new ApiClientError(
+      `Unable to reach the BriefReady API at ${getApiBaseUrl()}. Verify the backend server is running.`,
+      { errorCode: "network_error" }
+    );
+  } finally {
+    clearTimeout(timeoutId);
+    signal?.removeEventListener("abort", onExternalAbort);
+  }
+}
