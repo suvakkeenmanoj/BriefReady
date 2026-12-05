@@ -288,3 +288,45 @@ class ErrorResponse(BaseModel):
     error_code: str
     message: str
     details: list[str] = Field(default_factory=list)
+
+
+class ExtractedRequirementCandidate(BaseModel):
+    """Untrusted candidate requirement prior to deterministic evidence verification."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    id: str = ""
+    title: str
+    description: str
+    proposed_status: RequirementStatus
+    evidence_quote: str | None = None
+
+    @field_validator("title", "description")
+    @classmethod
+    def validate_required_text(cls, value: str, info) -> str:
+        return _require_non_blank(value, info.field_name)
+
+
+class ExtractedClarificationCandidate(BaseModel):
+    """Untrusted candidate clarification question prior to cross-reference validation."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    id: str = ""
+    question: str
+    target_item_id: str = ""
+    rationale: str | None = None
+
+    @field_validator("question")
+    @classmethod
+    def validate_question(cls, value: str, info) -> str:
+        return _require_non_blank(value, info.field_name)
+
+
+class ExtractedAnalysisPayload(BaseModel):
+    """Untrusted extraction container accepted by deterministic verification services."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    requirements: list[ExtractedRequirementCandidate] = Field(default_factory=list)
+    clarification_questions: list[ExtractedClarificationCandidate] = Field(default_factory=list)
