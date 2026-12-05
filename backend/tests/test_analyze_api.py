@@ -297,3 +297,31 @@ def test_analyze_endpoint_enforces_request_validation_and_configured_limits() ->
         too_large_body = client.post("/api/analyze", json={"client_request": "a" * 1200})
         assert too_large_body.status_code == 413
         assert too_large_body.json()["error_code"] == "payload_too_large"
+
+
+def test_analyze_endpoint_maps_provider_504_to_504_ai_timeout_and_logs_safely(
+    test_settings: Settings,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """POST /api/analyze translates Gemini server 504 into HTTP 504 ai_timeout, not 502."""
+    sensitive_request = "SECRET_FRONTEND_504_REQUEST_TEXT"
+
+    async def raise_provider_504(**_):
+        raise genai_errors.ServerError(
+            504,
+            {"error": {"code": 504, "message": "Deadline exceeded", "status": "DEADLINE_EXCEEDED"}},
+        )
+
+    mock_client = _make_mock_client(raise_provider_504)
+    with caplog.at_level(logging.INFO):
+        for client in _build_test_client(test_settings, lambda _: mock_client):
+            resp = client.post("/api/analyze", json={"client_request": sensitive_request})
+
+    assert resp.status_code == 504
+    assert resp.json()["error_code"] == "ai_timeout"
+    assert mock_client.models_mock.call_count == 1
+    assert "stage=analysis_start" in caplog.text
+    assert "stage=gemini_request_failed" in caplog.text
+    assert "provider_status=504" in caplog.text
+    assert sensitive_request not in caplog.text
+    assert sensitive_request not in resp.text

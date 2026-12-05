@@ -1,5 +1,9 @@
 """Orchestration service for Round 2 client request analysis."""
 
+import logging
+import time
+from uuid import uuid4
+
 from app.core.config import Settings
 from app.schemas.brief import AnalysisRequest, AnalysisResponse
 from app.services.brief_builder import (
@@ -9,6 +13,8 @@ from app.services.brief_builder import (
 from app.services.completeness import evaluate_completeness
 from app.services.evidence_verifier import verify_requirements
 from app.services.gemini_client import GeminiRequirementExtractor
+
+logger = logging.getLogger(__name__)
 
 
 class RequestLimitValidationError(Exception):
@@ -44,8 +50,15 @@ async def analyze_client_request(
     verbatim_request = request_payload.client_request
     _validate_configured_length(verbatim_request, settings)
 
+    request_id = uuid4().hex[:12]
+    started_at = time.perf_counter()
+    logger.info("stage=analysis_start request_id=%s", request_id)
+
     active_extractor = extractor or GeminiRequirementExtractor(settings)
-    extracted_payload = await active_extractor.extract(verbatim_request)
+    extracted_payload = await active_extractor.extract(
+        verbatim_request,
+        request_id=request_id,
+    )
 
     verification = verify_requirements(verbatim_request, extracted_payload.requirements)
     completeness = evaluate_completeness(
@@ -62,6 +75,16 @@ async def analyze_client_request(
     brief = build_project_brief(
         completeness.requirements,
         category_by_id=verification.category_by_id,
+    )
+
+    elapsed_ms = max(0, round((time.perf_counter() - started_at) * 1000))
+    logger.info(
+        "stage=analysis_complete request_id=%s elapsed_ms=%d requirements=%d questions=%d deliverables=%d",
+        request_id,
+        elapsed_ms,
+        len(completeness.requirements),
+        len(questions),
+        len(brief.deliverables),
     )
 
     return AnalysisResponse(

@@ -3,7 +3,9 @@
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 import logging
+import time
 from typing import Any
+from uuid import uuid4
 
 import anyio
 from google import genai
@@ -114,6 +116,30 @@ def _is_rate_limit_error(exc: genai_errors.APIError) -> bool:
     return exc.code == 429 or (exc.status or "").upper() == "RESOURCE_EXHAUSTED"
 
 
+def _is_provider_timeout_error(exc: genai_errors.APIError) -> bool:
+    """Return True when the Gemini API returns a server-side 504 or DEADLINE_EXCEEDED error."""
+    return exc.code == 504 or (exc.status or "").upper() == "DEADLINE_EXCEEDED"
+
+
+def _is_auth_error(exc: genai_errors.APIError) -> bool:
+    """Return True when the Gemini API rejects authentication or permissions."""
+    return exc.code in (401, 403) or (exc.status or "").upper() in {
+        "UNAUTHENTICATED",
+        "PERMISSION_DENIED",
+    }
+
+
+def _build_thinking_config(model_name: str) -> genai_types.ThinkingConfig | None:
+    """Bound reasoning overhead on Gemini 3.x models so single-call extraction stays well under timeout."""
+    if model_name.strip().lower().startswith("gemini-3"):
+        return genai_types.ThinkingConfig(thinking_level=genai_types.ThinkingLevel.LOW)
+    return None
+
+
+def _elapsed_ms(started_at: float) -> int:
+    return max(0, round((time.perf_counter() - started_at) * 1000))
+
+
 class GeminiRequirementExtractor:
     """Extracts candidate requirements from client requests using structured Gemini output."""
 
@@ -125,12 +151,22 @@ class GeminiRequirementExtractor:
         self._settings = settings
         self._client_factory = client_factory or _build_default_client
 
-    async def extract(self, client_request: str) -> ExtractedAnalysisPayload:
+    async def extract(
+        self,
+        client_request: str,
+        *,
+        request_id: str | None = None,
+    ) -> ExtractedAnalysisPayload:
         """Run one structured Gemini generation call and validate the response with Pydantic."""
+        trace_id = request_id or uuid4().hex[:12]
         if (
             self._settings.gemini_api_key is None
             or not self._settings.gemini_api_key.get_secret_value().strip()
         ):
+            logger.warning(
+                "stage=gemini_config_error request_id=%s error_category=ai_not_configured",
+                trace_id,
+            )
             raise GeminiIntegrationError(
                 error_code="ai_not_configured",
                 status_code=503,
@@ -139,6 +175,10 @@ class GeminiRequirementExtractor:
 
         model_name = self._settings.gemini_model.strip()
         if not model_name:
+            logger.warning(
+                "stage=gemini_config_error request_id=%s error_category=ai_not_configured",
+                trace_id,
+            )
             raise GeminiIntegrationError(
                 error_code="ai_not_configured",
                 status_code=503,
@@ -151,8 +191,17 @@ class GeminiRequirementExtractor:
             temperature=0.0,
             response_mime_type="application/json",
             response_schema=ExtractedAnalysisPayload,
+            automatic_function_calling=genai_types.AutomaticFunctionCallingConfig(disable=True),
+            thinking_config=_build_thinking_config(model_name),
         )
         contents = _format_extraction_prompt(client_request)
+        started_at = time.perf_counter()
+        logger.info(
+            "stage=gemini_request_start request_id=%s model=%s timeout_s=%.1f",
+            trace_id,
+            model_name,
+            self._settings.gemini_timeout_seconds,
+        )
 
         try:
             async with _managed_async_client(client) as async_client:
@@ -163,22 +212,74 @@ class GeminiRequirementExtractor:
                         config=config,
                     )
         except (TimeoutError, httpx.TimeoutException) as exc:
-            logger.warning("Gemini extraction timed out after %.1fs.", self._settings.gemini_timeout_seconds)
+            logger.warning(
+                "stage=gemini_request_failed request_id=%s model=%s elapsed_ms=%d "
+                "error_category=client_timeout timeout_s=%.1f",
+                trace_id,
+                model_name,
+                _elapsed_ms(started_at),
+                self._settings.gemini_timeout_seconds,
+            )
             raise GeminiIntegrationError(
                 error_code="ai_timeout",
                 status_code=504,
                 message="The AI analysis request timed out. Please try again.",
             ) from exc
         except genai_errors.APIError as exc:
+            elapsed_ms = _elapsed_ms(started_at)
             if _is_rate_limit_error(exc):
-                logger.warning("Gemini API rate limit reached (status=%s).", exc.code)
+                logger.warning(
+                    "stage=gemini_request_failed request_id=%s model=%s elapsed_ms=%d "
+                    "provider_status=%s error_category=rate_limited",
+                    trace_id,
+                    model_name,
+                    elapsed_ms,
+                    exc.code,
+                )
                 raise GeminiIntegrationError(
                     error_code="rate_limited",
                     status_code=429,
                     message="AI service rate limit reached. Please try again shortly.",
                 ) from exc
 
-            logger.warning("Gemini API request failed with provider status=%s.", exc.code)
+            if _is_provider_timeout_error(exc):
+                logger.warning(
+                    "stage=gemini_request_failed request_id=%s model=%s elapsed_ms=%d "
+                    "provider_status=%s error_category=provider_timeout",
+                    trace_id,
+                    model_name,
+                    elapsed_ms,
+                    exc.code,
+                )
+                raise GeminiIntegrationError(
+                    error_code="ai_timeout",
+                    status_code=504,
+                    message="The AI analysis request timed out. Please try again.",
+                ) from exc
+
+            if _is_auth_error(exc):
+                logger.warning(
+                    "stage=gemini_request_failed request_id=%s model=%s elapsed_ms=%d "
+                    "provider_status=%s error_category=ai_auth_error",
+                    trace_id,
+                    model_name,
+                    elapsed_ms,
+                    exc.code,
+                )
+                raise GeminiIntegrationError(
+                    error_code="ai_service_unavailable",
+                    status_code=502,
+                    message="AI service authentication failed on the server.",
+                ) from exc
+
+            logger.warning(
+                "stage=gemini_request_failed request_id=%s model=%s elapsed_ms=%d "
+                "provider_status=%s error_category=upstream_api_error",
+                trace_id,
+                model_name,
+                elapsed_ms,
+                exc.code,
+            )
             raise GeminiIntegrationError(
                 error_code="ai_service_unavailable",
                 status_code=502,
@@ -187,7 +288,14 @@ class GeminiRequirementExtractor:
         except GeminiIntegrationError:
             raise
         except Exception as exc:
-            logger.warning("Unexpected error invoking Gemini client: %s", type(exc).__name__)
+            logger.warning(
+                "stage=gemini_request_failed request_id=%s model=%s elapsed_ms=%d "
+                "error_category=%s",
+                trace_id,
+                model_name,
+                _elapsed_ms(started_at),
+                type(exc).__name__,
+            )
             raise GeminiIntegrationError(
                 error_code="ai_service_unavailable",
                 status_code=502,
@@ -197,7 +305,13 @@ class GeminiRequirementExtractor:
         try:
             raw_text = response.text
         except Exception:
-            logger.warning("Failed to read text content from Gemini response.")
+            logger.warning(
+                "stage=gemini_response_unreadable request_id=%s model=%s elapsed_ms=%d "
+                "error_category=ai_response_invalid",
+                trace_id,
+                model_name,
+                _elapsed_ms(started_at),
+            )
             raise GeminiIntegrationError(
                 error_code="ai_response_invalid",
                 status_code=502,
@@ -205,7 +319,13 @@ class GeminiRequirementExtractor:
             )
 
         if not isinstance(raw_text, str) or not raw_text.strip():
-            logger.warning("Gemini returned an empty response body.")
+            logger.warning(
+                "stage=gemini_response_empty request_id=%s model=%s elapsed_ms=%d "
+                "error_category=ai_response_invalid",
+                trace_id,
+                model_name,
+                _elapsed_ms(started_at),
+            )
             raise GeminiIntegrationError(
                 error_code="ai_response_invalid",
                 status_code=502,
@@ -213,11 +333,25 @@ class GeminiRequirementExtractor:
             )
 
         try:
-            return ExtractedAnalysisPayload.model_validate_json(raw_text)
+            parsed = ExtractedAnalysisPayload.model_validate_json(raw_text)
         except (ValidationError, ValueError) as exc:
-            logger.warning("Gemini response failed structured schema validation.")
+            logger.warning(
+                "stage=gemini_response_schema_invalid request_id=%s model=%s elapsed_ms=%d "
+                "error_category=ai_response_invalid",
+                trace_id,
+                model_name,
+                _elapsed_ms(started_at),
+            )
             raise GeminiIntegrationError(
                 error_code="ai_response_invalid",
                 status_code=502,
                 message="AI service returned an invalid structured response.",
             ) from exc
+
+        logger.info(
+            "stage=gemini_request_complete request_id=%s model=%s elapsed_ms=%d",
+            trace_id,
+            model_name,
+            _elapsed_ms(started_at),
+        )
+        return parsed

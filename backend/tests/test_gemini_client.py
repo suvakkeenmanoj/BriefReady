@@ -6,6 +6,7 @@ import logging
 from types import SimpleNamespace
 
 from google.genai import errors as genai_errors
+from google.genai import types as genai_types
 import httpx
 import pytest
 
@@ -311,3 +312,77 @@ def test_managed_async_client_falls_back_to_aclose_when_context_manager_absent()
     asyncio.run(exercise())
 
     assert events == ["inside", "aclose", "close"]
+
+
+def test_extract_maps_provider_504_and_deadline_exceeded_to_504_ai_timeout(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Provider-side 504 / DEADLINE_EXCEEDED errors map to 504 ai_timeout, not 502."""
+    secret_key = "super-secret-gemini-key"
+    sensitive_request = "PRIVATE_CHOCOLATE_ORDER_BRIEF"
+
+    async def raise_provider_504(**_):
+        raise genai_errors.ServerError(
+            504,
+            {"error": {"code": 504, "message": f"Gateway timeout {secret_key}", "status": "DEADLINE_EXCEEDED"}},
+        )
+
+    extractor = GeminiRequirementExtractor(
+        _settings(gemini_api_key=secret_key),
+        client_factory=lambda _: _make_fake_client(raise_provider_504),
+    )
+
+    with caplog.at_level(logging.INFO):
+        with pytest.raises(GeminiIntegrationError) as exc_info:
+            asyncio.run(extractor.extract(sensitive_request, request_id="reqtrace504"))
+
+    assert exc_info.value.status_code == 504
+    assert exc_info.value.error_code == "ai_timeout"
+    assert "timed out" in exc_info.value.message.lower()
+    assert "reqtrace504" in caplog.text
+    assert "provider_status=504" in caplog.text
+    assert "error_category=provider_timeout" in caplog.text
+    assert secret_key not in caplog.text
+    assert sensitive_request not in caplog.text
+
+
+def test_extract_distinguishes_auth_failure_and_sets_bounded_thinking_for_gemini_3() -> None:
+    """Gemini 3.x enables ThinkingLevel.LOW + AFC disable, and 401/403 gives sanitized auth error."""
+    async def fake_ok(**_):
+        return SimpleNamespace(text=json.dumps({"requirements": [], "clarification_questions": []}))
+
+    g3_client = _make_fake_client(fake_ok)
+    asyncio.run(
+        GeminiRequirementExtractor(
+            _settings(gemini_model="gemini-3.5-flash"),
+            client_factory=lambda _: g3_client,
+        ).extract("Build a chocolate storefront website.")
+    )
+    g3_config = g3_client.calls[0]["config"]
+    assert g3_config.automatic_function_calling.disable is True
+    assert g3_config.thinking_config.thinking_level == genai_types.ThinkingLevel.LOW
+
+    g2_client = _make_fake_client(fake_ok)
+    asyncio.run(
+        GeminiRequirementExtractor(
+            _settings(gemini_model="gemini-2.0-flash"),
+            client_factory=lambda _: g2_client,
+        ).extract("Build a chocolate storefront website.")
+    )
+    assert g2_client.calls[0]["config"].thinking_config is None
+
+    async def raise_auth(**_):
+        raise genai_errors.APIError(
+            403,
+            {"error": {"code": 403, "message": "API key invalid", "status": "PERMISSION_DENIED"}},
+        )
+
+    with pytest.raises(GeminiIntegrationError) as exc_info:
+        asyncio.run(
+            GeminiRequirementExtractor(
+                _settings(),
+                client_factory=lambda _: _make_fake_client(raise_auth),
+            ).extract("Build a chocolate storefront website.")
+        )
+    assert exc_info.value.status_code == 502
+    assert "authentication" in exc_info.value.message.lower()
