@@ -17,6 +17,7 @@ from app.services import (
     build_clarification_questions,
     build_deliverables,
     build_project_brief,
+    is_deliverable_eligible,
 )
 
 
@@ -239,3 +240,260 @@ def test_build_analysis_response_rejects_invalid_original_request() -> None:
 
     with pytest.raises(ValidationError):
         build_analysis_response("   ", payload)
+
+
+def test_build_clarification_questions_deduplicates_same_target_and_identical_prompts() -> None:
+    """Duplicate questions for the same item or identical normalized wording are removed."""
+    requirements = [
+        RequirementItem(
+            id="req-1",
+            title="Budget",
+            description="Total budget not specified.",
+            status=RequirementStatus.MISSING,
+            evidence_quote=None,
+            evidence_status=EvidenceStatus.NOT_APPLICABLE,
+        ),
+        RequirementItem(
+            id="req-2",
+            title="Timeline",
+            description="Launch timeline not specified.",
+            status=RequirementStatus.MISSING,
+            evidence_quote=None,
+            evidence_status=EvidenceStatus.NOT_APPLICABLE,
+        ),
+    ]
+    candidates = [
+        ExtractedClarificationCandidate(
+            id="q-1",
+            question="What is your target budget?",
+            target_item_id="req-1",
+        ),
+        ExtractedClarificationCandidate(
+            id="q-2",
+            question="What budget range do you have in mind?",
+            target_item_id="req-1",
+        ),
+        ExtractedClarificationCandidate(
+            id="q-3",
+            question="What is your target budget?",
+            target_item_id="req-2",
+        ),
+    ]
+
+    questions, warnings = build_clarification_questions(
+        requirements,
+        candidates,
+        suggested_questions={"req-2": ("What target launch date are you aiming for?", "Timeline matters.")},
+    )
+
+    assert warnings == []
+    assert len(questions) == 2
+    assert questions[0].target_item_id == "req-1"
+    assert questions[0].question == "What is your target budget?"
+    assert questions[1].target_item_id == "req-2"
+    assert questions[1].question == "What target launch date are you aiming for?"
+
+
+def test_build_clarification_questions_avoids_redundant_fallback_when_duplicate_prompt_removed() -> None:
+    """Duplicate candidate prompts across overlapping items do not trigger a redundant fallback."""
+    requirements = [
+        RequirementItem(
+            id="req-1",
+            title="Project budget",
+            description="Budget is missing.",
+            status=RequirementStatus.MISSING,
+            evidence_quote=None,
+            evidence_status=EvidenceStatus.NOT_APPLICABLE,
+        ),
+        RequirementItem(
+            id="req-2",
+            title="Commercial budget cap",
+            description="Budget cap is missing.",
+            status=RequirementStatus.MISSING,
+            evidence_quote=None,
+            evidence_status=EvidenceStatus.NOT_APPLICABLE,
+        ),
+        RequirementItem(
+            id="req-3",
+            title="Target launch date",
+            description="Launch timeline is missing.",
+            status=RequirementStatus.MISSING,
+            evidence_quote=None,
+            evidence_status=EvidenceStatus.NOT_APPLICABLE,
+        ),
+    ]
+    candidates = [
+        ExtractedClarificationCandidate(
+            id="q-1",
+            question="What is your total project budget?",
+            target_item_id="req-1",
+        ),
+        ExtractedClarificationCandidate(
+            id="q-2",
+            question="What is your total project budget?",
+            target_item_id="req-2",
+        ),
+        ExtractedClarificationCandidate(
+            id="q-3",
+            question="When do you want to launch?",
+            target_item_id="req-3",
+        ),
+    ]
+
+    questions, _ = build_clarification_questions(requirements, candidates)
+
+    assert len(questions) == 2
+    assert [q.question for q in questions] == [
+        "What is your total project budget?",
+        "When do you want to launch?",
+    ]
+
+
+def test_confirmed_constraints_and_preconditions_are_excluded_from_deliverables() -> None:
+    """Confirmed numeric/written budgets, domain ownership, timelines, and tech preferences stay in scope but not deliverables."""
+    raw_request = (
+        "Our total development budget is ₹1 lakh. Our budget is one lakh rupees. "
+        "Our company already owns a registered domain. Please complete the website within 30 days. "
+        "Must use FastAPI and Next.js. We already have an AWS account."
+    )
+    payload = ExtractedAnalysisPayload(
+        requirements=[
+            ExtractedRequirementCandidate(
+                id="req-num-budget",
+                title="Development Budget Limit",
+                description="Total development budget capped at ₹1 lakh.",
+                proposed_status=RequirementStatus.CONFIRMED,
+                evidence_quote="Our total development budget is ₹1 lakh.",
+                category="budget",
+            ),
+            ExtractedRequirementCandidate(
+                id="req-word-budget",
+                title="Fixed Budget",
+                description="Budget fixed at one lakh rupees.",
+                proposed_status=RequirementStatus.CONFIRMED,
+                evidence_quote="Our budget is one lakh rupees.",
+                category="budget",
+            ),
+            ExtractedRequirementCandidate(
+                id="req-domain",
+                title="Existing domain ownership",
+                description="Client already owns the registered domain.",
+                proposed_status=RequirementStatus.CONFIRMED,
+                evidence_quote="Our company already owns a registered domain.",
+                category="infrastructure_hosting",
+            ),
+            ExtractedRequirementCandidate(
+                id="req-timeline",
+                title="Project Delivery Schedule",
+                description="Website completion requested within 30 days.",
+                proposed_status=RequirementStatus.CONFIRMED,
+                evidence_quote="Please complete the website within 30 days.",
+                category="timeline_constraints",
+            ),
+            ExtractedRequirementCandidate(
+                id="req-tech",
+                title="Preferred Technology Stack",
+                description="Must use FastAPI and Next.js.",
+                proposed_status=RequirementStatus.CONFIRMED,
+                evidence_quote="Must use FastAPI and Next.js.",
+            ),
+            ExtractedRequirementCandidate(
+                id="req-infra",
+                title="Existing AWS Infrastructure",
+                description="Client already has an AWS account.",
+                proposed_status=RequirementStatus.CONFIRMED,
+                evidence_quote="We already have an AWS account.",
+            ),
+        ],
+        clarification_questions=[],
+    )
+
+    response = build_analysis_response(raw_request, payload)
+
+    assert all(req.status == RequirementStatus.CONFIRMED for req in response.requirements)
+    assert len(response.project_brief.confirmed_scope) == 6
+    assert "Fixed Budget" in response.project_brief.rendered_markdown
+    assert "Existing domain ownership" in response.project_brief.rendered_markdown
+    assert response.project_brief.deliverables == []
+
+
+def test_confirmed_implementation_features_remain_deliverables_while_unverified_and_synthetic_never_do() -> None:
+    """Shopping cart, admin dashboard, and payment integration remain deliverables without category hints."""
+    requirements = [
+        RequirementItem(
+            id="req-budget-no-cat",
+            title="Fixed Budget",
+            description="Budget is one lakh rupees.",
+            status=RequirementStatus.CONFIRMED,
+            evidence_quote="Our budget is one lakh rupees.",
+            evidence_status=EvidenceStatus.VERIFIED,
+        ),
+        RequirementItem(
+            id="req-domain-no-cat",
+            title="Existing domain ownership",
+            description="Client already owns a registered domain.",
+            status=RequirementStatus.CONFIRMED,
+            evidence_quote="already owns a registered domain",
+            evidence_status=EvidenceStatus.VERIFIED,
+        ),
+        RequirementItem(
+            id="req-registered-domain",
+            title="Registered Domain Ownership",
+            description="The client company already owns a registered domain for hosting.",
+            status=RequirementStatus.CONFIRMED,
+            evidence_quote="Our company already owns a registered domain.",
+            evidence_status=EvidenceStatus.VERIFIED,
+        ),
+        RequirementItem(
+            id="req-cart",
+            title="Shopping Cart",
+            description="Customers add chocolates to cart.",
+            status=RequirementStatus.CONFIRMED,
+            evidence_quote="add chocolates to cart",
+            evidence_status=EvidenceStatus.VERIFIED,
+        ),
+        RequirementItem(
+            id="req-admin",
+            title="Admin Dashboard",
+            description="Admin dashboard to manage products and orders.",
+            status=RequirementStatus.CONFIRMED,
+            evidence_quote="admin dashboard to manage products and orders",
+            evidence_status=EvidenceStatus.VERIFIED,
+        ),
+        RequirementItem(
+            id="req-payment",
+            title="Payment Integration",
+            description="Accept UPI and Razorpay payments.",
+            status=RequirementStatus.CONFIRMED,
+            evidence_quote="UPI and Razorpay",
+            evidence_status=EvidenceStatus.VERIFIED,
+        ),
+        RequirementItem(
+            id="req-unclear",
+            title="Premium Look",
+            description="Unclear aesthetic requirement.",
+            status=RequirementStatus.UNCLEAR,
+            evidence_quote="premium look",
+            evidence_status=EvidenceStatus.VERIFIED,
+        ),
+        RequirementItem(
+            id="req-gap-budget",
+            title="Total project budget and pricing model",
+            description="Synthetic missing dimension.",
+            status=RequirementStatus.MISSING,
+            evidence_quote=None,
+            evidence_status=EvidenceStatus.NOT_APPLICABLE,
+        ),
+    ]
+
+    deliverables = build_deliverables(requirements)
+    assert [d.source_requirement_id for d in deliverables] == [
+        "req-cart",
+        "req-admin",
+        "req-payment",
+    ]
+    assert not is_deliverable_eligible(requirements[0])
+    assert not is_deliverable_eligible(requirements[1])
+    assert not is_deliverable_eligible(requirements[2])
+    assert not is_deliverable_eligible(requirements[6])
+    assert not is_deliverable_eligible(requirements[7])

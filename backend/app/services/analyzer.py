@@ -2,7 +2,12 @@
 
 from app.core.config import Settings
 from app.schemas.brief import AnalysisRequest, AnalysisResponse
-from app.services.brief_builder import build_analysis_response
+from app.services.brief_builder import (
+    build_clarification_questions,
+    build_project_brief,
+)
+from app.services.completeness import evaluate_completeness
+from app.services.evidence_verifier import verify_requirements
 from app.services.gemini_client import GeminiRequirementExtractor
 
 
@@ -35,14 +40,34 @@ async def analyze_client_request(
     settings: Settings,
     extractor: GeminiRequirementExtractor | None = None,
 ) -> AnalysisResponse:
-    """Validate input, extract candidates via Gemini, verify deterministically, and build brief."""
+    """Validate input, extract candidates via Gemini, verify deterministically, check completeness, and build brief."""
     verbatim_request = request_payload.client_request
     _validate_configured_length(verbatim_request, settings)
 
     active_extractor = extractor or GeminiRequirementExtractor(settings)
     extracted_payload = await active_extractor.extract(verbatim_request)
 
-    return build_analysis_response(
+    verification = verify_requirements(verbatim_request, extracted_payload.requirements)
+    completeness = evaluate_completeness(
         original_request=verbatim_request,
-        payload=extracted_payload,
+        verified_requirements=verification.requirements,
+        category_by_id=verification.category_by_id,
+    )
+    questions, question_warnings = build_clarification_questions(
+        requirements=completeness.requirements,
+        candidates=extracted_payload.clarification_questions,
+        id_mapping=verification.id_mapping,
+        suggested_questions=completeness.suggested_questions,
+    )
+    brief = build_project_brief(
+        completeness.requirements,
+        category_by_id=verification.category_by_id,
+    )
+
+    return AnalysisResponse(
+        original_request=verbatim_request,
+        requirements=completeness.requirements,
+        clarification_questions=questions,
+        project_brief=brief,
+        warnings=[*verification.warnings, *question_warnings],
     )

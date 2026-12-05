@@ -300,6 +300,7 @@ class ExtractedRequirementCandidate(BaseModel):
     description: str
     proposed_status: RequirementStatus
     evidence_quote: str | None = None
+    category: str | None = None
 
     @field_validator("title", "description")
     @classmethod

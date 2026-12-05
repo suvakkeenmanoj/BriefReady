@@ -54,10 +54,11 @@ class QuoteVerificationResult:
 
 @dataclass(frozen=True)
 class VerificationOutcome:
-    """Verified requirement items, resolved ID map, and verification warnings."""
+    """Verified requirement items, resolved ID map, category hints, and verification warnings."""
 
     requirements: list[RequirementItem] = field(default_factory=list)
     id_mapping: dict[str, str] = field(default_factory=dict)
+    category_by_id: dict[str, str] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
 
 
@@ -180,6 +181,7 @@ def verify_requirements(
     """Verify candidate requirements deterministically against `original_request`."""
     verified_items: list[RequirementItem] = []
     id_mapping: dict[str, str] = {}
+    category_by_id: dict[str, str] = {}
     warnings: list[str] = []
     used_ids: set[str] = set()
 
@@ -188,6 +190,8 @@ def verify_requirements(
         resolved_id = _resolve_unique_id(raw_id, idx, used_ids)
         if raw_id and raw_id not in id_mapping:
             id_mapping[raw_id] = resolved_id
+        if candidate.category and candidate.category.strip():
+            category_by_id[resolved_id] = candidate.category.strip().lower()
 
         if candidate.proposed_status == RequirementStatus.MISSING:
             note: str | None = None
@@ -275,6 +279,7 @@ def verify_requirements(
     return VerificationOutcome(
         requirements=verified_items,
         id_mapping=id_mapping,
+        category_by_id=category_by_id,
         warnings=warnings,
     )
 

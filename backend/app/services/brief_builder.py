@@ -1,12 +1,14 @@
 """Deterministic Round 2 assembly for brief, deliverables, and clarification questions."""
 
 from collections.abc import Mapping, Sequence
+import re
 
 from app.schemas.brief import (
     AnalysisRequest,
     AnalysisResponse,
     ClarificationQuestion,
     DeliverableItem,
+    EvidenceStatus,
     ExtractedAnalysisPayload,
     ExtractedClarificationCandidate,
     ProjectBrief,
@@ -15,18 +17,104 @@ from app.schemas.brief import (
 )
 from app.services.evidence_verifier import verify_requirements
 
+_WHITESPACE_RE = re.compile(r"\s+")
+
+_BUDGET_CATEGORY = "budget"
+_TIMELINE_CATEGORY = "timeline_constraints"
+
+_FEATURE_NOUN_GUARD_RE = re.compile(
+    r"\b(app|application|website|site|store|storefront|portal|dashboard|panel|platform|"
+    r"cart|checkout|payment|payments|tracking|tracker|calculator|module|workflow|feature|"
+    r"filter|filtering|booking|appointment|integration|api|catalog|inventory|chat|cms)\b",
+    re.IGNORECASE,
+)
+
+_BUDGET_CONSTRAINT_TITLE_RE = re.compile(
+    r"\b("
+    r"(?:fixed|total|project|development|target|allocated|overall|maximum|estimated)\s+budget"
+    r"(?:\s+(?:limit|cap|range|allocation|constraint))?"
+    r"|budget\s+(?:limit|cap|range|allocation|constraint|ceiling)"
+    r"|pricing\s+limit|cost\s+cap|funding\s+limit"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_BUDGET_CONSTRAINT_TEXT_RE = re.compile(
+    r"\b("
+    r"(?:our|the)\s+(?:total\s+|development\s+|project\s+|overall\s+|fixed\s+)?budget\s+"
+    r"(?:is|will\s+be|stands\s+at|around|up\s+to)"
+    r"|budget\s+(?:is|of|limit|cap)\s*(?::|is)?\s*"
+    r"(?:₹|\$|€|£|rs\.?|inr|usd|eur|gbp|\d|"
+    r"one|two|three|four|five|six|seven|eight|nine|ten|twenty|thirty|forty|fifty|"
+    r"sixty|seventy|eighty|ninety|hundred|thousand|lakh|lakhs|crore|crores|million)"
+    r"|fixed[- ]price\s+budget"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_TIMELINE_CONSTRAINT_TITLE_RE = re.compile(
+    r"\b("
+    r"project\s+(?:delivery\s+)?schedule"
+    r"|target\s+(?:launch|completion|delivery)\s*(?:date|timeline|schedule)?"
+    r"|launch\s+(?:timeline|deadline|date)"
+    r"|completion\s+(?:timeline|deadline|date)"
+    r"|(?:project|agreed|delivery)\s+timeline"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_TIMELINE_CONSTRAINT_TEXT_RE = re.compile(
+    r"\b("
+    r"(?:complete|deliver|launch|finish)\s+(?:the\s+)?(?:website|site|app|application|project|mvp|platform)\s+"
+    r"(?:within|in)\s+\d+\s+(?:days?|weeks?|months?)"
+    r"|(?:within|in)\s+\d+\s+(?:days?|weeks?|months?)"
+    r"|project\s+deadline\s*(?:is|:)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_EXISTING_OWNERSHIP_PRECONDITION_RE = re.compile(
+    r"\b("
+    r"(?:existing|registered)\s+(?:domain(?:\s+ownership)?|infrastructure|hosting|server|servers|"
+    r"cloud\s+(?:account|setup|infrastructure)|aws|gcp|azure)"
+    r"|domain\s+ownership"
+    r"|already\s+(?:own(?:s|ed)?|have|has|registered|purchased|provisioned|hosted\s+on)\s+"
+    r"(?:(?:a|an|our|the|existing|registered|active|live|dedicated)\s+)*"
+    r"(?:domain(?:\s+name)?|hosting|server|servers|infrastructure|aws|gcp|azure|cloud)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_TECH_PREFERENCE_CONSTRAINT_RE = re.compile(
+    r"\b("
+    r"preferred\s+tech(?:nology|nologies)?(?:\s+stack)?"
+    r"|tech(?:nology)?\s+stack(?:\s+(?:preference|constraint|choice))?"
+    r"|framework\s+preference|stack\s+constraint|platform\s+preference"
+    r"|must\s+use\s+[a-z0-9.+#-]+"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def _normalize_question_key(text: str) -> str:
+    """Normalize question wording to detect duplicate or near-identical questions."""
+    collapsed = _WHITESPACE_RE.sub(" ", text.strip().casefold())
+    return collapsed.rstrip("?.!")
+
 
 def build_clarification_questions(
     requirements: Sequence[RequirementItem],
     candidates: Sequence[ExtractedClarificationCandidate] = (),
     id_mapping: Mapping[str, str] | None = None,
+    suggested_questions: Mapping[str, tuple[str, str]] | None = None,
 ) -> tuple[list[ClarificationQuestion], list[str]]:
-    """Link clarification questions strictly to UNCLEAR and MISSING requirements."""
+    """Link deduplicated clarification questions strictly to UNCLEAR and MISSING requirements."""
     items_by_id = {item.id: item for item in requirements}
     warnings: list[str] = []
     questions: list[ClarificationQuestion] = []
     covered_item_ids: set[str] = set()
     used_question_ids: set[str] = set()
+    seen_question_keys: set[str] = set()
 
     def _next_question_id(raw_id: str, fallback_index: int) -> str:
         trimmed = raw_id.strip()
@@ -41,6 +129,7 @@ def build_clarification_questions(
         used_question_ids.add(generated)
         return generated
 
+    suggestions = suggested_questions or {}
     for idx, candidate in enumerate(candidates, start=1):
         raw_target = candidate.target_item_id.strip()
         resolved_target = (id_mapping or {}).get(raw_target, raw_target)
@@ -58,6 +147,15 @@ def build_clarification_questions(
             )
             continue
 
+        question_key = _normalize_question_key(candidate.question)
+        if target_item.id in covered_item_ids:
+            continue
+        if question_key in seen_question_keys:
+            # Avoid emitting a redundant fallback when Gemini repeats the same question for an overlapping item.
+            if target_item.id not in suggestions:
+                covered_item_ids.add(target_item.id)
+            continue
+
         question_id = _next_question_id(candidate.id, idx)
         rationale = candidate.rationale.strip() if candidate.rationale and candidate.rationale.strip() else None
 
@@ -71,19 +169,28 @@ def build_clarification_questions(
             )
         )
         covered_item_ids.add(target_item.id)
+        seen_question_keys.add(question_key)
 
     next_index = len(questions) + 1
     for item in requirements:
         if item.status == RequirementStatus.CONFIRMED or item.id in covered_item_ids:
             continue
 
+        if item.id in suggestions:
+            prompt, rationale = suggestions[item.id]
+        elif item.status == RequirementStatus.UNCLEAR:
+            prompt = f"What specific scope, constraints, or acceptance details are expected for '{item.title}'?"
+            rationale = item.description
+        else:
+            prompt = f"How should '{item.title}' be defined for this project?"
+            rationale = item.description
+
+        question_key = _normalize_question_key(prompt)
+        if question_key in seen_question_keys:
+            continue
+
         question_id = _next_question_id("", next_index)
         next_index += 1
-
-        if item.status == RequirementStatus.UNCLEAR:
-            prompt = f"Could you clarify the specific scope and expectations for '{item.title}'?"
-        else:
-            prompt = f"What decision would you like to confirm regarding '{item.title}'?"
 
         questions.append(
             ClarificationQuestion(
@@ -91,19 +198,69 @@ def build_clarification_questions(
                 question=prompt,
                 target_item_id=item.id,
                 target_status=item.status,
-                rationale=item.description,
+                rationale=rationale,
             )
         )
         covered_item_ids.add(item.id)
+        seen_question_keys.add(question_key)
 
     return questions, warnings
 
 
-def build_deliverables(requirements: Sequence[RequirementItem]) -> list[DeliverableItem]:
-    """Generate actionable deliverables strictly from verified CONFIRMED requirements."""
+def is_deliverable_eligible(
+    item: RequirementItem,
+    category: str | None = None,
+) -> bool:
+    """Return True only when a verified CONFIRMED item is an actionable implementation deliverable."""
+    if (
+        item.status != RequirementStatus.CONFIRMED
+        or item.evidence_status != EvidenceStatus.VERIFIED
+        or not item.evidence_quote
+    ):
+        return False
+
+    title = item.title.strip()
+    combined = f"{title} {item.description} {item.evidence_quote}"
+
+    if category == _BUDGET_CATEGORY:
+        return False
+    if _BUDGET_CONSTRAINT_TITLE_RE.search(title) or _BUDGET_CONSTRAINT_TEXT_RE.search(combined):
+        return False
+    if re.fullmatch(r"budget(?:\s+allocation)?", title, re.IGNORECASE) and not re.search(
+        r"\b(?:tracker|tracking|calculator|module|tool|dashboard|widget|filter)\b",
+        item.description,
+        re.IGNORECASE,
+    ):
+        return False
+
+    if category == _TIMELINE_CATEGORY:
+        return False
+    if _TIMELINE_CONSTRAINT_TITLE_RE.search(title):
+        return False
+    if _TIMELINE_CONSTRAINT_TEXT_RE.search(combined) and not _FEATURE_NOUN_GUARD_RE.search(title):
+        return False
+
+    if _EXISTING_OWNERSHIP_PRECONDITION_RE.search(combined) and (
+        title.lower().startswith("existing ")
+        or not _FEATURE_NOUN_GUARD_RE.search(title)
+    ):
+        return False
+
+    if _TECH_PREFERENCE_CONSTRAINT_RE.search(combined) and not _FEATURE_NOUN_GUARD_RE.search(title):
+        return False
+
+    return True
+
+
+def build_deliverables(
+    requirements: Sequence[RequirementItem],
+    category_by_id: Mapping[str, str] | None = None,
+) -> list[DeliverableItem]:
+    """Generate actionable deliverables strictly from verified deliverable-eligible CONFIRMED items."""
+    categories = category_by_id or {}
     deliverables: list[DeliverableItem] = []
     for idx, item in enumerate(
-        (req for req in requirements if req.status == RequirementStatus.CONFIRMED),
+        (req for req in requirements if is_deliverable_eligible(req, categories.get(req.id))),
         start=1,
     ):
         deliverables.append(
@@ -154,7 +311,10 @@ def _render_brief_markdown(
     return "\n".join(lines)
 
 
-def build_project_brief(requirements: Sequence[RequirementItem]) -> ProjectBrief:
+def build_project_brief(
+    requirements: Sequence[RequirementItem],
+    category_by_id: Mapping[str, str] | None = None,
+) -> ProjectBrief:
     """Assemble a confirmed-only ProjectBrief with `[To be confirmed]` unresolved markers."""
     confirmed_items = [item for item in requirements if item.status == RequirementStatus.CONFIRMED]
     unresolved_items = [item for item in requirements if item.status != RequirementStatus.CONFIRMED]
@@ -163,7 +323,7 @@ def build_project_brief(requirements: Sequence[RequirementItem]) -> ProjectBrief
     unresolved_decisions = [
         f"{item.title} — [To be confirmed]: {item.description}" for item in unresolved_items
     ]
-    deliverables = build_deliverables(requirements)
+    deliverables = build_deliverables(requirements, category_by_id=category_by_id)
 
     if confirmed_items and unresolved_items:
         summary = (
@@ -213,7 +373,10 @@ def build_analysis_response(
         candidates=payload.clarification_questions,
         id_mapping=verification.id_mapping,
     )
-    brief = build_project_brief(verification.requirements)
+    brief = build_project_brief(
+        verification.requirements,
+        category_by_id=verification.category_by_id,
+    )
 
     return AnalysisResponse(
         original_request=verbatim_request,

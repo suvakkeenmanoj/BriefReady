@@ -6,6 +6,13 @@ from app.services.brief_builder import (
     build_clarification_questions,
     build_deliverables,
     build_project_brief,
+    is_deliverable_eligible,
+)
+from app.services.completeness import (
+    COMPLETENESS_DIMENSIONS,
+    CompletenessDimension,
+    CompletenessOutcome,
+    evaluate_completeness,
 )
 from app.services.evidence_verifier import (
     QuoteVerificationResult,
@@ -20,6 +27,9 @@ from app.services.gemini_client import (
 )
 
 __all__ = [
+    "COMPLETENESS_DIMENSIONS",
+    "CompletenessDimension",
+    "CompletenessOutcome",
     "GeminiIntegrationError",
     "GeminiRequirementExtractor",
     "QuoteVerificationResult",
@@ -30,6 +40,8 @@ __all__ = [
     "build_clarification_questions",
     "build_deliverables",
     "build_project_brief",
+    "evaluate_completeness",
+    "is_deliverable_eligible",
     "verify_quote",
     "verify_reclassification",
     "verify_requirements",

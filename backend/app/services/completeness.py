@@ -1,0 +1,1069 @@
+"""Deterministic Software Project Completeness Framework (Round 2)."""
+
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+import re
+
+from app.schemas.brief import EvidenceStatus, RequirementItem, RequirementStatus
+
+# --- Domain & Context Applicability Patterns ---
+
+_COMMERCE_PAYMENT_TRIGGER_RE = re.compile(
+    r"\b("
+    r"e-?commerce|online\s+(?:store|shop)|shopify|woocommerce|checkout|"
+    r"shopping\s+cart|add\s+to\s+cart|payment|payments|"
+    r"paid\s+(?:booking|consultation|plan|appointment)|"
+    r"subscription|recurring\s+billing|billing|invoice|invoicing|pricing\s+plan|"
+    r"food\s+delivery|meal\s+ordering|restaurant\s+marketplace|order\s+(?:food|meals?)|"
+    r"sell\s+(?:products|goods|items|tickets|courses|chocolates?|cakes?|food|meals?|merchandise)|"
+    r"accept\s+orders|place\s+orders|buy\s+online|monetiz\w+"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_PHYSICAL_DELIVERY_TRIGGER_RE = re.compile(
+    r"\b("
+    r"e-?commerce|online\s+(?:store|shop)|shipping|ship\s+(?:nationwide|locally|orders|products)|"
+    r"delivery|deliveries|fulfil?lment|courier|tracking\s+number|"
+    r"physical\s+(?:goods|products|items)|chocolates?|bakery|cakes?|"
+    r"food\s+delivery|food\s+order|meal\s+ordering|order\s+meals?|restaurant\s+marketplace|restaurant|"
+    r"grocery|groceries|apparel|clothing|merchandise|gift\s+box(?:es)?|perishable"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_FOOD_DELIVERY_MARKETPLACE_RE = re.compile(
+    r"\b(food\s+delivery|restaurant\s+marketplace|riders?|order\s+meals?|meal\s+ordering)\b",
+    re.IGNORECASE,
+)
+
+_SAAS_SUBSCRIPTION_RE = re.compile(
+    r"\b(saas|subscription|recurring\s+billing|monthly\s+billing|annual\s+plan|pricing\s+tiers?|seat-?based)\b",
+    re.IGNORECASE,
+)
+
+_INTEGRATIONS_TRIGGER_RE = re.compile(
+    r"\b("
+    r"e-?commerce|online\s+(?:store|shop)|marketplace|food\s+delivery|"
+    r"booking|appointment|saas|subscription|billing|sso|"
+    r"crm|erp|analytics|email\s+(?:alert|notification|confirmation)s?|"
+    r"sms|whatsapp|webhook|third-?party|api\s+integration|sync|"
+    r"accounting|courier|inventory|payment|payments|"
+    r"customer\s+orders?|place\s+orders?|order\s+(?:confirmations?|tracking|management|meals?)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_PORTFOLIO_SIGNAL_RE = re.compile(
+    r"\b("
+    r"personal\s+portfolio|portfolio\s+(?:website|site)|"
+    r"resume\s+(?:website|site)|cv\s+(?:website|site)|"
+    r"showcase\s+(?:my|our)\s+(?:work|projects|photography|designs?)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_HEALTHCARE_SIGNAL_RE = re.compile(
+    r"\b(healthcare|clinic|hospital|patient|patients|doctor|medical|telehealth|ehr|hipaa)\b",
+    re.IGNORECASE,
+)
+
+_BACKEND_ONLY_RE = re.compile(
+    r"\b(api[- ]only|headless\s+api|cli\s+tool|command[- ]line\s+tool|backend\s+service\s+only)\b",
+    re.IGNORECASE,
+)
+
+_UI_SIGNAL_RE = re.compile(
+    r"\b(web|website|site|store|shop|portal|app|application|dashboard|ui|ux|page|mobile|frontend)\b",
+    re.IGNORECASE,
+)
+
+# --- Concrete vs. Vague/Undecided Coverage Patterns ---
+
+_CONCRETE_BUDGET_RE = re.compile(
+    r"(?:"
+    r"(?:₹|\$|€|£|\b(?:inr|usd|eur|gbp|rs\.?)\b)\s*\d[\d,]*(?:\.\d+)?(?:\s*[kKlLmM]|\s*(?:lakhs?|crores?|thousand|million))?"
+    r"|\b\d[\d,]*(?:\.\d+)?\s*(?:[kKlLmM]\b|\b(?:lakhs?|crores?|thousand|million)\b)?\s*(?:₹|\$|€|£|\b(?:inr|usd|eur|gbp|rs\.?)\b)"
+    r"|\b\d[\d,]*(?:[kKlL])?\s+(?:budget|cap)\b"
+    r"|\b(?:budget|cap)\s*(?:is|of|:|around|under|up\s+to)\s*(?:₹|\$|€|£|rs\.?)?\s*\d"
+    r"|\b(?:fixed[- ]price|time\s+and\s+materials|monthly\s+retainer)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+_VAGUE_BUDGET_RE = re.compile(
+    r"\b(affordable|cheap|low[- ]cost|budget[- ]friendly|inexpensive|reasonable\s+(?:price|cost|budget))\b",
+    re.IGNORECASE,
+)
+
+_CONCRETE_TIMELINE_RE = re.compile(
+    r"\b("
+    r"(?:within|in)\s+\d+\s+(?:days?|weeks?|months?|years?)"
+    r"|by\s+(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?|\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?|q[1-4](?:\s+\d{4})?|end\s+of\s+(?:the\s+)?(?:week|month|quarter|year))"
+    r"|deadline\s*(?:is|:)\s*(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec|\d)"
+    r"|\d+\s+(?:days?|weeks?|months?)\s+(?:timeline|deadline|schedule)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_CONCRETE_PAYMENT_METHOD_RE = re.compile(
+    r"\b("
+    r"stripe|razorpay|paypal|payu|cashfree|square|braintree|adyen|upi|"
+    r"cash\s+on\s+delivery|cod|net\s+banking|credit\s+cards?|debit\s+cards?|apple\s+pay|google\s+pay"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_CONCRETE_HOSTING_RE = re.compile(
+    r"\b("
+    r"aws|amazon\s+web\s+services|gcp|google\s+cloud|azure|vercel|render|netlify|"
+    r"heroku|digitalocean|shopify|on[- ]premise|vps|cloud\s+hosting|dedicated\s+server|"
+    r"host(?:ed)?\s+on\s+[a-z0-9_-]+"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_HOSTING_INDECISION_RE = re.compile(
+    r"(?:"
+    r"\b(?:not\s+sure|haven'?t\s+decided|has\s+not\s+been\s+decided|undecided|no\s+idea|open\s+to|tbd|pending|need\s+advice)\b.{0,45}\b(?:hosting|domain|server|cloud|deployment|platform)\b"
+    r"|\b(?:hosting|domain|server|cloud|deployment|platform)\b.{0,45}\b(?:not\s+sure|haven'?t\s+decided|has\s+not\s+been\s+decided|undecided|tbd|pending)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+_TENTATIVE_INTEGRATION_RE = re.compile(
+    r"\b("
+    r"(?:may|might|could)\s+(?:add|integrate|connect|include)|"
+    r"future\s+phase|phase\s*2|later\s+on|eventually|down\s+the\s+line|nice\s+to\s+have|"
+    r"(?:add|integrate)\s+[\w\s]{1,30}\s+later"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_CONCRETE_SECURITY_RE = re.compile(
+    r"\b(gdpr|hipaa|pci[- ]dss|dpdp|soc\s*2|iso\s*27001|sso|saml|2fa|mfa|oauth\s*2|rbac)\b",
+    re.IGNORECASE,
+)
+
+_CONCRETE_MAINTENANCE_RE = re.compile(
+    r"\b("
+    r"post[- ]launch\s+(?:support|maintenance|care)"
+    r"|ongoing\s+(?:maintenance|support|upkeep|updates)"
+    r"|annual\s+maintenance(?:\s+contract)?|\bamc\b"
+    r"|maintenance\s+(?:retainer|contract|plan|agreement|sla|arrangements?|window)"
+    r"|monthly\s+retainer"
+    r"|support\s+(?:retainer|sla|plan|contract)"
+    r"|bug[- ]?fix(?:ing|es)?\s+(?:and\s+)?(?:support|maintenance|sla)"
+    r"|operational\s+support"
+    r"|technical\s+support\s+(?:retainer|sla|plan|after\s+launch)"
+    r"|\bsla\b|\bwarranty\b"
+    r"|handover(?:\s+and\s+training)?"
+    r"|(?:in[- ]house|internal)\s+(?:team|staff)\s+(?:will\s+)?maintain"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_CONCRETE_ACCEPTANCE_RE = re.compile(
+    r"\b(acceptance\s+criteria|definition\s+of\s+done|lighthouse\s+score|wcag\s+aa|sub-\d+\s*ms)\b",
+    re.IGNORECASE,
+)
+
+_STANDALONE_INTEGRATION_RE = re.compile(
+    r"\b(no\s+integrations?|no\s+external\s+integrations?|standalone\s+only)\b",
+    re.IGNORECASE,
+)
+
+# --- Requirement-Level Coverage Patterns (Hoisted Module Constants) ---
+
+_BUDGET_REQ_RE = re.compile(
+    r"\b(budget|pricing\s+model|project\s+price|total\s+cost|project\s+cost|quote|cost\s+estimate|retainer|commercial\s+terms|hourly\s+rate|fixed[- ]price)\b",
+    re.IGNORECASE,
+)
+
+_TIMELINE_REQ_RE = re.compile(
+    r"\b(timeline|deadline|launch\s+date|go[- ]live|project\s+schedule|delivery\s+schedule|milestone\s+schedule|milestones?|timeframe|target\s+launch|delivery\s+date)\b",
+    re.IGNORECASE,
+)
+
+_ADMIN_DASHBOARD_RE = re.compile(
+    r"\b("
+    r"admin\s+(?:dashboard|panel|portal|console|interface|controls)"
+    r"|administrator\s+(?:dashboard|panel|portal|controls)"
+    r"|back[- ]?office(?:\s+(?:dashboard|panel|portal))?"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_ADMIN_ROLE_RE = re.compile(
+    r"\b("
+    r"admin\s+(?:dashboard|panel|portal|console|role|access|controls)"
+    r"|administrator(?:\s+(?:role|access|dashboard|panel))?"
+    r"|hr\s+admin|store\s+admin|store\s+owner|superadmin"
+    r"|staff\s+(?:roles?|permissions?|access|workflow|workflows|portal)"
+    r"|manager\s+(?:roles?|access|approval|portal)"
+    r"|back[- ]?office"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_CUSTOMER_ACCOUNT_RE = re.compile(
+    r"\b("
+    r"customer\s+accounts?|registered\s+customers?|customer\s+registration"
+    r"|user\s+registration|member\s+accounts?|accounts?\s+and\s+order\s+history"
+    r"|create\s+(?:an?\s+)?(?:customer\s+)?accounts?"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_GUEST_CHECKOUT_RE = re.compile(
+    r"\b("
+    r"guest\s+checkout|checkout\s+as\s+(?:a\s+)?guest"
+    r"|without\s+(?:creating\s+)?(?:an?\s+)?account"
+    r"|no\s+(?:customer\s+)?accounts?\s+(?:needed|required)"
+    r"|no\s+registration(?:\s+required)?"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_AUTH_ONLY_RE = re.compile(
+    r"\b(log\s*in|sign\s*in|sign\s*up|authentication|password|oauth|sso|2fa|mfa)\b",
+    re.IGNORECASE,
+)
+
+_ROLE_MODEL_EXPLICIT_RE = re.compile(
+    r"\b("
+    r"rbac|role[- ]based(?:\s+access(?:\s+control)?)?"
+    r"|permission\s+levels?|access\s+control\s+(?:matrix|model|rules)"
+    r"|user\s+roles?\s+(?:include|are|:)"
+    r"|admin\s+and\s+staff"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_OPERATIONAL_ROLE_GROUPS: tuple[re.Pattern[str], ...] = (
+    _ADMIN_ROLE_RE,
+    _CUSTOMER_ACCOUNT_RE,
+    _GUEST_CHECKOUT_RE,
+    re.compile(r"\b(?:employees?|staff\s+members?)\b.{0,35}\b(?:submit|check\s*in|portal|account|role|request)\b|\b(?:employee|staff)\s+(?:portal|account|role)\b", re.IGNORECASE),
+    re.compile(r"\b(?:line\s+managers?|managers?|approvers?)\b.{0,35}\b(?:approve|approval|review|portal|role|access)\b", re.IGNORECASE),
+    re.compile(r"\b(?:doctors?|clinicians?|practitioners?|receptionists?)\b.{0,35}\b(?:portal|dashboard|panel|login|account|role|access|manage)\b", re.IGNORECASE),
+    re.compile(r"\b(?:patients?|students?|instructors?|vendors?|sellers?|drivers?|riders?)\b.{0,35}\b(?:portal|dashboard|panel|login|account|role|access)\b", re.IGNORECASE),
+    re.compile(r"\b(?:editor|viewer|moderator)\s+(?:roles?|access|permissions?)\b|\b(?:editors?|viewers?)\b.{0,20}\b(?:roles?|permissions?)\b", re.IGNORECASE),
+)
+
+_USERS_ROLES_UNRESOLVED_RE = re.compile(
+    r"\b(roles?|permissions?|user\s+types?|permission\s+levels?|access\s+control|"
+    r"customer\s+accounts?\s+vs\.?\s+guest|guest\s+access|cms\s+login|"
+    r"account\s+(?:permissions|types|requirements))\b",
+    re.IGNORECASE,
+)
+
+_PORTFOLIO_CONTENT_OWNERSHIP_RE = re.compile(
+    r"\b("
+    r"cms\s+(?:dashboard|login|admin|panel)|headless\s+cms|wordpress|sanity|contentful"
+    r"|static\s+(?:site|website)|managed\s+in\s+code|edit(?:ed)?\s+in\s+code"
+    r"|no\s+cms\s+(?:needed|required)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_DESIGN_UX_REQ_RE = re.compile(
+    r"\b(design|branding|brand|logo|ui|ux|theme|visual|color|layout|figma|wireframe|responsive|mobile[- ]friendly|aesthetic)\b",
+    re.IGNORECASE,
+)
+
+_DESIGN_UX_CONCRETE_RE = re.compile(
+    r"\b(figma|brand\s+guidelines|design\s+system|style\s+guide|wireframes?|existing\s+mockups?)\b",
+    re.IGNORECASE,
+)
+
+_HOSTING_REQ_RE = re.compile(
+    r"\b(hosting|dns|aws|amazon\s+web\s+services|gcp|google\s+cloud|azure|vercel|render|netlify|heroku|digitalocean|shopify|vps|on[- ]premise|cloud\s+hosting|deployment\s+environment)\b",
+    re.IGNORECASE,
+)
+
+_SECURITY_REQ_RE = re.compile(
+    r"\b(security|privacy|compliance|gdpr|hipaa|pci|dpdp|soc\s*2|iso\s*27001|2fa|mfa|sso|oauth|encryption|audit\s+log|data\s+retention|pii)\b",
+    re.IGNORECASE,
+)
+
+_SENSITIVE_DATA_OR_ACCOUNT_RE = re.compile(
+    r"\b(login|account|accounts|register|registration|admin|staff|employee|patient|booking|appointment|checkout|payment|payments|orders?|customer|saas|subscription|database|profile)\b",
+    re.IGNORECASE,
+)
+
+_CUSTOMER_SUPPORT_FEATURE_RE = re.compile(
+    r"\b("
+    r"customer\s+support|support\s+tickets?|ticketing\s+support|helpdesk"
+    r"|support\s+portal|live\s+chat\s+support|chat\s+support"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_MAINTENANCE_UNRESOLVED_RE = re.compile(
+    r"\b("
+    r"post[- ]launch|ongoing\s+(?:maintenance|support|updates)"
+    r"|annual\s+maintenance|\bamc\b|\bwarranty\b|\bsla\b"
+    r"|maintenance\s+(?:plan|contract|retainer|arrangements?|support|sla)"
+    r"|monthly\s+retainer|support\s+(?:retainer|sla|plan|contract)"
+    r"|bug[- ]?fix(?:ing|es)?\s+(?:and\s+)?(?:support|maintenance)"
+    r"|handover|content\s+updates\s+after\s+launch"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_ACCEPTANCE_REQ_RE = re.compile(
+    r"\b(acceptance\s+criteria|definition\s+of\s+done|sign[- ]off|success\s+metrics|uat|performance\s+target|latency|load\s+time)\b",
+    re.IGNORECASE,
+)
+
+_PAYMENT_INTEGRATION_CONTEXT_RE = re.compile(
+    r"\b("
+    r"payment(?:s|\s+(?:processor|gateway|method|provider|integration|api|webhook|flow|system)s?)?"
+    r"|billing(?:\s+(?:integration|processor|system|api|webhook|cycle|engine))?"
+    r"|invoicing|subscription\s+billing|recurring\s+billing"
+    r"|stripe|razorpay|paypal|payu|cashfree|square|braintree|adyen|upi|cash\s+on\s+delivery|cod"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_NON_PAYMENT_INTEGRATION_RE = re.compile(
+    r"\b("
+    r"(?:(?:crm|erp|analytics|accounting|inventory|calendar)\s+(?:integration|integrations|sync|api|connector|software|system))"
+    r"|(?:crm\s+and\s+erp|erp\s+and\s+crm)(?:\s+(?:integration|integrations|sync|systems?))?"
+    r"|(?:integrat(?:e|es|ed|ing)|connect(?:s|ed|ing)?|sync(?:s|ed|ing)?|external|third[- ]party|existing)\s+(?:(?:with|to|into)\s+)?(?:[a-z0-9_-]+\s+){0,3}(?:crm|erp|analytics|accounting|inventory|calendar)"
+    r"|salesforce|hubspot|zoho|quickbooks|xero|sap\s+erp|tally"
+    r"|google\s+analytics|ga4|mixpanel|posthog|segment|amplitude"
+    r"|smtp|sendgrid|mailgun|postmark|mailchimp|email\s+(?:alert|notification|confirmation)s?"
+    r"|twilio|whatsapp\s+(?:notifications?|alerts?|messages?|api|business)"
+    r"|sms\s+(?:notifications?|alerts?|gateway|api)"
+    r"|slack\s+(?:notifications?|integration|alerts?)|microsoft\s+teams|google\s+calendar"
+    r"|courier\s+api|shiprocket|delhivery|zapier"
+    r"|(?:external|third[- ]party)\s+(?:system\s+)?(?:integrations?|apis?|services?|notifications?)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_PAYMENTS_REQ_RE = re.compile(
+    r"\b(payment\s+(?:gateway|methods?|providers?)|stripe|razorpay|paypal|upi|cashfree|payu|square|adyen|cash\s+on\s+delivery|cod|net\s+banking|credit\s+cards?|debit\s+cards?)\b",
+    re.IGNORECASE,
+)
+
+_DELIVERY_TRACKING_ONLY_RE = re.compile(
+    r"\b(order\s+(?:status\s+)?tracking|delivery\s+tracking|live\s+tracking|track\s+(?:orders?|deliver(?:y|ies))|tracking)\b",
+    re.IGNORECASE,
+)
+
+_DELIVERY_ZONES_RE = re.compile(
+    r"\b("
+    r"shipping\s+(?:zones?|regions?|coverage)|delivery\s+(?:zones?|regions?|radius|areas?|coverage)"
+    r"|within\s+\d+\s*(?:km|kilometers?|miles?)"
+    r"|local\s+delivery\s+only|city[- ]wide\s+delivery"
+    r"|nationwide\s+(?:shipping|delivery)|pan[- ]india\s+(?:shipping|delivery)|international\s+shipping"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_DELIVERY_CHARGES_RE = re.compile(
+    r"\b("
+    r"delivery\s+(?:fee|fees|charge|charges)|shipping\s+(?:fee|fees|cost|rates?|charges?)"
+    r"|free\s+(?:shipping|delivery)(?:\s+above\s+\S+)?|flat[- ]rate\s+(?:shipping|delivery)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_DELIVERY_FULFILLMENT_METHOD_RE = re.compile(
+    r"\b("
+    r"local\s+pickup\s+only|pickup\s+only|self[- ]pickup|in[- ]store\s+pickup|pickup\s+(?:available|option)"
+    r"|in[- ]house\s+(?:riders?|drivers?|delivery\s+fleet)|own\s+(?:riders?|drivers?|fleet)"
+    r"|courier\s+partner|third[- ]party\s+(?:courier|delivery)|fulfil?lment\s+partner"
+    r"|shiprocket|delhivery|bluedart|fedex|dhl|dunzo|porter|cold[- ]pack"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_DELIVERY_PICKUP_ONLY_RE = re.compile(
+    r"\b(local\s+pickup\s+only|pickup\s+only|no\s+(?:shipping|delivery))\b",
+    re.IGNORECASE,
+)
+
+_DELIVERY_LOGISTICS_GAP_RE = re.compile(
+    r"\b("
+    r"shipping\s+(?:zones?|regions?|methods?|fees?|rules?|coverage)"
+    r"|delivery\s+(?:zones?|regions?|fees?|charges?|logistics|partners?|rules?|fulfil?lment)"
+    r"|fulfil?lment\s+(?:rules?|workflow|arrangements?)|courier|dispatch\s+rules?"
+    r"|perishable\s+goods|pickup\s+options?"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True)
+class CompletenessDimension:
+    """Definition of one software requirements completeness dimension."""
+
+    id: str
+    title: str
+    description: str
+    default_question: str
+    rationale: str
+    is_applicable: Callable[[str, Sequence[RequirementItem]], bool]
+    is_covered: Callable[[str, Sequence[RequirementItem], Mapping[str, str]], bool]
+    question_builder: Callable[[str, Sequence[RequirementItem]], tuple[str, str]] | None = None
+
+
+@dataclass(frozen=True)
+class CompletenessOutcome:
+    """Combined requirements list and dimension-aware question suggestions."""
+
+    requirements: list[RequirementItem] = field(default_factory=list)
+    suggested_questions: dict[str, tuple[str, str]] = field(default_factory=dict)
+
+
+def _combined_req_text(item: RequirementItem) -> str:
+    return f"{item.title} {item.description} {item.evidence_quote or ''}"
+
+
+def _combined_context(original_request: str, requirements: Sequence[RequirementItem]) -> str:
+    return " ".join([original_request, *(_combined_req_text(r) for r in requirements)])
+
+
+def _is_portfolio_only(original_request: str, requirements: Sequence[RequirementItem]) -> bool:
+    combined = _combined_context(original_request, requirements)
+    if not _PORTFOLIO_SIGNAL_RE.search(combined):
+        return False
+    return not bool(
+        _COMMERCE_PAYMENT_TRIGGER_RE.search(combined)
+        or _SAAS_SUBSCRIPTION_RE.search(combined)
+    )
+
+
+def _matches_any_requirement(
+    requirements: Sequence[RequirementItem],
+    category_by_id: Mapping[str, str],
+    dimension_id: str,
+    pattern: re.Pattern[str],
+    *,
+    exclude_confirmed_if_matches: re.Pattern[str] | None = None,
+    require_pattern_even_with_category: bool = False,
+) -> bool:
+    for item in requirements:
+        text = _combined_req_text(item)
+        category_matched = category_by_id.get(item.id) == dimension_id
+        pattern_matched = bool(pattern.search(text))
+
+        if category_matched and not require_pattern_even_with_category:
+            if (
+                exclude_confirmed_if_matches is not None
+                and item.status == RequirementStatus.CONFIRMED
+                and exclude_confirmed_if_matches.search(text)
+            ):
+                continue
+            return True
+
+        if pattern_matched:
+            if (
+                exclude_confirmed_if_matches is not None
+                and item.status == RequirementStatus.CONFIRMED
+                and exclude_confirmed_if_matches.search(text)
+            ):
+                continue
+            return True
+    return False
+
+
+# --- Applicability Predicates ---
+
+
+def _always_applicable(_: str, __: Sequence[RequirementItem]) -> bool:
+    return True
+
+
+def _is_ui_applicable(original_request: str, _: Sequence[RequirementItem]) -> bool:
+    if _BACKEND_ONLY_RE.search(original_request) and not _UI_SIGNAL_RE.search(original_request):
+        return False
+    return True
+
+
+def _is_security_applicable(
+    original_request: str,
+    requirements: Sequence[RequirementItem],
+) -> bool:
+    if _is_portfolio_only(original_request, requirements):
+        combined = _combined_context(original_request, requirements)
+        return bool(_SENSITIVE_DATA_OR_ACCOUNT_RE.search(combined))
+    return True
+
+
+def _is_payments_applicable(
+    original_request: str,
+    requirements: Sequence[RequirementItem],
+) -> bool:
+    combined = _combined_context(original_request, requirements)
+    return bool(_COMMERCE_PAYMENT_TRIGGER_RE.search(combined))
+
+
+def _is_delivery_applicable(
+    original_request: str,
+    requirements: Sequence[RequirementItem],
+) -> bool:
+    combined = _combined_context(original_request, requirements)
+    return bool(_PHYSICAL_DELIVERY_TRIGGER_RE.search(combined))
+
+
+def _is_integrations_applicable(
+    original_request: str,
+    requirements: Sequence[RequirementItem],
+) -> bool:
+    combined = _combined_context(original_request, requirements)
+    return bool(_INTEGRATIONS_TRIGGER_RE.search(combined))
+
+
+# --- Coverage Predicates ---
+
+
+def _budget_covered(
+    original_request: str,
+    requirements: Sequence[RequirementItem],
+    category_by_id: Mapping[str, str],
+) -> bool:
+    for item in requirements:
+        text = _combined_req_text(item)
+        if category_by_id.get(item.id) == "budget" or _BUDGET_REQ_RE.search(text):
+            if (
+                item.status == RequirementStatus.CONFIRMED
+                and _VAGUE_BUDGET_RE.search(text)
+                and not _CONCRETE_BUDGET_RE.search(text)
+            ):
+                continue
+            return True
+    return bool(_CONCRETE_BUDGET_RE.search(original_request))
+
+
+def _timeline_covered(
+    original_request: str,
+    requirements: Sequence[RequirementItem],
+    category_by_id: Mapping[str, str],
+) -> bool:
+    if _matches_any_requirement(
+        requirements, category_by_id, "timeline_constraints", _TIMELINE_REQ_RE
+    ):
+        return True
+    return bool(_CONCRETE_TIMELINE_RE.search(original_request))
+
+
+def _confirmed_context(
+    original_request: str,
+    requirements: Sequence[RequirementItem],
+) -> str:
+    return " ".join(
+        [
+            original_request,
+            *(_combined_req_text(r) for r in requirements if r.status == RequirementStatus.CONFIRMED),
+        ]
+    )
+
+
+def _users_roles_covered(
+    original_request: str,
+    requirements: Sequence[RequirementItem],
+    category_by_id: Mapping[str, str],
+) -> bool:
+    for item in requirements:
+        if item.status == RequirementStatus.CONFIRMED:
+            continue
+        text = _combined_req_text(item)
+        if category_by_id.get(item.id) == "users_roles" or _USERS_ROLES_UNRESOLVED_RE.search(text):
+            return True
+
+    confirmed_context = _confirmed_context(original_request, requirements)
+    if _is_portfolio_only(original_request, requirements):
+        return bool(_PORTFOLIO_CONTENT_OWNERSHIP_RE.search(confirmed_context))
+
+    if _ROLE_MODEL_EXPLICIT_RE.search(confirmed_context):
+        return True
+
+    # Separate consumer/guest access from admin/staff panels and other named operational roles.
+    has_admin_role = bool(_ADMIN_ROLE_RE.search(confirmed_context))
+    has_customer_access = bool(
+        _CUSTOMER_ACCOUNT_RE.search(confirmed_context)
+        or _GUEST_CHECKOUT_RE.search(confirmed_context)
+    )
+    distinct_role_groups = int(has_admin_role) + int(has_customer_access)
+    for pattern in _OPERATIONAL_ROLE_GROUPS[3:]:
+        if pattern.search(confirmed_context):
+            distinct_role_groups += 1
+
+    return distinct_role_groups >= 2
+
+
+def _functional_scope_covered(
+    _: str,
+    requirements: Sequence[RequirementItem],
+    category_by_id: Mapping[str, str],
+) -> bool:
+    if any(category_by_id.get(item.id) == "functional_scope" for item in requirements):
+        return True
+    return any(item.status != RequirementStatus.MISSING for item in requirements)
+
+
+def _design_ux_covered(
+    original_request: str,
+    requirements: Sequence[RequirementItem],
+    category_by_id: Mapping[str, str],
+) -> bool:
+    if _matches_any_requirement(requirements, category_by_id, "design_ux", _DESIGN_UX_REQ_RE):
+        return True
+    return bool(_DESIGN_UX_CONCRETE_RE.search(original_request))
+
+
+def _hosting_covered(
+    original_request: str,
+    requirements: Sequence[RequirementItem],
+    category_by_id: Mapping[str, str],
+) -> bool:
+    if _HOSTING_INDECISION_RE.search(original_request):
+        for item in requirements:
+            if item.status == RequirementStatus.CONFIRMED:
+                continue
+            if category_by_id.get(item.id) == "infrastructure_hosting" or _HOSTING_REQ_RE.search(
+                _combined_req_text(item)
+            ):
+                return True
+        return False
+
+    for item in requirements:
+        text = _combined_req_text(item)
+        # Registered domain alone does not resolve hosting environment.
+        if item.status == RequirementStatus.CONFIRMED:
+            if _HOSTING_INDECISION_RE.search(text):
+                continue
+            if _HOSTING_REQ_RE.search(text):
+                return True
+            continue
+
+        if category_by_id.get(item.id) == "infrastructure_hosting" or _HOSTING_REQ_RE.search(text):
+            return True
+
+    return bool(_CONCRETE_HOSTING_RE.search(original_request))
+
+
+def _security_covered(
+    original_request: str,
+    requirements: Sequence[RequirementItem],
+    category_by_id: Mapping[str, str],
+) -> bool:
+    if _matches_any_requirement(
+        requirements, category_by_id, "security_privacy", _SECURITY_REQ_RE
+    ):
+        return True
+    return bool(_CONCRETE_SECURITY_RE.search(original_request))
+
+
+def _maintenance_covered(
+    original_request: str,
+    requirements: Sequence[RequirementItem],
+    category_by_id: Mapping[str, str],
+) -> bool:
+    for item in requirements:
+        text = _combined_req_text(item)
+        is_customer_support_only = bool(
+            _CUSTOMER_SUPPORT_FEATURE_RE.search(text) and not _CONCRETE_MAINTENANCE_RE.search(text)
+        )
+        if is_customer_support_only:
+            continue
+
+        if item.status != RequirementStatus.CONFIRMED:
+            if category_by_id.get(item.id) == "maintenance_support" or _MAINTENANCE_UNRESOLVED_RE.search(
+                text
+            ):
+                return True
+            continue
+
+        # Confirmed feature-support wording (e.g. "support monthly billing") must not suppress maintenance discovery.
+        if _CONCRETE_MAINTENANCE_RE.search(text):
+            return True
+
+    return bool(_CONCRETE_MAINTENANCE_RE.search(original_request))
+
+
+def _acceptance_covered(
+    original_request: str,
+    requirements: Sequence[RequirementItem],
+    category_by_id: Mapping[str, str],
+) -> bool:
+    if _matches_any_requirement(
+        requirements, category_by_id, "acceptance_criteria", _ACCEPTANCE_REQ_RE
+    ):
+        return True
+    return bool(_CONCRETE_ACCEPTANCE_RE.search(original_request))
+
+
+def _integrations_covered(
+    original_request: str,
+    requirements: Sequence[RequirementItem],
+    category_by_id: Mapping[str, str],
+) -> bool:
+    has_tentative_signal = bool(_TENTATIVE_INTEGRATION_RE.search(original_request))
+    for item in requirements:
+        text = _combined_req_text(item)
+        has_non_payment_integration = bool(_NON_PAYMENT_INTEGRATION_RE.search(text))
+        # Payment gateway or billing integrations do not satisfy non-payment third-party integration discovery.
+        is_payment_centric = category_by_id.get(item.id) == "payments" or (
+            bool(_PAYMENT_INTEGRATION_CONTEXT_RE.search(text))
+            and not has_non_payment_integration
+        )
+        if is_payment_centric:
+            continue
+
+        if item.status != RequirementStatus.CONFIRMED and (
+            category_by_id.get(item.id) == "integrations" or has_non_payment_integration
+        ):
+            return True
+
+        if (
+            item.status == RequirementStatus.CONFIRMED
+            and has_non_payment_integration
+            and not (has_tentative_signal or _TENTATIVE_INTEGRATION_RE.search(text))
+        ):
+            return True
+
+    if not has_tentative_signal and _NON_PAYMENT_INTEGRATION_RE.search(original_request):
+        return True
+
+    return bool(_STANDALONE_INTEGRATION_RE.search(original_request))
+
+
+def _payments_covered(
+    original_request: str,
+    requirements: Sequence[RequirementItem],
+    category_by_id: Mapping[str, str],
+) -> bool:
+    for item in requirements:
+        text = _combined_req_text(item)
+        if item.status != RequirementStatus.CONFIRMED:
+            if category_by_id.get(item.id) == "payments" or _PAYMENTS_REQ_RE.search(text):
+                return True
+            continue
+
+        if _CONCRETE_PAYMENT_METHOD_RE.search(text):
+            return True
+
+    return bool(_CONCRETE_PAYMENT_METHOD_RE.search(original_request))
+
+
+def _delivery_covered(
+    original_request: str,
+    requirements: Sequence[RequirementItem],
+    category_by_id: Mapping[str, str],
+) -> bool:
+    for item in requirements:
+        if item.status == RequirementStatus.CONFIRMED:
+            continue
+        text = _combined_req_text(item)
+        if _DELIVERY_LOGISTICS_GAP_RE.search(text):
+            return True
+        if category_by_id.get(item.id) == "delivery_fulfillment" and not (
+            _DELIVERY_TRACKING_ONLY_RE.search(text) and not _DELIVERY_LOGISTICS_GAP_RE.search(text)
+        ):
+            return True
+
+    confirmed_context = _confirmed_context(original_request, requirements)
+    if _DELIVERY_PICKUP_ONLY_RE.search(confirmed_context):
+        return True
+
+    # Delivery tracking alone does not resolve zones, fees, or fulfillment partner responsibilities.
+    covered_facets = (
+        bool(_DELIVERY_ZONES_RE.search(confirmed_context))
+        + bool(_DELIVERY_CHARGES_RE.search(confirmed_context))
+        + bool(_DELIVERY_FULFILLMENT_METHOD_RE.search(confirmed_context))
+    )
+    return covered_facets >= 2
+
+
+# --- Context-Aware Question Builders ---
+
+
+def _build_users_roles_question(
+    original_request: str,
+    requirements: Sequence[RequirementItem],
+) -> tuple[str, str]:
+    if _is_portfolio_only(original_request, requirements):
+        return (
+            "Will you need a login or CMS dashboard to update portfolio content yourself, or can updates be managed in code?",
+            "Clarifying self-service content editing determines whether an admin/CMS workflow is needed.",
+        )
+
+    confirmed_context = _confirmed_context(original_request, requirements)
+    has_admin = bool(_ADMIN_ROLE_RE.search(confirmed_context))
+    has_customer_access = bool(
+        _CUSTOMER_ACCOUNT_RE.search(confirmed_context)
+        or _GUEST_CHECKOUT_RE.search(confirmed_context)
+    )
+
+    if has_admin and not has_customer_access:
+        return (
+            "Do customers need registered accounts and order history, or should guest checkout and separate customer or staff permission levels be supported?",
+            "An admin dashboard alone does not define customer account, guest checkout, or end-user permission boundaries.",
+        )
+
+    if has_customer_access and not has_admin:
+        return (
+            "Besides customer checkout access, are staff or admin roles and separate permission levels needed?",
+            "Defining staff and administrative permissions avoids assumptions about internal access controls.",
+        )
+
+    return (
+        "Which user types and permission levels are needed (for example, customer accounts vs. guest access, staff workflows, and admin controls)?",
+        "Role and permission boundaries shape authentication, access control, and administrative workflows.",
+    )
+
+
+def _build_security_question(
+    original_request: str,
+    requirements: Sequence[RequirementItem],
+) -> tuple[str, str]:
+    combined = _combined_context(original_request, requirements)
+    if _HEALTHCARE_SIGNAL_RE.search(combined):
+        return (
+            "Are there patient privacy or healthcare compliance requirements (such as HIPAA, consent records, or data retention rules) this application must follow?",
+            "Healthcare privacy and retention rules govern how patient records and access logs are handled.",
+        )
+    return (
+        "Are there specific data privacy regulations, compliance obligations (such as GDPR or DPDP), or organization-specific access policies (such as SSO or multi-factor approval) this project must meet?",
+        "Client-specific privacy, compliance, and access policies affect data handling and onboarding design.",
+    )
+
+
+def _build_payments_question(
+    original_request: str,
+    requirements: Sequence[RequirementItem],
+) -> tuple[str, str]:
+    combined = _combined_context(original_request, requirements)
+    if _SAAS_SUBSCRIPTION_RE.search(combined) and not _PHYSICAL_DELIVERY_TRIGGER_RE.search(combined):
+        return (
+            "Which payment gateway (such as Stripe or Razorpay), billing cadence (monthly/annual), plan tiers, and tax or invoicing rules should be supported?",
+            "Gateway choice, billing cadence, and invoicing rules directly shape subscription architecture.",
+        )
+    if _PHYSICAL_DELIVERY_TRIGGER_RE.search(combined):
+        return (
+            "Which payment methods and gateway should be supported (for example, UPI, cards, wallets, or Cash on Delivery), and are tax or invoicing rules needed?",
+            "Payment providers, Cash on Delivery support, and tax rules materially impact checkout workflows.",
+        )
+    return (
+        "Which payment methods and gateway should be supported (for example, UPI, cards, or online transfer), and are receipts, refunds, or tax rules needed?",
+        "Payment provider and refund rules govern checkout integration and financial workflows.",
+    )
+
+
+def _build_delivery_question(
+    original_request: str,
+    requirements: Sequence[RequirementItem],
+) -> tuple[str, str]:
+    confirmed_context = _confirmed_context(original_request, requirements)
+    has_zones = bool(_DELIVERY_ZONES_RE.search(confirmed_context))
+    has_charges = bool(_DELIVERY_CHARGES_RE.search(confirmed_context))
+    has_method = bool(_DELIVERY_FULFILLMENT_METHOD_RE.search(confirmed_context))
+    has_tracking = bool(_DELIVERY_TRACKING_ONLY_RE.search(confirmed_context))
+
+    parts: list[str] = []
+    if _FOOD_DELIVERY_MARKETPLACE_RE.search(confirmed_context):
+        if not has_zones:
+            parts.append("delivery zones")
+        if not has_charges:
+            parts.append("delivery fees")
+        if not has_method:
+            parts.append("delivery partners or rider responsibilities, and pickup or dispatch rules")
+        if not has_tracking:
+            parts.append("order status tracking")
+        joined = ", ".join(parts) if parts else "delivery zones, delivery fees, and dispatch rules"
+        return (
+            f"What {joined} should apply to meal orders?",
+            "Delivery zones, fees, partner responsibilities, and fulfillment flows define checkout and dispatch behavior.",
+        )
+
+    if not has_zones:
+        parts.append("shipping coverage (local vs. nationwide)")
+    if not has_charges:
+        parts.append("delivery fee rules")
+    if not has_method:
+        parts.append("courier/fulfillment partners and pickup options")
+    parts.append("special handling instructions")
+    if len(parts) > 1:
+        joined = f"{', '.join(parts[:-1])}, or {parts[-1]}"
+    else:
+        joined = parts[0]
+    return (
+        f"What {joined} apply?",
+        "Fulfillment rules govern checkout calculations, courier integration, and address validation.",
+    )
+
+
+COMPLETENESS_DIMENSIONS: tuple[CompletenessDimension, ...] = (
+    CompletenessDimension(
+        id="budget",
+        title="Total project budget and pricing model",
+        description="Target total project budget, budget range, or commercial pricing model is not specified.",
+        default_question="What is your target total budget or budget range for building and launching this project?",
+        rationale="Total budget defines feasible scope, build approach, and phase boundaries.",
+        is_applicable=_always_applicable,
+        is_covered=_budget_covered,
+    ),
+    CompletenessDimension(
+        id="timeline_constraints",
+        title="Timeline and launch constraints",
+        description="Target launch date, launch milestones, or schedule constraints are not specified.",
+        default_question="What target launch date, milestone schedule, or deadline constraints are you working toward?",
+        rationale="Clear timeline expectations determine phasing and resource planning.",
+        is_applicable=_always_applicable,
+        is_covered=_timeline_covered,
+    ),
+    CompletenessDimension(
+        id="users_roles",
+        title="Users, accounts, and roles",
+        description="User types, account expectations, and admin or staff permission boundaries are not clearly defined.",
+        default_question="Which user types and permission levels are needed (for example, customer accounts vs. guest access, staff workflows, and admin controls)?",
+        rationale="Role and permission boundaries shape authentication, access control, and administrative workflows.",
+        is_applicable=_always_applicable,
+        is_covered=_users_roles_covered,
+        question_builder=_build_users_roles_question,
+    ),
+    CompletenessDimension(
+        id="functional_scope",
+        title="Core functional scope and workflows",
+        description="Core user workflows and functional deliverables are not yet clearly defined.",
+        default_question="What core features and step-by-step user workflows must be included in the initial release?",
+        rationale="Explicit workflow scope prevents assumptions about included features.",
+        is_applicable=_always_applicable,
+        is_covered=_functional_scope_covered,
+    ),
+    CompletenessDimension(
+        id="design_ux",
+        title="Design, branding, and user experience",
+        description="Brand assets, visual style preferences, and target device expectations are not specified.",
+        default_question="Do you already have brand guidelines, logos, or design references, and which user devices should be prioritized?",
+        rationale="Design readiness determines whether branding and UI design are included in project scope.",
+        is_applicable=_is_ui_applicable,
+        is_covered=_design_ux_covered,
+    ),
+    CompletenessDimension(
+        id="infrastructure_hosting",
+        title="Infrastructure, hosting, and domain",
+        description="Hosting environment and deployment ownership are not yet specified.",
+        default_question="Where should the application be hosted, and should hosting setup or domain configuration be included in scope?",
+        rationale="Hosting and deployment ownership affect infrastructure setup and ongoing operating costs.",
+        is_applicable=_always_applicable,
+        is_covered=_hosting_covered,
+    ),
+    CompletenessDimension(
+        id="security_privacy",
+        title="Client-specific security, privacy, and compliance",
+        description="Applicable data privacy regulations, compliance rules, or organization-specific access policies are not specified.",
+        default_question="Are there specific data privacy regulations, compliance obligations (such as GDPR or DPDP), or organization-specific access policies (such as SSO or multi-factor approval) this project must meet?",
+        rationale="Client-specific privacy, compliance, and access policies affect data handling and onboarding design.",
+        is_applicable=_is_security_applicable,
+        is_covered=_security_covered,
+        question_builder=_build_security_question,
+    ),
+    CompletenessDimension(
+        id="maintenance_support",
+        title="Maintenance and post-launch support",
+        description="Expectations for post-launch content ownership and ongoing support or maintenance arrangements are not stated.",
+        default_question="Who will own routine content or data updates after launch, and what post-launch support or maintenance arrangement do you expect?",
+        rationale="Clarifying post-launch ownership defines admin tooling needs and support boundaries.",
+        is_applicable=_always_applicable,
+        is_covered=_maintenance_covered,
+    ),
+    CompletenessDimension(
+        id="acceptance_criteria",
+        title="Acceptance criteria and launch sign-off",
+        description="Business acceptance criteria, key workflows, or launch sign-off expectations are not defined.",
+        default_question="What business acceptance criteria, key user workflows, or launch sign-off requirements will confirm the project is ready to go live?",
+        rationale="Agreed sign-off criteria prevent scope disputes during final delivery.",
+        is_applicable=_always_applicable,
+        is_covered=_acceptance_covered,
+    ),
+    CompletenessDimension(
+        id="integrations",
+        title="Third-party integrations and notifications",
+        description="Required external integrations or Phase 1 vs. future notification scope are not specified.",
+        default_question="Which third-party services or notifications must be included in the initial launch versus deferred to a later phase?",
+        rationale="External integrations and notification channels introduce API credentials and scope boundaries.",
+        is_applicable=_is_integrations_applicable,
+        is_covered=_integrations_covered,
+    ),
+    CompletenessDimension(
+        id="payments",
+        title="Payments and financial workflows",
+        description="Accepted payment methods, payment gateway, currency, and tax/invoicing rules are not specified.",
+        default_question="Which payment methods and gateway should be supported, and are tax or invoicing rules needed?",
+        rationale="Payment providers and financial rules materially impact checkout architecture.",
+        is_applicable=_is_payments_applicable,
+        is_covered=_payments_covered,
+        question_builder=_build_payments_question,
+    ),
+    CompletenessDimension(
+        id="delivery_fulfillment",
+        title="Delivery, shipping, and fulfillment",
+        description="Shipping coverage, delivery fees, fulfillment workflow, or special handling rules are not specified.",
+        default_question="What shipping or delivery rules apply to orders?",
+        rationale="Fulfillment rules govern checkout calculations, address fields, and order tracking.",
+        is_applicable=_is_delivery_applicable,
+        is_covered=_delivery_covered,
+        question_builder=_build_delivery_question,
+    ),
+)
+
+
+def _next_synthetic_id(dimension_id: str, used_ids: set[str]) -> str:
+    candidate = f"req-gap-{dimension_id}"
+    if candidate not in used_ids:
+        used_ids.add(candidate)
+        return candidate
+    seq = 2
+    while f"{candidate}-{seq}" in used_ids:
+        seq += 1
+    unique = f"{candidate}-{seq}"
+    used_ids.add(unique)
+    return unique
+
+
+def evaluate_completeness(
+    original_request: str,
+    verified_requirements: Sequence[RequirementItem],
+    category_by_id: Mapping[str, str] | None = None,
+) -> CompletenessOutcome:
+    """Identify uncovered applicable software project dimensions as synthetic MISSING items."""
+    resolved_categories = category_by_id or {}
+    synthetic_items: list[RequirementItem] = []
+    used_ids = {item.id for item in verified_requirements}
+    suggested_questions: dict[str, tuple[str, str]] = {}
+
+    for dimension in COMPLETENESS_DIMENSIONS:
+        if not dimension.is_applicable(original_request, verified_requirements):
+            continue
+        if dimension.is_covered(original_request, verified_requirements, resolved_categories):
+            continue
+
+        item_id = _next_synthetic_id(dimension.id, used_ids)
+        synthetic_item = RequirementItem(
+            id=item_id,
+            title=dimension.title,
+            description=dimension.description,
+            status=RequirementStatus.MISSING,
+            evidence_quote=None,
+            evidence_status=EvidenceStatus.NOT_APPLICABLE,
+            evidence_note="Identified by software project completeness check (not stated in the original request).",
+        )
+        synthetic_items.append(synthetic_item)
+        if dimension.question_builder is not None:
+            suggested_questions[item_id] = dimension.question_builder(
+                original_request, verified_requirements
+            )
+        else:
+            suggested_questions[item_id] = (dimension.default_question, dimension.rationale)
+
+    return CompletenessOutcome(
+        requirements=[*verified_requirements, *synthetic_items],
+        suggested_questions=suggested_questions,
+    )

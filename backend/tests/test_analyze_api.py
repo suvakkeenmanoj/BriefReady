@@ -100,11 +100,20 @@ def test_analyze_endpoint_runs_full_pipeline_and_preserves_original_request(
     assert mock_client.models_mock.call_count == 1
     body = response.json()
     assert body["original_request"] == raw_request
-    assert len(body["requirements"]) == 3
-    assert body["requirements"][0]["status"] == RequirementStatus.CONFIRMED
-    assert body["requirements"][0]["evidence_quote"] == "Dental Booking Portal"
-    assert body["requirements"][0]["evidence_status"] == EvidenceStatus.VERIFIED
-    assert body["requirements"][2]["evidence_quote"] is None
+    by_id = {item["id"]: item for item in body["requirements"]}
+    assert by_id["req-1"]["status"] == RequirementStatus.CONFIRMED
+    assert by_id["req-1"]["evidence_quote"] == "Dental Booking Portal"
+    assert by_id["req-1"]["evidence_status"] == EvidenceStatus.VERIFIED
+    assert by_id["req-2"]["status"] == RequirementStatus.UNCLEAR
+    assert by_id["req-3"]["status"] == RequirementStatus.MISSING
+    assert by_id["req-3"]["evidence_quote"] is None
+
+    # Deterministic completeness adds omitted applicable dimensions as MISSING (e.g., budget)
+    assert "req-gap-budget" in by_id
+    assert by_id["req-gap-budget"]["status"] == RequirementStatus.MISSING
+    assert by_id["req-gap-budget"]["evidence_quote"] is None
+    assert by_id["req-gap-budget"]["evidence_status"] == EvidenceStatus.NOT_APPLICABLE
+
     assert len(body["project_brief"]["deliverables"]) == 1
     assert body["project_brief"]["deliverables"][0]["source_requirement_id"] == "req-1"
     assert any("[To be confirmed]" in entry for entry in body["project_brief"]["unresolved_decisions"])
