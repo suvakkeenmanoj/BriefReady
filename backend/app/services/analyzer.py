@@ -78,10 +78,16 @@ async def analyze_client_request(
     )
 
     elapsed_ms = max(0, round((time.perf_counter() - started_at) * 1000))
+    execution_info = getattr(active_extractor, "last_extraction_info", None)
+    selected_model = getattr(execution_info, "selected_model", None) or "unknown"
+    fallback_used = bool(getattr(execution_info, "fallback_used", False))
     logger.info(
-        "stage=analysis_complete request_id=%s elapsed_ms=%d requirements=%d questions=%d deliverables=%d",
+        "stage=analysis_complete request_id=%s elapsed_ms=%d model=%s fallback_used=%s "
+        "requirements=%d questions=%d deliverables=%d",
         request_id,
         elapsed_ms,
+        selected_model,
+        fallback_used,
         len(completeness.requirements),
         len(questions),
         len(brief.deliverables),

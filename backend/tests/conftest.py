@@ -8,6 +8,15 @@ import pytest
 
 from app.core.config import Settings, get_settings
 from app.main import create_app
+from app.services.gemini_client import reset_default_model_cooldowns
+
+
+@pytest.fixture(autouse=True)
+def _reset_gemini_model_cooldowns() -> Generator[None, None, None]:
+    """Isolate in-memory Gemini quota cooldown state across test cases."""
+    reset_default_model_cooldowns()
+    yield
+    reset_default_model_cooldowns()
 
 
 @pytest.fixture

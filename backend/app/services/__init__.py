@@ -22,16 +22,22 @@ from app.services.evidence_verifier import (
     verify_requirements,
 )
 from app.services.gemini_client import (
+    GeminiExecutionInfo,
     GeminiIntegrationError,
     GeminiRequirementExtractor,
+    ModelCooldownRegistry,
+    get_default_model_cooldown_registry,
+    reset_default_model_cooldowns,
 )
 
 __all__ = [
     "COMPLETENESS_DIMENSIONS",
     "CompletenessDimension",
     "CompletenessOutcome",
+    "GeminiExecutionInfo",
     "GeminiIntegrationError",
     "GeminiRequirementExtractor",
+    "ModelCooldownRegistry",
     "QuoteVerificationResult",
     "RequestLimitValidationError",
     "VerificationOutcome",
@@ -41,7 +47,9 @@ __all__ = [
     "build_deliverables",
     "build_project_brief",
     "evaluate_completeness",
+    "get_default_model_cooldown_registry",
     "is_deliverable_eligible",
+    "reset_default_model_cooldowns",
     "verify_quote",
     "verify_reclassification",
     "verify_requirements",

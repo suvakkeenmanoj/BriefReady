@@ -12,9 +12,12 @@ import pytest
 
 from app.core.config import Settings
 from app.schemas import RequirementStatus
+from app.schemas.brief import ExtractedAnalysisPayload
 from app.services.gemini_client import (
+    VERIFIED_STRUCTURED_MODEL_ORDER,
     GeminiIntegrationError,
     GeminiRequirementExtractor,
+    ModelCooldownRegistry,
     _build_default_client,
     _compute_timeout_ms,
     _managed_async_client,
@@ -466,3 +469,423 @@ def test_non_retryable_errors_and_insufficient_budget_never_retry() -> None:
         )
     assert exc_info.value.status_code == 504
     assert low_budget_attempts == 1
+
+
+def _valid_payload(title: str = "Booking portal") -> str:
+    return json.dumps(
+        {
+            "requirements": [
+                {
+                    "id": "req-1",
+                    "title": title,
+                    "description": f"Build {title}.",
+                    "proposed_status": "CONFIRMED",
+                    "evidence_quote": "online booking portal",
+                }
+            ],
+            "clarification_questions": [],
+        }
+    )
+
+
+def test_extract_multi_model_uses_primary_without_calling_fallback(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """When primary succeeds in a multi-model list, fallback models are not invoked."""
+    models = list(VERIFIED_STRUCTURED_MODEL_ORDER)
+
+    async def succeed_primary(**_):
+        return SimpleNamespace(text=_valid_payload("Primary success"))
+
+    fake_client = _make_fake_client(succeed_primary)
+    extractor = GeminiRequirementExtractor(
+        _settings(gemini_model="", gemini_models=models),
+        client_factory=lambda _: fake_client,
+    )
+
+    with caplog.at_level(logging.INFO):
+        result = asyncio.run(extractor.extract("Need an online booking portal."))
+
+    assert result.requirements[0].title == "Primary success"
+    assert [call["model"] for call in fake_client.calls] == ["gemini-3.5-flash-lite"]
+    assert extractor.last_extraction_info is not None
+    assert extractor.last_extraction_info.selected_model == "gemini-3.5-flash-lite"
+    assert extractor.last_extraction_info.fallback_used is False
+    assert "model=gemini-3.5-flash-lite" in caplog.text
+
+
+def test_extract_falls_back_on_429_and_marks_primary_exhausted(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """HTTP 429 marks primary temporarily exhausted and falls back immediately to next model."""
+    now = 1000.0
+    registry = ModelCooldownRegistry(clock=lambda: now)
+
+    async def fail_primary_429(model: str, **_):
+        if model == "gemini-3.5-flash-lite":
+            raise genai_errors.APIError(
+                429,
+                {"error": {"code": 429, "message": "Quota exceeded", "status": "RESOURCE_EXHAUSTED"}},
+            )
+        return SimpleNamespace(text=_valid_payload("Fallback succeeded"))
+
+    fake_client = _make_fake_client(fail_primary_429)
+    extractor = GeminiRequirementExtractor(
+        _settings(
+            gemini_model="",
+            gemini_models=["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"],
+            gemini_model_cooldown_seconds=120.0,
+        ),
+        client_factory=lambda _: fake_client,
+        cooldown_registry=registry,
+    )
+
+    with caplog.at_level(logging.INFO):
+        result = asyncio.run(extractor.extract("Need an online booking portal.", request_id="fb429"))
+
+    assert result.requirements[0].title == "Fallback succeeded"
+    assert [call["model"] for call in fake_client.calls] == [
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite",
+    ]
+    assert registry.is_in_cooldown("super-secret-gemini-key", "gemini-3.5-flash-lite") is True
+    assert registry.is_in_cooldown("super-secret-gemini-key", "gemini-3.1-flash-lite") is False
+    assert extractor.last_extraction_info is not None
+    assert extractor.last_extraction_info.selected_model == "gemini-3.1-flash-lite"
+    assert extractor.last_extraction_info.attempted_models == (
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite",
+    )
+    assert extractor.last_extraction_info.fallback_used is True
+    assert "stage=gemini_model_fallback" in caplog.text
+
+
+def test_extract_handles_multiple_models_returning_429() -> None:
+    """429 cascades across models; recovers if final succeeds or raises 429 if all exhaust."""
+    now = 500.0
+    registry = ModelCooldownRegistry(clock=lambda: now)
+
+    async def two_429_then_ok(model: str, **_):
+        if model in {"model-a", "model-b"}:
+            raise genai_errors.APIError(
+                429,
+                {"error": {"code": 429, "message": "Quota exceeded", "status": "RESOURCE_EXHAUSTED"}},
+            )
+        return SimpleNamespace(text=_valid_payload("Third model succeeded"))
+
+    fake_client = _make_fake_client(two_429_then_ok)
+    result = asyncio.run(
+        GeminiRequirementExtractor(
+            _settings(gemini_model="", gemini_models=["model-a", "model-b", "model-c"]),
+            client_factory=lambda _: fake_client,
+            cooldown_registry=registry,
+        ).extract("Need an online booking portal.")
+    )
+    assert result.requirements[0].title == "Third model succeeded"
+    assert [c["model"] for c in fake_client.calls] == ["model-a", "model-b", "model-c"]
+
+    # When all configured models return 429, extractor fails cleanly with 429 rate_limited
+    registry2 = ModelCooldownRegistry(clock=lambda: now)
+
+    async def all_429(**_):
+        raise genai_errors.APIError(
+            429,
+            {"error": {"code": 429, "message": "Quota exceeded", "status": "RESOURCE_EXHAUSTED"}},
+        )
+
+    all_429_client = _make_fake_client(all_429)
+    with pytest.raises(GeminiIntegrationError) as exc_info:
+        asyncio.run(
+            GeminiRequirementExtractor(
+                _settings(
+                    gemini_model="",
+                    gemini_models=["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"],
+                ),
+                client_factory=lambda _: all_429_client,
+                cooldown_registry=registry2,
+            ).extract("Need an online booking portal.")
+        )
+    assert exc_info.value.status_code == 429
+    assert exc_info.value.error_code == "rate_limited"
+    assert [c["model"] for c in all_429_client.calls] == [
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("status_code", "grpc_status"),
+    [
+        (503, "UNAVAILABLE"),
+        (504, "DEADLINE_EXCEEDED"),
+    ],
+)
+def test_extract_retries_503_and_504_then_falls_back(
+    status_code: int,
+    grpc_status: str,
+) -> None:
+    """503 and 504 perform at most 1 retry on primary, then fall back to the secondary model."""
+    async def primary_fails_then_secondary_ok(model: str, **_):
+        if model == "gemini-3.5-flash-lite":
+            raise genai_errors.ServerError(
+                status_code,
+                {"error": {"code": status_code, "message": "Transient error", "status": grpc_status}},
+            )
+        return SimpleNamespace(text=_valid_payload("Secondary recovered"))
+
+    fake_client = _make_fake_client(primary_fails_then_secondary_ok)
+    extractor = GeminiRequirementExtractor(
+        _settings(
+            gemini_model="",
+            gemini_models=["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"],
+            gemini_timeout_seconds=45.0,
+        ),
+        client_factory=lambda _: fake_client,
+        max_transient_retries=1,
+        retry_backoff_seconds=0.0,
+    )
+
+    result = asyncio.run(extractor.extract("Need an online booking portal."))
+    assert result.requirements[0].title == "Secondary recovered"
+    # Primary attempted twice (initial + 1 bounded retry), then fell back once to secondary
+    assert [call["model"] for call in fake_client.calls] == [
+        "gemini-3.5-flash-lite",
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite",
+    ]
+
+
+def test_extract_400_does_not_fallback_and_logs_sanitized_provider_diagnostics(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """HTTP 400 stops immediately without fallback and logs sanitized provider details safely."""
+    secret_key = "super-secret-gemini-key"
+    sensitive_request = "CONFIDENTIAL_CLIENT_NAME_XYZ build an online booking portal"
+
+    async def fail_400(**_):
+        raise genai_errors.ClientError(
+            400,
+            {
+                "error": {
+                    "code": 400,
+                    "message": f"Invalid argument: schema unsupported near {secret_key}\nline2",
+                    "status": "INVALID_ARGUMENT",
+                }
+            },
+        )
+
+    fake_client = _make_fake_client(fail_400)
+    extractor = GeminiRequirementExtractor(
+        _settings(
+            gemini_api_key=secret_key,
+            gemini_model="",
+            gemini_models=["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"],
+            gemini_timeout_seconds=45.0,
+        ),
+        client_factory=lambda _: fake_client,
+    )
+
+    with caplog.at_level(logging.WARNING):
+        with pytest.raises(GeminiIntegrationError) as exc_info:
+            asyncio.run(extractor.extract(sensitive_request, request_id="badreq400"))
+
+    assert exc_info.value.status_code == 502
+    assert exc_info.value.error_code == "ai_service_unavailable"
+    assert [call["model"] for call in fake_client.calls] == ["gemini-3.5-flash-lite"]
+    assert "provider_status=400" in caplog.text
+    assert "provider_api_status=INVALID_ARGUMENT" in caplog.text
+    assert "error_category=invalid_provider_request" in caplog.text
+    assert "[REDACTED]" in caplog.text
+    assert secret_key not in caplog.text
+    assert secret_key not in exc_info.value.message
+    assert "CONFIDENTIAL_CLIENT_NAME_XYZ" not in caplog.text
+    assert "CONFIDENTIAL_CLIENT_NAME_XYZ" not in exc_info.value.message
+
+
+@pytest.mark.parametrize(
+    ("code", "status"),
+    [
+        (401, "UNAUTHENTICATED"),
+        (403, "PERMISSION_DENIED"),
+    ],
+)
+def test_extract_401_and_403_stop_immediately_without_fallback(code: int, status: str) -> None:
+    """Auth/permission failures (401/403) never retry or fall back across models."""
+    async def fail_auth(**_):
+        raise genai_errors.ClientError(
+            code,
+            {"error": {"code": code, "message": "Auth rejected", "status": status}},
+        )
+
+    fake_client = _make_fake_client(fail_auth)
+    extractor = GeminiRequirementExtractor(
+        _settings(
+            gemini_model="",
+            gemini_models=["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"],
+            gemini_timeout_seconds=45.0,
+        ),
+        client_factory=lambda _: fake_client,
+    )
+
+    with pytest.raises(GeminiIntegrationError) as exc_info:
+        asyncio.run(extractor.extract("Need an online booking portal."))
+
+    assert exc_info.value.status_code == 502
+    assert exc_info.value.error_code == "ai_service_unavailable"
+    assert "authentication" in exc_info.value.message.lower()
+    assert [call["model"] for call in fake_client.calls] == ["gemini-3.5-flash-lite"]
+
+
+def test_extract_invalid_structured_output_allows_at_most_one_controlled_fallback() -> None:
+    """Invalid JSON allows at most 1 fallback model attempt, then stops if that also fails."""
+    async def primary_bad_secondary_good(model: str, **_):
+        if model == "model-1":
+            return SimpleNamespace(text="{not-valid-json")
+        return SimpleNamespace(text=_valid_payload("Recovered on model-2"))
+
+    client_ok = _make_fake_client(primary_bad_secondary_good)
+    result = asyncio.run(
+        GeminiRequirementExtractor(
+            _settings(gemini_model="", gemini_models=["model-1", "model-2", "model-3"]),
+            client_factory=lambda _: client_ok,
+        ).extract("Need an online booking portal.")
+    )
+    assert result.requirements[0].title == "Recovered on model-2"
+    assert [c["model"] for c in client_ok.calls] == ["model-1", "model-2"]
+
+    async def always_bad_json(**_):
+        return SimpleNamespace(text="still invalid json")
+
+    client_fail = _make_fake_client(always_bad_json)
+    with pytest.raises(GeminiIntegrationError) as exc_info:
+        asyncio.run(
+            GeminiRequirementExtractor(
+                _settings(gemini_model="", gemini_models=["model-1", "model-2", "model-3"]),
+                client_factory=lambda _: client_fail,
+            ).extract("Need an online booking portal.")
+        )
+    assert exc_info.value.status_code == 502
+    assert exc_info.value.error_code == "ai_response_invalid"
+    # Stops after at most 1 controlled fallback (model-1 + model-2); model-3 is NOT called
+    assert [c["model"] for c in client_fail.calls] == ["model-1", "model-2"]
+
+
+def test_exhausted_model_skipped_on_subsequent_requests_and_expires_cleanly() -> None:
+    """Exhausted primary is skipped until cooldown expires, then automatically restored."""
+    current_time = 100.0
+    registry = ModelCooldownRegistry(clock=lambda: current_time)
+    primary_should_429 = True
+
+    async def handler(model: str, **_):
+        if model == "gemini-3.5-flash-lite" and primary_should_429:
+            raise genai_errors.APIError(
+                429,
+                {"error": {"code": 429, "message": "Quota exceeded", "status": "RESOURCE_EXHAUSTED"}},
+            )
+        return SimpleNamespace(text=_valid_payload(f"Served by {model}"))
+
+    fake_client = _make_fake_client(handler)
+    settings = _settings(
+        gemini_model="",
+        gemini_models=["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"],
+        gemini_model_cooldown_seconds=60.0,
+    )
+
+    # Request 1: primary hits 429 -> fallback succeeds
+    ext1 = GeminiRequirementExtractor(settings, client_factory=lambda _: fake_client, cooldown_registry=registry)
+    res1 = asyncio.run(ext1.extract("Need an online booking portal."))
+    assert res1.requirements[0].title == "Served by gemini-3.1-flash-lite"
+    assert [c["model"] for c in fake_client.calls] == [
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite",
+    ]
+
+    # Request 2 at +30s (separate extractor instance sharing registry): primary is skipped
+    current_time += 30.0
+    fake_client.calls.clear()
+    ext2 = GeminiRequirementExtractor(settings, client_factory=lambda _: fake_client, cooldown_registry=registry)
+    res2 = asyncio.run(ext2.extract("Need an online booking portal."))
+    assert res2.requirements[0].title == "Served by gemini-3.1-flash-lite"
+    assert [c["model"] for c in fake_client.calls] == ["gemini-3.1-flash-lite"]
+    assert ext2.last_extraction_info is not None
+    assert ext2.last_extraction_info.skipped_models == ("gemini-3.5-flash-lite",)
+
+    # If secondary also exhausts, request while both in cooldown fails fast with 0 API calls
+    registry.mark_exhausted("super-secret-gemini-key", "gemini-3.1-flash-lite", 60.0)
+    fake_client.calls.clear()
+    with pytest.raises(GeminiIntegrationError) as exc_info:
+        asyncio.run(ext2.extract("Need an online booking portal."))
+    assert exc_info.value.status_code == 429
+    assert exc_info.value.error_code == "rate_limited"
+    assert fake_client.calls == []
+
+    # Advance clock past cooldown expiry -> primary is attempted again and succeeds
+    current_time += 61.0
+    primary_should_429 = False
+    fake_client.calls.clear()
+    ext3 = GeminiRequirementExtractor(settings, client_factory=lambda _: fake_client, cooldown_registry=registry)
+    res3 = asyncio.run(ext3.extract("Need an online booking portal."))
+    assert res3.requirements[0].title == "Served by gemini-3.5-flash-lite"
+    assert [c["model"] for c in fake_client.calls] == ["gemini-3.5-flash-lite"]
+    assert ext3.last_extraction_info is not None
+    assert ext3.last_extraction_info.fallback_used is False
+
+
+def test_all_verified_fallback_models_preserve_extracted_analysis_schema_and_config() -> None:
+    """Every verified model receives identical ExtractedAnalysisPayload schema and extraction config."""
+    assert VERIFIED_STRUCTURED_MODEL_ORDER == ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite")
+
+    async def fail_first_succeed_second(model: str, **_):
+        if model == "gemini-3.5-flash-lite":
+            raise genai_errors.APIError(
+                429,
+                {"error": {"code": 429, "message": "Quota exceeded", "status": "RESOURCE_EXHAUSTED"}},
+            )
+        return SimpleNamespace(text=_valid_payload())
+
+    fake_client = _make_fake_client(fail_first_succeed_second)
+    extractor = GeminiRequirementExtractor(
+        _settings(gemini_model="", gemini_models=list(VERIFIED_STRUCTURED_MODEL_ORDER)),
+        client_factory=lambda _: fake_client,
+        cooldown_registry=ModelCooldownRegistry(),
+    )
+
+    asyncio.run(extractor.extract("Need an online booking portal."))
+
+    assert len(fake_client.calls) == 2
+    for call in fake_client.calls:
+        cfg = call["config"]
+        assert cfg.response_mime_type == "application/json"
+        assert cfg.response_schema is ExtractedAnalysisPayload
+        assert cfg.temperature == 0.0
+        assert cfg.automatic_function_calling.disable is True
+        assert cfg.thinking_config.thinking_level == genai_types.ThinkingLevel.LOW
+        assert "<client_request>" in call["contents"]
+
+
+def test_single_model_configuration_remains_compatible_without_self_lockout() -> None:
+    """Single-model GEMINI_MODEL config retries transient 429 burst on subsequent requests cleanly."""
+    should_429 = True
+
+    async def handler(**_):
+        if should_429:
+            raise genai_errors.APIError(
+                429,
+                {"error": {"code": 429, "message": "Burst limit", "status": "RESOURCE_EXHAUSTED"}},
+            )
+        return SimpleNamespace(text=_valid_payload("Single model ok"))
+
+    fake_client = _make_fake_client(handler)
+    extractor = GeminiRequirementExtractor(
+        _settings(gemini_model="gemini-3.5-flash", gemini_models=[]),
+        client_factory=lambda _: fake_client,
+    )
+
+    with pytest.raises(GeminiIntegrationError) as exc_info:
+        asyncio.run(extractor.extract("Need an online booking portal."))
+    assert exc_info.value.status_code == 429
+
+    should_429 = False
+    result = asyncio.run(extractor.extract("Need an online booking portal."))
+    assert result.requirements[0].title == "Single model ok"
+    assert [c["model"] for c in fake_client.calls] == ["gemini-3.5-flash", "gemini-3.5-flash"]

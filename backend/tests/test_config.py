@@ -66,3 +66,24 @@ def test_get_settings_caches_instance_until_cleared(
     assert first.gemini_model == "cached-test-model"
 
     get_settings.cache_clear()
+
+
+def test_gemini_models_list_parses_deduplicates_and_preserves_single_model_compat(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """GEMINI_MODELS parses ordered unique models while falling back to GEMINI_MODEL when unset."""
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-3.5-flash")
+    monkeypatch.delenv("GEMINI_MODELS", raising=False)
+    single_settings = Settings(_env_file=None)
+    assert single_settings.resolved_gemini_models() == ["gemini-3.5-flash"]
+
+    monkeypatch.setenv(
+        "GEMINI_MODELS",
+        " gemini-3.5-flash-lite , gemini-3.1-flash-lite , gemini-3.5-flash-lite ",
+    )
+    multi_settings = Settings(_env_file=None)
+    assert multi_settings.gemini_models == ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
+    assert multi_settings.resolved_gemini_models() == [
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite",
+    ]

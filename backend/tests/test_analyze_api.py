@@ -14,6 +14,7 @@ from app.api.analyze import get_gemini_extractor
 from app.core.config import Settings, get_settings
 from app.main import create_app
 from app.schemas import EvidenceStatus, RequirementStatus
+from app.services.completeness import COMPLETENESS_DIMENSIONS
 from app.services.gemini_client import GeminiRequirementExtractor
 
 
@@ -325,3 +326,98 @@ def test_analyze_endpoint_maps_provider_504_to_504_ai_timeout_and_logs_safely(
     assert "provider_status=504" in caplog.text
     assert sensitive_request not in caplog.text
     assert sensitive_request not in resp.text
+
+
+def test_analyze_endpoint_fallback_preserves_verification_completeness_and_synthetic_isolation(
+    test_settings: Settings,
+) -> None:
+    """Fallback responses undergo full evidence verification, 12-dimension checks, and synthetic isolation."""
+    raw_request = "  Build an online booking portal for patients.  "
+    fallback_payload = {
+        "requirements": [
+            {
+                "id": "req-1",
+                "title": "Online booking portal",
+                "description": "Allow patients to book online.",
+                "proposed_status": "CONFIRMED",
+                "evidence_quote": "online booking portal",
+            },
+            {
+                "id": "req-2",
+                "title": "Mobile app push notifications",
+                "description": "Send push alerts to native iOS/Android app.",
+                "proposed_status": "CONFIRMED",
+                "evidence_quote": "Send push alerts on iOS",  # fabricated by fallback model!
+            },
+        ],
+        "clarification_questions": [],
+    }
+    attempted_models: list[str] = []
+
+    async def primary_429_fallback_ok(model: str, **_):
+        attempted_models.append(model)
+        if model == "gemini-3.5-flash-lite":
+            raise genai_errors.APIError(
+                429,
+                {"error": {"code": 429, "message": "Quota exceeded", "status": "RESOURCE_EXHAUSTED"}},
+            )
+        return SimpleNamespace(text=json.dumps(fallback_payload))
+
+    fallback_settings = test_settings.model_copy(
+        update={
+            "gemini_model": "",
+            "gemini_models": ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"],
+            "gemini_model_cooldown_seconds": 120.0,
+        }
+    )
+    mock_client = _make_mock_client(primary_429_fallback_ok)
+
+    # Inject via default get_gemini_extractor path (no custom cooldown registry) so state persists across requests
+    app = create_app(fallback_settings)
+    app.dependency_overrides[get_settings] = lambda: fallback_settings
+    app.dependency_overrides[get_gemini_extractor] = lambda: GeminiRequirementExtractor(
+        fallback_settings,
+        client_factory=lambda _: mock_client,
+    )
+    with TestClient(app) as client:
+        resp1 = client.post("/api/analyze", json={"client_request": raw_request})
+        resp2 = client.post("/api/analyze", json={"client_request": raw_request})
+    app.dependency_overrides.clear()
+
+    assert resp1.status_code == 200
+    assert resp2.status_code == 200
+    # Request 1 tried primary (429) then fallback; Request 2 skipped exhausted primary
+    assert attempted_models == [
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite",
+        "gemini-3.1-flash-lite",
+    ]
+
+    body = resp1.json()
+    assert body["original_request"] == raw_request
+    by_id = {item["id"]: item for item in body["requirements"]}
+
+    # Verified item enters confirmed scope/deliverables; fabricated evidence is downgraded
+    assert by_id["req-1"]["status"] == RequirementStatus.CONFIRMED
+    assert by_id["req-2"]["status"] == RequirementStatus.UNCLEAR
+    assert by_id["req-2"]["evidence_status"] == EvidenceStatus.UNSUPPORTED
+    assert by_id["req-2"]["evidence_quote"] is None
+
+    # Synthetic gaps stay MISSING with no fabricated quotes and never enter scope or deliverables
+    synthetic_gaps = [item for item in body["requirements"] if item["id"].startswith("req-gap-")]
+    assert synthetic_gaps
+    assert all(item["status"] == RequirementStatus.MISSING for item in synthetic_gaps)
+    assert all(item["evidence_quote"] is None for item in synthetic_gaps)
+    assert all(item["evidence_status"] == EvidenceStatus.NOT_APPLICABLE for item in synthetic_gaps)
+
+    deliverable_sources = {d["source_requirement_id"] for d in body["project_brief"]["deliverables"]}
+    assert deliverable_sources == {"req-1"}
+    assert "Mobile app push notifications" not in " ".join(body["project_brief"]["confirmed_scope"])
+    for gap in synthetic_gaps:
+        assert gap["id"] not in deliverable_sources
+        assert gap["title"] not in " ".join(body["project_brief"]["confirmed_scope"])
+
+    # Preserve all 12 completeness dimensions and no priority scoring or question caps
+    assert len(COMPLETENESS_DIMENSIONS) == 12
+    assert len(body["clarification_questions"]) >= len(synthetic_gaps) + 1
+    assert all("priority" not in q and "impact" not in q for q in body["clarification_questions"])

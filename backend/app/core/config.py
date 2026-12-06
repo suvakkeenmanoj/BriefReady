@@ -44,6 +44,8 @@ class Settings(BaseSettings):
 
     gemini_api_key: SecretStr | None = None
     gemini_model: str = ""
+    gemini_models: Annotated[list[str], NoDecode] = Field(default_factory=list)
+    gemini_model_cooldown_seconds: float = Field(default=60.0, ge=1.0, le=86400.0)
     gemini_timeout_seconds: float = Field(default=45.0, gt=0.0, le=120.0)
 
     @field_validator("cors_origins", mode="before")
@@ -66,6 +68,21 @@ class Settings(BaseSettings):
         if value is None:
             return ""
         return value.strip()
+
+    @field_validator("gemini_models", mode="before")
+    @classmethod
+    def validate_gemini_models(cls, value: str | list[str] | None) -> list[str]:
+        if value is None:
+            return []
+        return list(dict.fromkeys(_parse_csv_list(value)))
+
+    def resolved_gemini_models(self) -> list[str]:
+        """Return configured Gemini models in fallback order (GEMINI_MODELS over GEMINI_MODEL)."""
+        if self.gemini_models:
+            return list(self.gemini_models)
+        if self.gemini_model:
+            return [self.gemini_model]
+        return []
 
 
 @lru_cache
