@@ -3,12 +3,20 @@
 import pytest
 
 from app.schemas import (
+    EvidenceItem,
+    EvidenceSourceId,
     EvidenceStatus,
     ExtractedRequirementCandidate,
     RequirementItem,
     RequirementStatus,
 )
-from app.services import verify_quote, verify_reclassification, verify_requirements
+from app.services import (
+    find_all_quote_matches,
+    verify_quote,
+    verify_quote_in_sources,
+    verify_reclassification,
+    verify_requirements,
+)
 
 
 def test_verify_quote_matches_exact_and_case_insensitive_returning_original_slice() -> None:
@@ -426,3 +434,275 @@ def test_split_reversed_multi_sentence_and_recommendation_hosting_indecision() -
         assert by_id["req-dh"].status == RequirementStatus.MISSING
         assert by_id["req-dh"].evidence_quote is None
         assert by_id["req-dh"].evidence_status == EvidenceStatus.NOT_APPLICABLE
+
+
+def test_verify_quote_returns_exact_codepoint_offsets_with_unicode_and_emoji() -> None:
+    """verify_quote populates exact codepoint offsets even after astral emojis and combining accents."""
+    original = "🚀 Launch e\u0301clair   shop\nwith ‘UPI’ checkout."
+
+    result = verify_quote(original, "with 'UPI' checkout")
+
+    assert result.is_verified is True
+    assert result.source_id == EvidenceSourceId.ORIGINAL_REQUEST.value
+    assert result.start_offset is not None and result.end_offset is not None
+    assert original[result.start_offset : result.end_offset] == result.matched_quote
+    assert result.matched_quote == "with ‘UPI’ checkout"
+
+
+def test_find_all_quote_matches_and_excluded_spans_disambiguate_repeated_phrases() -> None:
+    """Repeated identical phrases resolve to distinct spans without matching mid-word substrings."""
+    source_text = "Shipping is free for premium members. Mini free trial excluded. Shipping is free for VIP."
+    matches = find_all_quote_matches(source_text, "shipping is free")
+
+    assert len(matches) == 2
+    assert matches[0][2] == "Shipping is free"
+    assert matches[1][2] == "Shipping is free"
+    assert matches[0][0] < matches[1][0]
+    assert source_text[matches[0][0] : matches[0][1]] == matches[0][2]
+    assert source_text[matches[1][0] : matches[1][1]] == matches[1][2]
+
+    sources = {EvidenceSourceId.ORIGINAL_REQUEST.value: source_text}
+    first = verify_quote_in_sources(sources, "shipping is free")
+    assert first.is_verified is True
+    assert (first.start_offset, first.end_offset) == (matches[0][0], matches[0][1])
+
+    excluded = {(EvidenceSourceId.ORIGINAL_REQUEST.value, matches[0][0], matches[0][1])}
+    second = verify_quote_in_sources(sources, "shipping is free", excluded_spans=excluded)
+    assert second.is_verified is True
+    assert (second.start_offset, second.end_offset) == (matches[1][0], matches[1][1])
+
+
+def test_verify_quote_in_sources_enforces_strict_source_isolation() -> None:
+    """Quotes are verified only against their named source_id with zero cross-source fallback."""
+    sources = {
+        EvidenceSourceId.ORIGINAL_REQUEST.value: "Accept online payments and cash on delivery.",
+        EvidenceSourceId.LATEST_CLARIFICATION_RESPONSE.value: "Customers must pay online only.",
+    }
+
+    ok_clar = verify_quote_in_sources(
+        sources,
+        "pay online only",
+        source_id=EvidenceSourceId.LATEST_CLARIFICATION_RESPONSE.value,
+    )
+    assert ok_clar.is_verified is True
+    assert ok_clar.source_id == EvidenceSourceId.LATEST_CLARIFICATION_RESPONSE.value
+    assert (
+        sources[EvidenceSourceId.LATEST_CLARIFICATION_RESPONSE.value][
+            ok_clar.start_offset : ok_clar.end_offset
+        ]
+        == "pay online only"
+    )
+
+    cross_leak = verify_quote_in_sources(
+        sources,
+        "pay online only",
+        source_id=EvidenceSourceId.ORIGINAL_REQUEST.value,
+    )
+    assert cross_leak.is_verified is False
+    assert cross_leak.matched_quote is None
+    assert cross_leak.start_offset is None
+
+    unknown = verify_quote_in_sources(sources, "online payments", source_id="other_doc")
+    assert unknown.is_verified is False
+    assert "Unknown evidence source" in (unknown.reason or "")
+
+
+def test_verify_requirements_supports_multi_passage_dedup_partial_warnings_and_missing_strip() -> None:
+    """verify_requirements verifies evidence_quotes, deduplicates spans, warns on bad extras, and strips MISSING."""
+    original = (
+        "Build an online store. Accept UPI and Razorpay at checkout. "
+        "Orders ship nationwide across India."
+    )
+    candidates = [
+        ExtractedRequirementCandidate(
+            id="req-pay",
+            title="Payment methods",
+            description="Accept UPI and Razorpay, plus unsupported Apple Pay claim.",
+            proposed_status=RequirementStatus.CONFIRMED,
+            evidence_quote="Accept UPI and Razorpay",
+            evidence_quotes=[
+                "Accept UPI and Razorpay",  # duplicate string should deduplicate cleanly
+                "Orders ship nationwide",  # distinct second passage
+                "Support Apple Pay",  # fabricated extra quote -> warning, keep verified passages
+            ],
+        ),
+        ExtractedRequirementCandidate(
+            id="req-bad",
+            title="Mobile SDK",
+            description="All quotes fabricated.",
+            proposed_status=RequirementStatus.CONFIRMED,
+            evidence_quote="Build native iOS SDK",
+            evidence_quotes=["Provide Android Kotlin SDK"],
+        ),
+        ExtractedRequirementCandidate(
+            id="req-miss",
+            title="Budget",
+            description="Budget is missing.",
+            proposed_status=RequirementStatus.MISSING,
+            evidence_quote=None,
+            evidence_quotes=["Budget is ₹50,000"],
+        ),
+    ]
+
+    outcome = verify_requirements(original, candidates)
+    by_id = {item.id: item for item in outcome.requirements}
+
+    pay_item = by_id["req-pay"]
+    assert pay_item.status == RequirementStatus.CONFIRMED
+    assert pay_item.evidence_status == EvidenceStatus.VERIFIED
+    assert pay_item.evidence_quote == "Accept UPI and Razorpay"
+    assert len(pay_item.evidence_items) == 2
+    assert [ev.quote for ev in pay_item.evidence_items] == [
+        "Accept UPI and Razorpay",
+        "Orders ship nationwide",
+    ]
+    assert all(
+        original[ev.start_offset : ev.end_offset] == ev.quote
+        for ev in pay_item.evidence_items
+        if ev.start_offset is not None and ev.end_offset is not None
+    )
+    assert any("Rejected unverified extra quotation" in w and "req-pay" in w for w in outcome.warnings)
+
+    bad_item = by_id["req-bad"]
+    assert bad_item.status == RequirementStatus.UNCLEAR
+    assert bad_item.evidence_status == EvidenceStatus.UNSUPPORTED
+    assert bad_item.evidence_quote is None
+    assert bad_item.evidence_items == []
+
+    miss_item = by_id["req-miss"]
+    assert miss_item.status == RequirementStatus.MISSING
+    assert miss_item.evidence_status == EvidenceStatus.NOT_APPLICABLE
+    assert miss_item.evidence_quote is None
+    assert miss_item.evidence_items == []
+    assert any("req-miss" in w for w in outcome.warnings)
+
+
+def test_verify_reclassification_re_verifies_multi_passage_and_multi_source_evidence() -> None:
+    """verify_reclassification preserves multi-passage evidence_items per source_id and clears on MISSING."""
+    original = "Build an online booking portal."
+    clarification = "Support weekend appointments only."
+    sources = {
+        EvidenceSourceId.ORIGINAL_REQUEST.value: original,
+        EvidenceSourceId.LATEST_CLARIFICATION_RESPONSE.value: clarification,
+    }
+    ev_orig = EvidenceItem(
+        source_id=EvidenceSourceId.ORIGINAL_REQUEST,
+        quote="online booking portal",
+        start_offset=9,
+        end_offset=30,
+        verification_status=EvidenceStatus.VERIFIED,
+    )
+    ev_clar = EvidenceItem(
+        source_id=EvidenceSourceId.LATEST_CLARIFICATION_RESPONSE,
+        quote="weekend appointments only",
+        start_offset=8,
+        end_offset=33,
+        verification_status=EvidenceStatus.VERIFIED,
+    )
+    unclear = RequirementItem(
+        id="req-1",
+        title="Booking schedule",
+        description="Online booking with weekend slots.",
+        status=RequirementStatus.UNCLEAR,
+        evidence_items=[ev_orig, ev_clar],
+    )
+
+    confirmed = verify_reclassification(
+        original,
+        unclear,
+        RequirementStatus.CONFIRMED,
+        sources=sources,
+    )
+    assert confirmed.status == RequirementStatus.CONFIRMED
+    assert len(confirmed.evidence_items) == 2
+    assert confirmed.evidence_items[0].source_id == EvidenceSourceId.ORIGINAL_REQUEST
+    assert confirmed.evidence_items[1].source_id == EvidenceSourceId.LATEST_CLARIFICATION_RESPONSE
+    assert confirmed.evidence_quote == "online booking portal"
+
+    # Re-verifying without clarification source drops the non-present clarification passage safely
+    confirmed_orig_only = verify_reclassification(
+        original,
+        unclear,
+        RequirementStatus.CONFIRMED,
+    )
+    assert len(confirmed_orig_only.evidence_items) == 1
+    assert confirmed_orig_only.evidence_items[0].quote == "online booking portal"
+
+    # Tampered evidence_items with no valid match cannot be promoted to CONFIRMED
+    tampered = RequirementItem(
+        id="req-bad",
+        title="Fake",
+        description="Tampered passage.",
+        status=RequirementStatus.UNCLEAR,
+        evidence_items=[
+            EvidenceItem(
+                source_id=EvidenceSourceId.ORIGINAL_REQUEST,
+                quote="Integrate Stripe payments",
+                start_offset=0,
+                end_offset=25,
+                verification_status=EvidenceStatus.VERIFIED,
+            )
+        ],
+    )
+    with pytest.raises(ValueError, match="Unsupported or unverified evidence"):
+        verify_reclassification(original, tampered, RequirementStatus.CONFIRMED)
+
+    # Moving to MISSING clears all evidence_items
+    missing = verify_reclassification(original, confirmed, RequirementStatus.MISSING)
+    assert missing.status == RequirementStatus.MISSING
+    assert missing.evidence_items == []
+    assert missing.evidence_quote is None
+
+
+def test_splitters_populate_evidence_items_with_verified_offsets() -> None:
+    """Mixed-clause splitters attach verified EvidenceItem offsets on split requirements."""
+    original = (
+        "The app should work on desktop and mobile browsers and have a clean, professional interface. "
+        "I already own a domain name, but I have not selected a hosting provider yet."
+    )
+    outcome = verify_requirements(
+        original,
+        [
+            ExtractedRequirementCandidate(
+                id="req-ui",
+                title="Platform and UI",
+                description="Browser support and UI polish.",
+                proposed_status=RequirementStatus.UNCLEAR,
+                evidence_quote="work on desktop and mobile browsers and have a clean, professional interface",
+            ),
+            ExtractedRequirementCandidate(
+                id="req-dh",
+                title="Domain and Hosting",
+                description="Owned domain and undecided hosting.",
+                proposed_status=RequirementStatus.CONFIRMED,
+                evidence_quote="I already own a domain name, but I have not selected a hosting provider yet",
+            ),
+        ],
+    )
+    by_id = {item.id: item for item in outcome.requirements}
+
+    ui_confirmed = by_id["req-ui-confirmed"]
+    assert len(ui_confirmed.evidence_items) == 1
+    assert (
+        original[
+            ui_confirmed.evidence_items[0].start_offset : ui_confirmed.evidence_items[0].end_offset
+        ]
+        == ui_confirmed.evidence_quote
+    )
+
+    ui_unclear = by_id["req-ui"]
+    assert len(ui_unclear.evidence_items) == 1
+    assert (
+        original[ui_unclear.evidence_items[0].start_offset : ui_unclear.evidence_items[0].end_offset]
+        == ui_unclear.evidence_quote
+    )
+
+    dh_confirmed = by_id["req-dh-domain"]
+    assert len(dh_confirmed.evidence_items) == 1
+    assert (
+        original[
+            dh_confirmed.evidence_items[0].start_offset : dh_confirmed.evidence_items[0].end_offset
+        ]
+        == dh_confirmed.evidence_quote
+    )
+    assert by_id["req-dh"].evidence_items == []

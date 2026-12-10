@@ -17,7 +17,9 @@ from app.services.completeness import (
 from app.services.evidence_verifier import (
     QuoteVerificationResult,
     VerificationOutcome,
+    find_all_quote_matches,
     verify_quote,
+    verify_quote_in_sources,
     verify_reclassification,
     verify_requirements,
 )
@@ -47,10 +49,12 @@ __all__ = [
     "build_deliverables",
     "build_project_brief",
     "evaluate_completeness",
+    "find_all_quote_matches",
     "get_default_model_cooldown_registry",
     "is_deliverable_eligible",
     "reset_default_model_cooldowns",
     "verify_quote",
+    "verify_quote_in_sources",
     "verify_reclassification",
     "verify_requirements",
 ]

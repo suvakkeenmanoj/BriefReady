@@ -1,0 +1,26 @@
+# BriefReady — Project State
+
+**Last Updated:** 2026-12-11
+**Current Phase:** Phase 1 — M1A (`01-01-PLAN.md`) Complete & Verified — Awaiting Developer Approval for M1B (`01-02-PLAN.md`)
+**Active Branch:** `round3-development` (`f305ec5`)
+
+---
+
+## Verified Baseline & M1A Progress
+- **M1A (`01-01-PLAN.md`):** Implemented `EvidenceSourceId`, `EvidenceItem`, `RequirementItem.evidence_items`, `ExtractedRequirementCandidate.evidence_quotes`, `find_all_quote_matches()`, `verify_quote_in_sources()`, multi-passage `verify_requirements()`, and `ReclassificationRequest` / `verify_reclassification()` propagation (`01-01-SUMMARY.md`).
+- **Backend Tests (`pytest -v`, `BypassSandbox: true`):** `168 passed in 3.35s` (`158` Round 2 tests + `10` new M1A tests; `59 passed` synchronous unit tests in standard sandbox; `107 passed` across `test_schemas.py`, `test_evidence_verifier.py`, `test_brief_builder.py`, `test_completeness.py`).
+- **Health & OpenAPI (`TestClient` from M0):** `GET /health` → `200`, `GET /docs` → `200`, paths `['/health', '/api/analyze']`.
+- **Frontend Checks (M0 baseline, untouched in M1A):** `npm run lint` (`0` errors), `npx tsc --noEmit` (`0` errors), `export.test.mjs` (`5 passed`), `npm run build` (`BypassSandbox: true`, `4/4` static pages).
+
+---
+
+## Key Decisions & Guardrails Established
+1. **Preserve Round 2 Contracts**: Keep `POST /api/analyze` and `GET /health` backward-compatible; extend schemas carefully without breaking existing consumers/tests.
+2. **No Full Chat History Archive (M3)**: Persist only `original_request`, `latest_clarification_response`, `previous_project_snapshot`, and `current_project_snapshot`.
+3. **Deployment Preservation**: Do not touch production Vercel or backend services until M5 and explicit developer approval; clarify actual backend production host (`Azure App Service` in `README.md` vs. `Render` in `AGENTS.md`).
+4. **Local Env Observation**: `backend/.env` currently sets `GEMINI_MODEL=gemini-3.5-flash-lite` without `GEMINI_MODELS`, leaving multi-model fallback inactive locally unless `GEMINI_MODELS` is set.
+
+---
+
+## Next Action
+Wait for developer confirmation to proceed to **M1B (`01-02-PLAN.md` — Evidence-to-question reconciliation)**. Do not execute `01-02`, `01-03`, or `01-04` until approved.

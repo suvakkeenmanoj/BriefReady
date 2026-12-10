@@ -1,0 +1,14 @@
+{
+  "project_name": "BriefReady",
+  "milestone": "Round 3",
+  "workflow": {
+    "mode": "controlled",
+    "require_approval_before_milestone": true,
+    "require_approval_before_commit_or_deploy": true,
+    "preserve_round2_compatibility": true
+  },
+  "scope": {
+    "allow_full_chat_history": false,
+    "allow_auth_or_server_db": false
+  }
+}

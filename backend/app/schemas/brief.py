@@ -25,6 +25,49 @@ class EvidenceStatus(StrEnum):
     NOT_APPLICABLE = "NOT_APPLICABLE"
 
 
+class EvidenceSourceId(StrEnum):
+    """Named source document identifier for deterministic quote verification."""
+
+    ORIGINAL_REQUEST = "original_request"
+    LATEST_CLARIFICATION_RESPONSE = "latest_clarification_response"
+
+
+class EvidenceItem(BaseModel):
+    """Source-aware verbatim evidence passage with deterministic character offsets."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    source_id: EvidenceSourceId = EvidenceSourceId.ORIGINAL_REQUEST
+    quote: str
+    start_offset: int | None = Field(default=None, ge=0)
+    end_offset: int | None = Field(default=None, gt=0)
+    verification_status: EvidenceStatus = EvidenceStatus.VERIFIED
+
+    @field_validator("quote")
+    @classmethod
+    def validate_quote_non_blank(cls, value: str) -> str:
+        if not value or not value.strip():
+            raise ValueError("quote must not be empty or whitespace-only.")
+        return value
+
+    @model_validator(mode="after")
+    def enforce_offset_invariants(self) -> "EvidenceItem":
+        if self.verification_status == EvidenceStatus.VERIFIED:
+            if (
+                self.start_offset is None
+                or self.end_offset is None
+                or self.start_offset >= self.end_offset
+            ):
+                raise ValueError(
+                    "Verified EvidenceItem must include offsets with 0 <= start_offset < end_offset."
+                )
+        elif self.start_offset is not None or self.end_offset is not None:
+            raise ValueError(
+                "Unverified or non-applicable EvidenceItem must not carry character offsets."
+            )
+        return self
+
+
 def _require_non_blank(value: str, field_name: str) -> str:
     """Validate that a string contains non-whitespace characters."""
     if not value or not value.strip():
@@ -83,6 +126,7 @@ class RequirementItem(BaseModel):
     status: RequirementStatus
     evidence_quote: str | None = None
     evidence_status: EvidenceStatus = EvidenceStatus.NOT_APPLICABLE
+    evidence_items: list[EvidenceItem] = Field(default_factory=list)
     evidence_note: str | None = None
 
     @field_validator("id", "title", "description")
@@ -101,6 +145,29 @@ class RequirementItem(BaseModel):
 
     @model_validator(mode="after")
     def enforce_evidence_invariants(self) -> "RequirementItem":
+        if self.evidence_items:
+            if self.status == RequirementStatus.MISSING:
+                raise ValueError("Missing requirements must not contain source quotations.")
+            if any(
+                item.verification_status != EvidenceStatus.VERIFIED
+                for item in self.evidence_items
+            ):
+                raise ValueError(
+                    "RequirementItem.evidence_items may contain only VERIFIED evidence items."
+                )
+            if self.evidence_status == EvidenceStatus.UNSUPPORTED:
+                raise ValueError(
+                    "Unsupported evidence quotations must be removed rather than attached as evidence."
+                )
+            if self.evidence_quote is None:
+                self.evidence_quote = self.evidence_items[0].quote
+            elif self.evidence_quote not in {item.quote for item in self.evidence_items}:
+                raise ValueError(
+                    "evidence_quote must match one of the quotes in evidence_items."
+                )
+            if self.evidence_status == EvidenceStatus.NOT_APPLICABLE:
+                self.evidence_status = EvidenceStatus.VERIFIED
+
         if self.status == RequirementStatus.CONFIRMED:
             if self.evidence_status != EvidenceStatus.VERIFIED or not self.evidence_quote:
                 raise ValueError(
@@ -143,9 +210,10 @@ class ReclassificationRequest(BaseModel):
     @model_validator(mode="after")
     def validate_reclassification(self) -> "ReclassificationRequest":
         if self.target_status == RequirementStatus.CONFIRMED:
+            has_verified_evidence = bool(self.item.evidence_quote or self.item.evidence_items)
             if (
                 self.item.evidence_status != EvidenceStatus.VERIFIED
-                or not self.item.evidence_quote
+                or not has_verified_evidence
             ):
                 raise ValueError(
                     "Unsupported or missing evidence cannot be reclassified to CONFIRMED."
@@ -162,6 +230,7 @@ class ReclassificationRequest(BaseModel):
                 status=RequirementStatus.MISSING,
                 evidence_quote=None,
                 evidence_status=EvidenceStatus.NOT_APPLICABLE,
+                evidence_items=[],
                 evidence_note=self.item.evidence_note,
             )
 
@@ -172,6 +241,7 @@ class ReclassificationRequest(BaseModel):
             status=self.target_status,
             evidence_quote=self.item.evidence_quote,
             evidence_status=self.item.evidence_status,
+            evidence_items=list(self.item.evidence_items),
             evidence_note=self.item.evidence_note,
         )
 
@@ -300,7 +370,17 @@ class ExtractedRequirementCandidate(BaseModel):
     description: str
     proposed_status: RequirementStatus
     evidence_quote: str | None = None
+    evidence_quotes: list[str] = Field(default_factory=list)
     category: str | None = None
+
+    @field_validator("evidence_quotes", mode="before")
+    @classmethod
+    def normalize_evidence_quotes(cls, value: object) -> object:
+        if value is None:
+            return []
+        if isinstance(value, list):
+            return [item for item in value if isinstance(item, str)]
+        return value
 
     @field_validator("title", "description")
     @classmethod
