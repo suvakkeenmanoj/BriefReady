@@ -1,12 +1,12 @@
 import { RequirementCard } from "@/components/RequirementCard";
-import type { RequirementItem } from "@/types/brief";
+import type { HighlightTarget, RequirementItem } from "@/types/brief";
 
 interface RequirementsBoardProps {
   confirmed: RequirementItem[];
   unclear: RequirementItem[];
   missing: RequirementItem[];
   highlightedRequirementId: string | null;
-  onHighlightQuote: (quote: string) => void;
+  onHighlightEvidence: (target: HighlightTarget) => void;
 }
 
 interface RequirementGroupProps {
@@ -16,7 +16,7 @@ interface RequirementGroupProps {
   emptyMessage: string;
   accentClassName: string;
   highlightedRequirementId: string | null;
-  onHighlightQuote: (quote: string) => void;
+  onHighlightEvidence: (target: HighlightTarget) => void;
 }
 
 function RequirementGroup({
@@ -26,7 +26,7 @@ function RequirementGroup({
   emptyMessage,
   accentClassName,
   highlightedRequirementId,
-  onHighlightQuote,
+  onHighlightEvidence,
 }: RequirementGroupProps) {
   return (
     <section className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs">
@@ -53,7 +53,7 @@ function RequirementGroup({
               key={item.id}
               item={item}
               isHighlighted={highlightedRequirementId === item.id}
-              onHighlightQuote={onHighlightQuote}
+              onHighlightEvidence={onHighlightEvidence}
             />
           ))}
         </div>
@@ -71,7 +71,7 @@ export function RequirementsBoard({
   unclear,
   missing,
   highlightedRequirementId,
-  onHighlightQuote,
+  onHighlightEvidence,
 }: RequirementsBoardProps) {
   return (
     <div id="requirements-board" className="space-y-5">
@@ -82,7 +82,7 @@ export function RequirementsBoard({
         emptyMessage="No requirements had verified verbatim evidence in this request."
         accentClassName="bg-emerald-600"
         highlightedRequirementId={highlightedRequirementId}
-        onHighlightQuote={onHighlightQuote}
+        onHighlightEvidence={onHighlightEvidence}
       />
 
       <RequirementGroup
@@ -92,7 +92,7 @@ export function RequirementsBoard({
         emptyMessage="No unclear or downgraded requirements were identified."
         accentClassName="bg-amber-500"
         highlightedRequirementId={highlightedRequirementId}
-        onHighlightQuote={onHighlightQuote}
+        onHighlightEvidence={onHighlightEvidence}
       />
 
       <RequirementGroup
@@ -102,7 +102,7 @@ export function RequirementsBoard({
         emptyMessage="No missing project decisions were flagged."
         accentClassName="bg-slate-400"
         highlightedRequirementId={highlightedRequirementId}
-        onHighlightQuote={onHighlightQuote}
+        onHighlightEvidence={onHighlightEvidence}
       />
     </div>
   );

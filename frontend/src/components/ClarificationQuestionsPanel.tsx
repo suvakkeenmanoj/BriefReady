@@ -14,12 +14,14 @@ import type { ClarificationQuestion, RequirementItem } from "@/types/brief";
 interface ClarificationQuestionsPanelProps {
   questions: ClarificationQuestion[];
   requirementMap: Map<string, RequirementItem>;
+  highlightedQuestionId?: string | null;
   onSelectRequirement: (requirementId: string) => void;
 }
 
 export function ClarificationQuestionsPanel({
   questions,
   requirementMap,
+  highlightedQuestionId = null,
   onSelectRequirement,
 }: ClarificationQuestionsPanelProps) {
   const { feedback, showFeedback } = useTimedFeedback();
@@ -119,13 +121,24 @@ export function ClarificationQuestionsPanel({
             return (
               <li
                 key={question.id}
-                className="rounded-lg border border-slate-200 bg-slate-50/50 p-4"
+                id={`question-${question.id}`}
+                tabIndex={-1}
+                className={`scroll-mt-6 rounded-lg border p-4 transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 ${
+                  highlightedQuestionId === question.id
+                    ? "border-indigo-400 bg-indigo-50/40 ring-2 ring-indigo-500/20"
+                    : "border-slate-200 bg-slate-50/50"
+                }`}
               >
                 <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
                   <span className="text-xs font-medium tabular-nums text-slate-500">
                     Question {index + 1}
                   </span>
                   <div className="flex flex-wrap items-center gap-2">
+                    {question.linked_conflict_id ? (
+                      <span className="inline-flex items-center rounded-md border border-rose-200 bg-rose-50 px-2 py-0.5 text-xs font-medium text-rose-800">
+                        Conflict review
+                      </span>
+                    ) : null}
                     <span
                       className={`inline-flex items-center rounded-md border px-2 py-0.5 text-xs font-medium ${statusClasses}`}
                     >
@@ -134,7 +147,7 @@ export function ClarificationQuestionsPanel({
                     <button
                       type="button"
                       onClick={() => onSelectRequirement(question.target_item_id)}
-                      className="inline-flex items-center rounded-md border border-indigo-200 bg-white px-2.5 py-1 text-xs font-medium text-indigo-700 transition-colors hover:bg-indigo-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
+                      className="inline-flex max-w-full items-center rounded-md border border-indigo-200 bg-white px-2.5 py-1 text-left text-xs font-medium break-words text-indigo-700 transition-colors hover:bg-indigo-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
                     >
                       View requirement: {target ? target.title : question.target_item_id}
                     </button>

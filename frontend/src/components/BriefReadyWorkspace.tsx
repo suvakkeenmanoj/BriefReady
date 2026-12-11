@@ -2,6 +2,7 @@
 
 import { useMemo, useRef, useState } from "react";
 import { ClarificationQuestionsPanel } from "@/components/ClarificationQuestionsPanel";
+import { ConflictsPanel } from "@/components/ConflictsPanel";
 import { DeliverablesChecklistPanel } from "@/components/DeliverablesChecklistPanel";
 import { EditableBriefPanel } from "@/components/EditableBriefPanel";
 import { Header } from "@/components/Header";
@@ -10,7 +11,12 @@ import { RequestInputForm } from "@/components/RequestInputForm";
 import { RequirementsBoard } from "@/components/RequirementsBoard";
 import { ApiClientError, analyzeClientRequest } from "@/lib/api";
 import { toggleDeliverableById } from "@/lib/export";
-import type { AnalysisResponse, DeliverableItem, RequirementItem } from "@/types/brief";
+import type {
+  AnalysisResponse,
+  DeliverableItem,
+  HighlightTarget,
+  RequirementItem,
+} from "@/types/brief";
 
 function scrollToTargetElement(elementId: string, shouldFocus: boolean) {
   if (typeof document === "undefined" || typeof window === "undefined") {
@@ -43,8 +49,11 @@ export function BriefReadyWorkspace() {
   const [analysis, setAnalysis] = useState<AnalysisResponse | null>(null);
   const [briefDraft, setBriefDraft] = useState("");
   const [deliverables, setDeliverables] = useState<DeliverableItem[]>([]);
-  const [highlightedQuote, setHighlightedQuote] = useState<string | null>(null);
+  const [highlightedEvidence, setHighlightedEvidence] = useState<HighlightTarget | null>(
+    null
+  );
   const [highlightedRequirementId, setHighlightedRequirementId] = useState<string | null>(null);
+  const [highlightedQuestionId, setHighlightedQuestionId] = useState<string | null>(null);
 
   const activeRequestController = useRef<AbortController | null>(null);
 
@@ -97,8 +106,9 @@ export function BriefReadyWorkspace() {
       setAnalysis(result);
       setBriefDraft(result.project_brief.rendered_markdown);
       setDeliverables(result.project_brief.deliverables);
-      setHighlightedQuote(null);
+      setHighlightedEvidence(null);
       setHighlightedRequirementId(null);
+      setHighlightedQuestionId(null);
     } catch (error) {
       if (
         error instanceof ApiClientError &&
@@ -139,8 +149,9 @@ export function BriefReadyWorkspace() {
     setAnalysis(null);
     setBriefDraft("");
     setDeliverables([]);
-    setHighlightedQuote(null);
+    setHighlightedEvidence(null);
     setHighlightedRequirementId(null);
+    setHighlightedQuestionId(null);
 
     if (typeof window !== "undefined") {
       window.requestAnimationFrame(() => {
@@ -157,13 +168,20 @@ export function BriefReadyWorkspace() {
     setDeliverables((prev) => toggleDeliverableById(prev, deliverableId));
   }
 
+  const conflicts = analysis?.conflicts ?? [];
+
   function handleSelectRequirement(requirementId: string) {
     setHighlightedRequirementId(requirementId);
     scrollToTargetElement(`req-${requirementId}`, true);
   }
 
-  function handleHighlightQuote(quote: string) {
-    setHighlightedQuote(quote);
+  function handleSelectQuestion(questionId: string) {
+    setHighlightedQuestionId(questionId);
+    scrollToTargetElement(`question-${questionId}`, true);
+  }
+
+  function handleHighlightEvidence(target: HighlightTarget) {
+    setHighlightedEvidence(target);
     if (
       typeof window !== "undefined" &&
       window.matchMedia("(max-width: 1023px)").matches
@@ -201,6 +219,12 @@ export function BriefReadyWorkspace() {
             >
               <span className="mr-1 text-slate-500">Jump to:</span>
               <a
+                href="#conflicts-panel"
+                className="rounded-md bg-slate-100 px-2.5 py-1 hover:bg-indigo-50 hover:text-indigo-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
+              >
+                Conflicts ({conflicts.length})
+              </a>
+              <a
                 href="#requirements-board"
                 className="rounded-md bg-slate-100 px-2.5 py-1 hover:bg-indigo-50 hover:text-indigo-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
               >
@@ -231,23 +255,32 @@ export function BriefReadyWorkspace() {
                 <OriginalRequestPanel
                   originalRequest={analysis.original_request}
                   warnings={analysis.warnings}
-                  highlightedQuote={highlightedQuote}
-                  onClearHighlight={() => setHighlightedQuote(null)}
+                  highlightedEvidence={highlightedEvidence}
+                  onClearHighlight={() => setHighlightedEvidence(null)}
                 />
               </div>
 
               <div className="space-y-6 lg:col-span-8">
+                <ConflictsPanel
+                  conflicts={conflicts}
+                  requirementMap={requirementMap}
+                  onHighlightEvidence={handleHighlightEvidence}
+                  onSelectRequirement={handleSelectRequirement}
+                  onSelectQuestion={handleSelectQuestion}
+                />
+
                 <RequirementsBoard
                   confirmed={groupedRequirements.confirmed}
                   unclear={groupedRequirements.unclear}
                   missing={groupedRequirements.missing}
                   highlightedRequirementId={highlightedRequirementId}
-                  onHighlightQuote={handleHighlightQuote}
+                  onHighlightEvidence={handleHighlightEvidence}
                 />
 
                 <ClarificationQuestionsPanel
                   questions={analysis.clarification_questions}
                   requirementMap={requirementMap}
+                  highlightedQuestionId={highlightedQuestionId}
                   onSelectRequirement={handleSelectRequirement}
                 />
 

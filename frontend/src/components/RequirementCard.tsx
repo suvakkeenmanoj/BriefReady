@@ -1,9 +1,16 @@
-import type { EvidenceStatus, RequirementItem, RequirementStatus } from "@/types/brief";
+import { formatEvidenceSourceLabel } from "@/lib/api";
+import type {
+  EvidenceItem,
+  EvidenceStatus,
+  HighlightTarget,
+  RequirementItem,
+  RequirementStatus,
+} from "@/types/brief";
 
 interface RequirementCardProps {
   item: RequirementItem;
   isHighlighted: boolean;
-  onHighlightQuote: (quote: string) => void;
+  onHighlightEvidence: (target: HighlightTarget) => void;
 }
 
 const STATUS_BADGE_STYLES: Record<
@@ -45,10 +52,24 @@ const EVIDENCE_BADGE_STYLES: Record<
 export function RequirementCard({
   item,
   isHighlighted,
-  onHighlightQuote,
+  onHighlightEvidence,
 }: RequirementCardProps) {
   const statusBadge = STATUS_BADGE_STYLES[item.status];
   const evidenceBadge = EVIDENCE_BADGE_STYLES[item.evidence_status];
+  const displayedPassages: EvidenceItem[] =
+    item.evidence_items && item.evidence_items.length > 0
+      ? item.evidence_items
+      : item.evidence_quote
+        ? [
+            {
+              source_id: "original_request",
+              quote: item.evidence_quote,
+              start_offset: null,
+              end_offset: null,
+              verification_status: item.evidence_status,
+            },
+          ]
+        : [];
 
   return (
     <article
@@ -80,23 +101,44 @@ export function RequirementCard({
         {item.description}
       </p>
 
-      {item.evidence_quote ? (
-        <div className="mt-3 rounded-md border-l-2 border-indigo-500 bg-slate-50 px-3 py-2">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="text-xs font-medium text-slate-500">
-              Source quotation
-            </span>
-            <button
-              type="button"
-              onClick={() => onHighlightQuote(item.evidence_quote!)}
-              className="text-xs font-medium text-indigo-700 hover:text-indigo-900 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
+      {displayedPassages.length > 0 ? (
+        <div className="mt-3 space-y-2">
+          {displayedPassages.map((passage, idx) => (
+            <div
+              key={`${passage.source_id}-${passage.start_offset ?? "na"}-${passage.end_offset ?? idx}-${idx}`}
+              className="rounded-md border border-slate-200 border-l-2 border-l-indigo-500 bg-slate-50 px-3 py-2"
             >
-              Highlight in request
-            </button>
-          </div>
-          <blockquote className="mt-1 text-sm italic text-slate-800 whitespace-pre-wrap break-words">
-            &ldquo;{item.evidence_quote}&rdquo;
-          </blockquote>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-xs font-medium text-slate-600">
+                    {displayedPassages.length > 1
+                      ? `Passage ${idx + 1}`
+                      : "Source quotation"}
+                  </span>
+                  <span className="rounded border border-slate-200 bg-white px-1.5 py-0.5 text-xs font-medium text-slate-600">
+                    {formatEvidenceSourceLabel(passage.source_id)}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() =>
+                    onHighlightEvidence({
+                      source_id: passage.source_id,
+                      quote: passage.quote,
+                      start_offset: passage.start_offset,
+                      end_offset: passage.end_offset,
+                    })
+                  }
+                  className="text-xs font-medium text-indigo-700 hover:text-indigo-900 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
+                >
+                  Highlight in request
+                </button>
+              </div>
+              <blockquote className="mt-1.5 max-w-prose text-sm italic text-slate-800 whitespace-pre-wrap break-words">
+                &ldquo;{passage.quote}&rdquo;
+              </blockquote>
+            </div>
+          ))}
         </div>
       ) : null}
 

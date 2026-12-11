@@ -1,33 +1,37 @@
 import type { ReactNode } from "react";
+import {
+  extractHighlightSegments,
+  formatEvidenceSourceLabel,
+} from "@/lib/api";
+import type { HighlightTarget } from "@/types/brief";
 
 interface OriginalRequestPanelProps {
   originalRequest: string;
   warnings: string[];
-  highlightedQuote: string | null;
+  highlightedEvidence: HighlightTarget | null;
   onClearHighlight: () => void;
 }
 
-function renderHighlightedText(text: string, quote: string | null): ReactNode {
-  if (!quote) {
+function renderHighlightedText(
+  text: string,
+  highlightedEvidence: HighlightTarget | null
+): ReactNode {
+  if (!highlightedEvidence || highlightedEvidence.source_id !== "original_request") {
     return text;
   }
 
-  const index = text.indexOf(quote);
-  if (index === -1) {
+  const segments = extractHighlightSegments(text, highlightedEvidence);
+  if (!segments) {
     return text;
   }
-
-  const before = text.slice(0, index);
-  const match = text.slice(index, index + quote.length);
-  const after = text.slice(index + quote.length);
 
   return (
     <>
-      {before}
+      {segments.before}
       <mark className="rounded bg-indigo-100 px-0.5 text-slate-950 ring-1 ring-indigo-300">
-        {match}
+        {segments.match}
       </mark>
-      {after}
+      {segments.after}
     </>
   );
 }
@@ -35,9 +39,13 @@ function renderHighlightedText(text: string, quote: string | null): ReactNode {
 export function OriginalRequestPanel({
   originalRequest,
   warnings,
-  highlightedQuote,
+  highlightedEvidence,
   onClearHighlight,
 }: OriginalRequestPanelProps) {
+  const isClarificationSource =
+    highlightedEvidence !== null &&
+    highlightedEvidence.source_id !== "original_request";
+
   return (
     <aside
       id="original-request-panel"
@@ -57,19 +65,32 @@ export function OriginalRequestPanel({
               Preserved verbatim as the source of evidence
             </p>
           </div>
-          {highlightedQuote ? (
-            <button
-              type="button"
-              onClick={onClearHighlight}
-              className="rounded-md border border-indigo-200 bg-indigo-50 px-2.5 py-1 text-xs font-medium text-indigo-800 hover:bg-indigo-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
-            >
-              Clear highlight
-            </button>
+          {highlightedEvidence ? (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="rounded-md border border-slate-200 bg-slate-50 px-2 py-0.5 text-xs font-medium text-slate-700">
+                {formatEvidenceSourceLabel(highlightedEvidence.source_id)}
+              </span>
+              <button
+                type="button"
+                onClick={onClearHighlight}
+                className="rounded-md border border-indigo-200 bg-indigo-50 px-2.5 py-1 text-xs font-medium text-indigo-800 hover:bg-indigo-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
+              >
+                Clear highlight
+              </button>
+            </div>
           ) : null}
         </div>
 
+        {isClarificationSource ? (
+          <p className="mb-2.5 rounded-md border border-amber-200 bg-amber-50/70 px-3 py-2 text-xs text-amber-900">
+            Selected evidence originates from &ldquo;
+            {formatEvidenceSourceLabel(highlightedEvidence.source_id)}
+            &rdquo; rather than the original request.
+          </p>
+        ) : null}
+
         <div className="max-h-[420px] overflow-y-auto rounded-lg border border-slate-200 bg-slate-50 p-3.5 text-sm leading-relaxed text-slate-800 whitespace-pre-wrap break-words">
-          {renderHighlightedText(originalRequest, highlightedQuote)}
+          {renderHighlightedText(originalRequest, highlightedEvidence)}
         </div>
       </div>
 
