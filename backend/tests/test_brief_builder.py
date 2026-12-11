@@ -5,11 +5,16 @@ import pytest
 
 from app.schemas import (
     ClarificationQuestion,
+    ConflictItem,
+    ConflictRelationship,
+    ConflictResolutionStatus,
     EvidenceItem,
     EvidenceSourceId,
     EvidenceStatus,
     ExtractedAnalysisPayload,
     ExtractedClarificationCandidate,
+    ExtractedConflictCandidate,
+    ExtractedConflictEvidenceCandidate,
     ExtractedRequirementCandidate,
     RequirementItem,
     RequirementStatus,
@@ -214,9 +219,10 @@ def test_build_deliverables_excludes_unclear_and_missing_items() -> None:
 
 
 def test_round3_features_are_absent_from_clarification_and_brief_models() -> None:
-    """Round 2 models and outputs do not expose Round 3 impact scoring or conflict tracking."""
+    """ClarificationQuestion keeps impact/priority absent until M2 while M1 exposes conflicts."""
     assert "impact_level" not in ClarificationQuestion.model_fields
     assert "priority" not in ClarificationQuestion.model_fields
+    assert "linked_conflict_id" in ClarificationQuestion.model_fields
 
     payload = ExtractedAnalysisPayload(
         requirements=[
@@ -232,7 +238,7 @@ def test_round3_features_are_absent_from_clarification_and_brief_models() -> Non
     )
     response = build_analysis_response("Please include free shipping on orders.", payload)
     dumped = response.model_dump()
-    assert "conflicts" not in dumped
+    assert dumped["conflicts"] == []
     assert "change_history" not in dumped
 
 
@@ -934,3 +940,142 @@ def test_l1_suppresses_questions_already_answered_by_confirmed_subfacet_while_ke
     )
 
     assert [q.target_item_id for q in questions] == ["req-roles-miss", "req-pay-tentative"]
+
+
+def test_conflict_question_linking_and_contradicted_scope_exclusion_from_deliverables() -> None:
+    """CONTRADICTION downgrades confirmed claims out of deliverables with bidirectional conflict/question links."""
+    raw_request = (
+        "Build a storefront. Shipping is free for all orders. "
+        "Shipping costs ₹50 for orders below ₹2,000."
+    )
+    payload = ExtractedAnalysisPayload(
+        requirements=[
+            ExtractedRequirementCandidate(
+                id="req-free",
+                title="Free Shipping",
+                description="Offer free shipping on all orders.",
+                proposed_status=RequirementStatus.CONFIRMED,
+                evidence_quote="Shipping is free for all orders.",
+            ),
+            ExtractedRequirementCandidate(
+                id="req-fee",
+                title="Shipping Fee Below ₹2,000",
+                description="Charge ₹50 shipping under ₹2,000.",
+                proposed_status=RequirementStatus.CONFIRMED,
+                evidence_quote="Shipping costs ₹50 for orders below ₹2,000.",
+            ),
+        ],
+        conflicts=[
+            ExtractedConflictCandidate(
+                id="conf-ship",
+                title="Free Shipping vs. Order Fee",
+                involved_requirement_ids=["req-free", "req-fee"],
+                proposed_relationship=ConflictRelationship.CONTRADICTION,
+                explanation="Free shipping for all orders contradicts the ₹50 under-₹2,000 fee.",
+                evidence_passages=[
+                    ExtractedConflictEvidenceCandidate(quote="Shipping is free for all orders."),
+                    ExtractedConflictEvidenceCandidate(quote="Shipping costs ₹50 for orders below ₹2,000."),
+                ],
+                clarification_question="Should shipping be free on all orders, or ₹50 below ₹2,000?",
+            )
+        ],
+    )
+
+    response = build_analysis_response(raw_request, payload)
+
+    assert len(response.conflicts) == 1
+    conflict = response.conflicts[0]
+    assert conflict.relationship == ConflictRelationship.CONTRADICTION
+    assert conflict.linked_question_id is not None
+    assert response.project_brief.deliverables == []
+    assert response.project_brief.confirmed_scope == []
+
+    q_by_id = {q.id: q for q in response.clarification_questions}
+    assert conflict.linked_question_id in q_by_id
+    linked_q = q_by_id[conflict.linked_question_id]
+    assert linked_q.linked_conflict_id == conflict.conflict_id
+    assert linked_q.target_status == RequirementStatus.UNCLEAR
+    # Secondary downgraded half does not emit a noisy redundant fallback question
+    assert len(response.clarification_questions) == 1
+
+
+def test_conditional_overlap_question_exempted_from_confirmed_subfacet_suppression() -> None:
+    """A verified conflict-review UNCLEAR question stays intact even when conditional rules stay CONFIRMED."""
+    raw_request = (
+        "Shipping is free for premium members. Shipping costs ₹50 below ₹2,000. "
+        "Large appliances have an additional ₹100 handling charge."
+    )
+    requirements = [
+        RequirementItem(
+            id="req-prem",
+            title="Premium Free Shipping",
+            description="Free shipping for premium members.",
+            status=RequirementStatus.CONFIRMED,
+            evidence_quote="Shipping is free for premium members.",
+            evidence_status=EvidenceStatus.VERIFIED,
+        ),
+        RequirementItem(
+            id="req-fee",
+            title="Small Order Shipping Fee",
+            description="₹50 shipping below ₹2,000.",
+            status=RequirementStatus.CONFIRMED,
+            evidence_quote="Shipping costs ₹50 below ₹2,000.",
+            evidence_status=EvidenceStatus.VERIFIED,
+        ),
+        RequirementItem(
+            id="req-conflict-conf-1",
+            title="Conflict Review: Conditional Shipping Interaction",
+            description="Clarify how member exemption and appliance surcharge interact.",
+            status=RequirementStatus.UNCLEAR,
+            evidence_quote="Large appliances have an additional ₹100 handling charge.",
+            evidence_status=EvidenceStatus.VERIFIED,
+        ),
+    ]
+    conflict = ConflictItem(
+        conflict_id="conf-1",
+        title="Conditional Shipping Interaction",
+        involved_requirement_ids=["req-prem", "req-fee"],
+        relationship=ConflictRelationship.CONDITIONAL_OVERLAP,
+        explanation="Precedence between premium exemption and appliance handling surcharge is unstated.",
+        evidence_items=[
+            EvidenceItem(
+                source_id=EvidenceSourceId.ORIGINAL_REQUEST,
+                quote="Shipping is free for premium members.",
+                start_offset=raw_request.index("Shipping is free for premium members."),
+                end_offset=raw_request.index("Shipping is free for premium members.")
+                + len("Shipping is free for premium members."),
+                verification_status=EvidenceStatus.VERIFIED,
+            ),
+            EvidenceItem(
+                source_id=EvidenceSourceId.ORIGINAL_REQUEST,
+                quote="Large appliances have an additional ₹100 handling charge.",
+                start_offset=raw_request.index("Large appliances have an additional ₹100 handling charge."),
+                end_offset=raw_request.index("Large appliances have an additional ₹100 handling charge.")
+                + len("Large appliances have an additional ₹100 handling charge."),
+                verification_status=EvidenceStatus.VERIFIED,
+            ),
+        ],
+        resolution_status=ConflictResolutionStatus.NEEDS_REVIEW,
+    )
+
+    questions, warnings = build_clarification_questions(
+        requirements,
+        conflicts=[conflict],
+        conflict_target_by_id={"conf-1": "req-conflict-conf-1"},
+        conflict_questions={
+            "req-conflict-conf-1": (
+                "Do premium members still pay the ₹100 large appliance handling charge?",
+                conflict.explanation,
+            )
+        },
+        category_by_id={
+            "req-prem": "delivery_fulfillment",
+            "req-fee": "delivery_fulfillment",
+            "req-conflict-conf-1": "delivery_fulfillment",
+        },
+    )
+
+    assert warnings == []
+    assert len(questions) == 1
+    assert questions[0].target_item_id == "req-conflict-conf-1"
+    assert questions[0].linked_conflict_id == "conf-1"

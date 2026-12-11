@@ -32,6 +32,22 @@ class EvidenceSourceId(StrEnum):
     LATEST_CLARIFICATION_RESPONSE = "latest_clarification_response"
 
 
+class ConflictRelationship(StrEnum):
+    """Semantic relationship between potentially conflicting client statements."""
+
+    CONTRADICTION = "CONTRADICTION"
+    CONDITIONAL_OVERLAP = "CONDITIONAL_OVERLAP"
+    POSSIBLE_CONFLICT = "POSSIBLE_CONFLICT"
+
+
+class ConflictResolutionStatus(StrEnum):
+    """Resolution state tracked for detected conflicts."""
+
+    UNRESOLVED = "UNRESOLVED"
+    RESOLVED = "RESOLVED"
+    NEEDS_REVIEW = "NEEDS_REVIEW"
+
+
 class EvidenceItem(BaseModel):
     """Source-aware verbatim evidence passage with deterministic character offsets."""
 
@@ -256,11 +272,62 @@ class ClarificationQuestion(BaseModel):
     target_item_id: str
     target_status: Literal[RequirementStatus.UNCLEAR, RequirementStatus.MISSING]
     rationale: str | None = None
+    linked_conflict_id: str | None = None
 
     @field_validator("id", "question", "target_item_id")
     @classmethod
     def validate_non_blank_fields(cls, value: str, info) -> str:
         return _require_non_blank(value, info.field_name)
+
+    @field_validator("linked_conflict_id")
+    @classmethod
+    def validate_linked_conflict_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return _require_non_blank(value, "linked_conflict_id")
+
+
+class ConflictItem(BaseModel):
+    """Verified contradiction, conditional overlap, or possible conflict between passages."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    conflict_id: str
+    title: str
+    involved_requirement_ids: list[str] = Field(default_factory=list)
+    relationship: ConflictRelationship
+    explanation: str
+    evidence_items: list[EvidenceItem]
+    resolution_status: ConflictResolutionStatus
+    linked_question_id: str | None = None
+
+    @field_validator("conflict_id", "title", "explanation")
+    @classmethod
+    def validate_non_blank_fields(cls, value: str, info) -> str:
+        return _require_non_blank(value, info.field_name)
+
+    @field_validator("linked_question_id")
+    @classmethod
+    def validate_linked_question_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return _require_non_blank(value, "linked_question_id")
+
+    @field_validator("involved_requirement_ids")
+    @classmethod
+    def validate_involved_requirement_ids(cls, values: list[str]) -> list[str]:
+        return [_require_non_blank(item, "involved_requirement_ids") for item in values]
+
+    @model_validator(mode="after")
+    def enforce_conflict_evidence_invariants(self) -> "ConflictItem":
+        if len(self.evidence_items) < 2:
+            raise ValueError("ConflictItem must include at least two verified evidence items.")
+        if any(
+            ev.verification_status != EvidenceStatus.VERIFIED
+            for ev in self.evidence_items
+        ):
+            raise ValueError("ConflictItem.evidence_items may contain only VERIFIED evidence items.")
+        return self
 
 
 class DeliverableItem(BaseModel):
@@ -298,13 +365,14 @@ class ProjectBrief(BaseModel):
 
 
 class AnalysisResponse(BaseModel):
-    """Complete Round 2 analysis payload returned to the client workspace."""
+    """Complete Round 2/3 analysis payload returned to the client workspace."""
 
     model_config = ConfigDict(extra="forbid")
 
     original_request: str
     requirements: list[RequirementItem] = Field(default_factory=list)
     clarification_questions: list[ClarificationQuestion] = Field(default_factory=list)
+    conflicts: list[ConflictItem] = Field(default_factory=list)
     project_brief: ProjectBrief
     warnings: list[str] = Field(default_factory=list)
 
@@ -314,6 +382,13 @@ class AnalysisResponse(BaseModel):
         if len(items_by_id) != len(self.requirements):
             raise ValueError("Requirement item IDs must be unique.")
 
+        conflicts_by_id: dict[str, ConflictItem] = {}
+        for conflict in self.conflicts:
+            if conflict.conflict_id in conflicts_by_id:
+                raise ValueError(f"ConflictItem IDs must be unique: duplicate '{conflict.conflict_id}'.")
+            conflicts_by_id[conflict.conflict_id] = conflict
+
+        questions_by_id: dict[str, ClarificationQuestion] = {}
         for question in self.clarification_questions:
             target = items_by_id.get(question.target_item_id)
             if target is None:
@@ -325,6 +400,49 @@ class AnalysisResponse(BaseModel):
                     f"ClarificationQuestion '{question.id}' target_status '{question.target_status}' "
                     f"does not match requirement status '{target.status}'."
                 )
+            if question.linked_conflict_id is not None and question.linked_conflict_id not in conflicts_by_id:
+                raise ValueError(
+                    f"ClarificationQuestion '{question.id}' references unknown conflict '{question.linked_conflict_id}'."
+                )
+            questions_by_id[question.id] = question
+
+        for conflict in self.conflicts:
+            for req_id in conflict.involved_requirement_ids:
+                involved_req = items_by_id.get(req_id)
+                if involved_req is None:
+                    raise ValueError(
+                        f"ConflictItem '{conflict.conflict_id}' references unknown requirement '{req_id}'."
+                    )
+                if involved_req.status == RequirementStatus.MISSING:
+                    raise ValueError(
+                        f"ConflictItem '{conflict.conflict_id}' cannot involve MISSING requirement '{req_id}'."
+                    )
+            if conflict.linked_question_id is not None:
+                linked_q = questions_by_id.get(conflict.linked_question_id)
+                if linked_q is None:
+                    raise ValueError(
+                        f"ConflictItem '{conflict.conflict_id}' references unknown question '{conflict.linked_question_id}'."
+                    )
+                if (
+                    linked_q.linked_conflict_id is not None
+                    and linked_q.linked_conflict_id != conflict.conflict_id
+                ):
+                    raise ValueError(
+                        f"ConflictItem '{conflict.conflict_id}' linked_question_id '{conflict.linked_question_id}' "
+                        f"conflicts with question.linked_conflict_id '{linked_q.linked_conflict_id}'."
+                    )
+
+        for question in self.clarification_questions:
+            if question.linked_conflict_id is not None:
+                linked_conflict = conflicts_by_id[question.linked_conflict_id]
+                if (
+                    linked_conflict.linked_question_id is not None
+                    and linked_conflict.linked_question_id != question.id
+                ):
+                    raise ValueError(
+                        f"ClarificationQuestion '{question.id}' linked_conflict_id '{question.linked_conflict_id}' "
+                        f"conflicts with conflict.linked_question_id '{linked_conflict.linked_question_id}'."
+                    )
 
         for deliverable in self.project_brief.deliverables:
             source = items_by_id.get(deliverable.source_requirement_id)
@@ -404,6 +522,57 @@ class ExtractedClarificationCandidate(BaseModel):
         return _require_non_blank(value, info.field_name)
 
 
+class ExtractedConflictEvidenceCandidate(BaseModel):
+    """Untrusted supporting passage proposed inside a candidate conflict."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    source_id: str = EvidenceSourceId.ORIGINAL_REQUEST.value
+    quote: str
+
+    @field_validator("source_id", mode="before")
+    @classmethod
+    def normalize_source_id(cls, value: object) -> str:
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+        return EvidenceSourceId.ORIGINAL_REQUEST.value
+
+
+class ExtractedConflictCandidate(BaseModel):
+    """Untrusted candidate conflict prior to deterministic passage & rule verification."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    id: str = ""
+    title: str
+    involved_requirement_ids: list[str] = Field(default_factory=list)
+    proposed_relationship: ConflictRelationship
+    explanation: str
+    evidence_passages: list[ExtractedConflictEvidenceCandidate] = Field(default_factory=list)
+    clarification_question: str | None = None
+
+    @field_validator("involved_requirement_ids", mode="before")
+    @classmethod
+    def normalize_involved_ids(cls, value: object) -> object:
+        if value is None:
+            return []
+        if isinstance(value, list):
+            return [item for item in value if isinstance(item, str) and item.strip()]
+        return value
+
+    @field_validator("evidence_passages", mode="before")
+    @classmethod
+    def normalize_evidence_passages(cls, value: object) -> object:
+        if value is None:
+            return []
+        return value
+
+    @field_validator("title", "explanation")
+    @classmethod
+    def validate_required_text(cls, value: str, info) -> str:
+        return _require_non_blank(value, info.field_name)
+
+
 class ExtractedAnalysisPayload(BaseModel):
     """Untrusted extraction container accepted by deterministic verification services."""
 
@@ -411,3 +580,11 @@ class ExtractedAnalysisPayload(BaseModel):
 
     requirements: list[ExtractedRequirementCandidate] = Field(default_factory=list)
     clarification_questions: list[ExtractedClarificationCandidate] = Field(default_factory=list)
+    conflicts: list[ExtractedConflictCandidate] = Field(default_factory=list)
+
+    @field_validator("conflicts", mode="before")
+    @classmethod
+    def normalize_conflicts(cls, value: object) -> object:
+        if value is None:
+            return []
+        return value

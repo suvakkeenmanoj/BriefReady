@@ -7,7 +7,10 @@ from app.schemas.brief import (
     AnalysisRequest,
     AnalysisResponse,
     ClarificationQuestion,
+    ConflictItem,
+    ConflictResolutionStatus,
     DeliverableItem,
+    EvidenceSourceId,
     EvidenceStatus,
     ExtractedAnalysisPayload,
     ExtractedClarificationCandidate,
@@ -19,6 +22,7 @@ from app.services.completeness import (
     infer_requirement_subfacet,
     resolved_confirmed_subfacets,
 )
+from app.services.conflict_analyzer import analyze_conflicts
 from app.services.evidence_verifier import OUT_OF_CURRENT_SCOPE_RE, verify_requirements
 
 _WHITESPACE_RE = re.compile(r"\s+")
@@ -367,12 +371,64 @@ def _is_semantically_duplicate_question(
     return False
 
 
+_DOWNGRADED_CONFLICT_ID_RE = re.compile(
+    r"Downgraded from CONFIRMED due to [^()]*\((?P<conflict_id>[^)]+)\)",
+    re.IGNORECASE,
+)
+
+
+def _resolve_conflict_target_map(
+    requirements: Sequence[RequirementItem],
+    conflicts: Sequence[ConflictItem],
+    explicit_target_by_id: Mapping[str, str] | None,
+) -> dict[str, str]:
+    """Map unique UNCLEAR/MISSING target_item_id -> conflict_id for unresolved conflicts."""
+    items_by_id = {item.id: item for item in requirements}
+    target_to_conflict: dict[str, str] = {}
+    assigned_conflicts: set[str] = set()
+    active_conflicts = [
+        c
+        for c in conflicts
+        if c.resolution_status
+        in {ConflictResolutionStatus.UNRESOLVED, ConflictResolutionStatus.NEEDS_REVIEW}
+    ]
+    active_by_id = {c.conflict_id: c for c in active_conflicts}
+
+    for conflict_id, target_id in (explicit_target_by_id or {}).items():
+        if conflict_id not in active_by_id:
+            continue
+        target_item = items_by_id.get(target_id)
+        if target_item is not None and target_item.status != RequirementStatus.CONFIRMED:
+            if target_id not in target_to_conflict:
+                target_to_conflict[target_id] = conflict_id
+                assigned_conflicts.add(conflict_id)
+
+    for conflict in active_conflicts:
+        if conflict.conflict_id in assigned_conflicts:
+            continue
+        for req_id in conflict.involved_requirement_ids:
+            target_item = items_by_id.get(req_id)
+            if (
+                target_item is not None
+                and target_item.status != RequirementStatus.CONFIRMED
+                and req_id not in target_to_conflict
+            ):
+                target_to_conflict[req_id] = conflict.conflict_id
+                assigned_conflicts.add(conflict.conflict_id)
+                break
+
+    return target_to_conflict
+
+
 def build_clarification_questions(
     requirements: Sequence[RequirementItem],
     candidates: Sequence[ExtractedClarificationCandidate] = (),
     id_mapping: Mapping[str, str] | None = None,
     suggested_questions: Mapping[str, tuple[str, str]] | None = None,
     category_by_id: Mapping[str, str] | None = None,
+    conflicts: Sequence[ConflictItem] = (),
+    conflict_target_by_id: Mapping[str, str] | None = None,
+    conflict_questions: Mapping[str, tuple[str, str]] | None = None,
 ) -> tuple[list[ClarificationQuestion], list[str]]:
     """Link deduplicated clarification questions strictly to UNCLEAR and MISSING requirements."""
     items_by_id = {item.id: item for item in requirements}
@@ -383,6 +439,13 @@ def build_clarification_questions(
     seen_question_keys: set[str] = set()
     seen_topic_tokens: dict[str, list[frozenset[str]]] = {}
     confirmed_subfacets = resolved_confirmed_subfacets(requirements, category_by_id)
+    target_to_conflict = _resolve_conflict_target_map(
+        requirements,
+        conflicts,
+        conflict_target_by_id,
+    )
+    active_conflict_ids = set(target_to_conflict.values())
+    conflict_by_id = {c.conflict_id: c for c in conflicts}
 
     def _next_question_id(raw_id: str, fallback_index: int) -> str:
         trimmed = raw_id.strip()
@@ -398,6 +461,8 @@ def build_clarification_questions(
         return generated
 
     def _is_answered_in_confirmed_state(item: RequirementItem, subfacet: str | None) -> bool:
+        if item.id in target_to_conflict:
+            return False
         if not subfacet or subfacet not in confirmed_subfacets:
             return False
         return (
@@ -405,7 +470,16 @@ def build_clarification_questions(
             or item.evidence_status == EvidenceStatus.UNSUPPORTED
         )
 
-    suggestions = suggested_questions or {}
+    def _is_secondary_downgraded_conflict_sibling(item: RequirementItem) -> bool:
+        if item.id in target_to_conflict or not item.evidence_note:
+            return False
+        match = _DOWNGRADED_CONFLICT_ID_RE.search(item.evidence_note)
+        return bool(match and match.group("conflict_id") in active_conflict_ids)
+
+    suggestions: dict[str, tuple[str, str]] = {
+        **(suggested_questions or {}),
+        **(conflict_questions or {}),
+    }
     for idx, candidate in enumerate(candidates, start=1):
         raw_target = candidate.target_item_id.strip()
         resolved_target = (id_mapping or {}).get(raw_target, raw_target)
@@ -423,7 +497,8 @@ def build_clarification_questions(
             )
             continue
 
-        if _is_explicitly_out_of_current_scope(target_item):
+        is_conflict_target = target_item.id in target_to_conflict
+        if not is_conflict_target and _is_explicitly_out_of_current_scope(target_item):
             covered_item_ids.add(target_item.id)
             continue
 
@@ -435,14 +510,18 @@ def build_clarification_questions(
         question_key = _normalize_question_key(candidate.question)
         if target_item.id in covered_item_ids:
             continue
-        if question_key in seen_question_keys:
+        if not is_conflict_target and question_key in seen_question_keys:
             # Avoid emitting a redundant fallback when Gemini repeats the same question for an overlapping item.
             if target_item.id not in suggestions:
                 covered_item_ids.add(target_item.id)
             continue
 
         content_tokens = _question_content_tokens(candidate.question)
-        if _is_semantically_duplicate_question(subfacet, content_tokens, seen_topic_tokens):
+        if not is_conflict_target and _is_semantically_duplicate_question(
+            subfacet,
+            content_tokens,
+            seen_topic_tokens,
+        ):
             covered_item_ids.add(target_item.id)
             continue
 
@@ -456,6 +535,7 @@ def build_clarification_questions(
                 target_item_id=target_item.id,
                 target_status=target_item.status,
                 rationale=rationale,
+                linked_conflict_id=target_to_conflict.get(target_item.id),
             )
         )
         covered_item_ids.add(target_item.id)
@@ -467,7 +547,12 @@ def build_clarification_questions(
     for item in requirements:
         if item.status == RequirementStatus.CONFIRMED or item.id in covered_item_ids:
             continue
-        if _is_explicitly_out_of_current_scope(item):
+
+        is_conflict_target = item.id in target_to_conflict
+        if not is_conflict_target and _is_explicitly_out_of_current_scope(item):
+            continue
+        if _is_secondary_downgraded_conflict_sibling(item):
+            covered_item_ids.add(item.id)
             continue
 
         subfacet = infer_requirement_subfacet(item, category_by_id)
@@ -475,8 +560,13 @@ def build_clarification_questions(
             covered_item_ids.add(item.id)
             continue
 
+        linked_conflict_id = target_to_conflict.get(item.id)
         if item.id in suggestions:
             prompt, rationale = suggestions[item.id]
+        elif linked_conflict_id and linked_conflict_id in conflict_by_id:
+            conflict_obj = conflict_by_id[linked_conflict_id]
+            prompt = f"How should conflicting requirements for '{conflict_obj.title}' be resolved?"
+            rationale = conflict_obj.explanation
         elif item.status == RequirementStatus.UNCLEAR:
             prompt = f"What specific scope, constraints, or acceptance details are expected for '{item.title}'?"
             rationale = item.description
@@ -485,11 +575,15 @@ def build_clarification_questions(
             rationale = item.description
 
         question_key = _normalize_question_key(prompt)
-        if question_key in seen_question_keys:
+        if not is_conflict_target and question_key in seen_question_keys:
             continue
 
         content_tokens = _question_content_tokens(prompt)
-        if _is_semantically_duplicate_question(subfacet, content_tokens, seen_topic_tokens):
+        if not is_conflict_target and _is_semantically_duplicate_question(
+            subfacet,
+            content_tokens,
+            seen_topic_tokens,
+        ):
             covered_item_ids.add(item.id)
             continue
 
@@ -503,6 +597,7 @@ def build_clarification_questions(
                 target_item_id=item.id,
                 target_status=item.status,
                 rationale=rationale,
+                linked_conflict_id=linked_conflict_id,
             )
         )
         covered_item_ids.add(item.id)
@@ -511,6 +606,27 @@ def build_clarification_questions(
             seen_topic_tokens.setdefault(subfacet, []).append(content_tokens)
 
     return questions, warnings
+
+
+def reconcile_conflict_questions(
+    conflicts: Sequence[ConflictItem],
+    questions: Sequence[ClarificationQuestion],
+) -> list[ConflictItem]:
+    """Synchronize ConflictItem.linked_question_id 1:1 from emitted ClarificationQuestions."""
+    question_id_by_conflict: dict[str, str] = {}
+    for question in questions:
+        if (
+            question.linked_conflict_id
+            and question.linked_conflict_id not in question_id_by_conflict
+        ):
+            question_id_by_conflict[question.linked_conflict_id] = question.id
+
+    return [
+        conflict.model_copy(
+            update={"linked_question_id": question_id_by_conflict.get(conflict.conflict_id)}
+        )
+        for conflict in conflicts
+    ]
 
 
 def is_deliverable_eligible(
@@ -700,26 +816,38 @@ def build_analysis_response(
     original_request: str,
     payload: ExtractedAnalysisPayload,
 ) -> AnalysisResponse:
-    """Verify candidate extractions and assemble a validated Round 2 AnalysisResponse."""
+    """Verify candidate extractions, run conflict analysis, and assemble a validated AnalysisResponse."""
     validated_request = AnalysisRequest(client_request=original_request)
     verbatim_request = validated_request.client_request
 
     verification = verify_requirements(verbatim_request, payload.requirements)
-    questions, question_warnings = build_clarification_questions(
-        requirements=verification.requirements,
-        candidates=payload.clarification_questions,
+    conflict_outcome = analyze_conflicts(
+        {EvidenceSourceId.ORIGINAL_REQUEST.value: verbatim_request},
+        verification.requirements,
+        payload.conflicts,
         id_mapping=verification.id_mapping,
         category_by_id=verification.category_by_id,
     )
+    questions, question_warnings = build_clarification_questions(
+        requirements=conflict_outcome.requirements,
+        candidates=payload.clarification_questions,
+        id_mapping=verification.id_mapping,
+        category_by_id=verification.category_by_id,
+        conflicts=conflict_outcome.conflicts,
+        conflict_target_by_id=conflict_outcome.conflict_target_by_id,
+        conflict_questions=conflict_outcome.suggested_questions,
+    )
+    linked_conflicts = reconcile_conflict_questions(conflict_outcome.conflicts, questions)
     brief = build_project_brief(
-        verification.requirements,
+        conflict_outcome.requirements,
         category_by_id=verification.category_by_id,
     )
 
     return AnalysisResponse(
         original_request=verbatim_request,
-        requirements=verification.requirements,
+        requirements=conflict_outcome.requirements,
         clarification_questions=questions,
+        conflicts=linked_conflicts,
         project_brief=brief,
-        warnings=[*verification.warnings, *question_warnings],
+        warnings=[*verification.warnings, *conflict_outcome.warnings, *question_warnings],
     )
