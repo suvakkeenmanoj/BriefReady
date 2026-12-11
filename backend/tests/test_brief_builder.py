@@ -5,6 +5,8 @@ import pytest
 
 from app.schemas import (
     ClarificationQuestion,
+    EvidenceItem,
+    EvidenceSourceId,
     EvidenceStatus,
     ExtractedAnalysisPayload,
     ExtractedClarificationCandidate,
@@ -704,3 +706,231 @@ def test_existing_infrastructure_and_capacity_constraints_excluded_while_buildab
     brief = build_project_brief(items, {"c-azure": "infrastructure_hosting", "c-cap": "functional_scope"})
     assert len(brief.confirmed_scope) == 4
     assert [d.source_requirement_id for d in brief.deliverables] == ["d-aws", "d-dir"]
+
+
+def test_evidence_items_exclusions_and_out_of_scope_respected_across_passages() -> None:
+    """is_deliverable_eligible and question suppression inspect all evidence_items passages."""
+    excluded_in_second_passage = RequirementItem(
+        id="req-multi-excl",
+        title="Checkout Rule",
+        description="Store checkout constraint.",
+        status=RequirementStatus.CONFIRMED,
+        evidence_quote="Store checkout",
+        evidence_status=EvidenceStatus.VERIFIED,
+        evidence_items=[
+            EvidenceItem(
+                source_id=EvidenceSourceId.ORIGINAL_REQUEST,
+                quote="Store checkout",
+                start_offset=0,
+                end_offset=14,
+                verification_status=EvidenceStatus.VERIFIED,
+            ),
+            EvidenceItem(
+                source_id=EvidenceSourceId.ORIGINAL_REQUEST,
+                quote="does not require online payments",
+                start_offset=20,
+                end_offset=52,
+                verification_status=EvidenceStatus.VERIFIED,
+            ),
+        ],
+    )
+    assert is_deliverable_eligible(excluded_in_second_passage) is False
+
+    out_of_scope_second_passage = RequirementItem(
+        id="req-multi-oos",
+        title="Google Analytics",
+        description="Analytics consideration.",
+        status=RequirementStatus.UNCLEAR,
+        evidence_quote="Google Analytics",
+        evidence_status=EvidenceStatus.VERIFIED,
+        evidence_items=[
+            EvidenceItem(
+                source_id=EvidenceSourceId.ORIGINAL_REQUEST,
+                quote="Google Analytics",
+                start_offset=0,
+                end_offset=16,
+                verification_status=EvidenceStatus.VERIFIED,
+            ),
+            EvidenceItem(
+                source_id=EvidenceSourceId.ORIGINAL_REQUEST,
+                quote="not part of the current scope",
+                start_offset=20,
+                end_offset=49,
+                verification_status=EvidenceStatus.VERIFIED,
+            ),
+        ],
+    )
+    questions, _ = build_clarification_questions([out_of_scope_second_passage])
+    assert questions == []
+
+
+def test_l1_semantic_question_deduplication_across_candidates_and_suggestions() -> None:
+    """Overlapping items in the same sub-facet emit one question while distinct sub-facets stay separate."""
+    requirements = [
+        RequirementItem(
+            id="req-pay-unclear",
+            title="Online Payment Options",
+            description="Clarify which gateways to enable.",
+            status=RequirementStatus.UNCLEAR,
+            evidence_quote="online payment options",
+            evidence_status=EvidenceStatus.VERIFIED,
+        ),
+        RequirementItem(
+            id="req-pay-missing",
+            title="Payment Gateway",
+            description="Payment provider not selected.",
+            status=RequirementStatus.MISSING,
+            evidence_quote=None,
+            evidence_status=EvidenceStatus.NOT_APPLICABLE,
+        ),
+        RequirementItem(
+            id="req-crm-missing",
+            title="CRM Integration",
+            description="CRM provider missing.",
+            status=RequirementStatus.MISSING,
+            evidence_quote=None,
+            evidence_status=EvidenceStatus.NOT_APPLICABLE,
+        ),
+        RequirementItem(
+            id="req-host-missing",
+            title="Hosting Provider",
+            description="Where to host the application.",
+            status=RequirementStatus.MISSING,
+            evidence_quote=None,
+            evidence_status=EvidenceStatus.NOT_APPLICABLE,
+        ),
+        RequirementItem(
+            id="req-dom-confirmed",
+            title="Existing Domain Ownership",
+            description="Client owns domain name.",
+            status=RequirementStatus.CONFIRMED,
+            evidence_quote="already own a domain name",
+            evidence_status=EvidenceStatus.VERIFIED,
+        ),
+    ]
+    candidates = [
+        ExtractedClarificationCandidate(
+            id="q-1",
+            question="Which payment gateway should checkout support?",
+            target_item_id="req-pay-unclear",
+        ),
+        ExtractedClarificationCandidate(
+            id="q-2",
+            question="What payment gateways and methods do you want for checkout?",
+            target_item_id="req-pay-missing",
+        ),
+    ]
+    suggestions = {
+        "req-pay-missing": (
+            "Which payment methods and gateway should be supported (UPI, cards, or wallets)?",
+            "Payment gateway affects checkout.",
+        ),
+        "req-crm-missing": (
+            "Which third-party CRM services need integration?",
+            "External CRM scope.",
+        ),
+        "req-host-missing": (
+            "Where should the application be hosted?",
+            "Hosting ownership.",
+        ),
+    }
+
+    questions, _ = build_clarification_questions(
+        requirements,
+        candidates,
+        suggested_questions=suggestions,
+        category_by_id={
+            "req-pay-unclear": "payments",
+            "req-pay-missing": "payments",
+            "req-crm-missing": "integrations",
+            "req-host-missing": "infrastructure_hosting",
+            "req-dom-confirmed": "infrastructure_hosting",
+        },
+    )
+
+    targets = [q.target_item_id for q in questions]
+    assert targets == ["req-pay-unclear", "req-crm-missing", "req-host-missing"]
+
+    # Also test fallback-only semantic deduplication when suggestions cover a MISSING duplicate
+    questions_fallback, _ = build_clarification_questions(
+        requirements[:2],
+        candidates[:1],
+        suggested_questions={"req-pay-missing": suggestions["req-pay-missing"]},
+        category_by_id={"req-pay-unclear": "payments", "req-pay-missing": "payments"},
+    )
+    assert [q.target_item_id for q in questions_fallback] == ["req-pay-unclear"]
+
+
+def test_l1_suppresses_questions_already_answered_by_confirmed_subfacet_while_keeping_distinct_facets() -> None:
+    """CONFIRMED sub-facet suppresses redundant MISSING questions without suppressing distinct sub-facets or verified UNCLEAR clauses."""
+    requirements = [
+        RequirementItem(
+            id="req-bud-ok",
+            title="Project Budget",
+            description="Spend limit is ₹75,000.",
+            status=RequirementStatus.CONFIRMED,
+            evidence_quote="Spend limit is ₹75,000",
+            evidence_status=EvidenceStatus.VERIFIED,
+        ),
+        RequirementItem(
+            id="req-bud-miss",
+            title="Total Budget",
+            description="Budget is missing.",
+            status=RequirementStatus.MISSING,
+            evidence_quote=None,
+            evidence_status=EvidenceStatus.NOT_APPLICABLE,
+        ),
+        RequirementItem(
+            id="req-admin-ok",
+            title="Admin Dashboard",
+            description="Admin panel for store owner.",
+            status=RequirementStatus.CONFIRMED,
+            evidence_quote="admin dashboard",
+            evidence_status=EvidenceStatus.VERIFIED,
+        ),
+        RequirementItem(
+            id="req-roles-miss",
+            title="Customer Account Access",
+            description="Customer accounts vs guest checkout unspecified.",
+            status=RequirementStatus.MISSING,
+            evidence_quote=None,
+            evidence_status=EvidenceStatus.NOT_APPLICABLE,
+        ),
+        RequirementItem(
+            id="req-pay-ok",
+            title="UPI Checkout",
+            description="Accept UPI.",
+            status=RequirementStatus.CONFIRMED,
+            evidence_quote="accept UPI",
+            evidence_status=EvidenceStatus.VERIFIED,
+        ),
+        RequirementItem(
+            id="req-pay-tentative",
+            title="Future PayPal Option",
+            description="Maybe support PayPal later.",
+            status=RequirementStatus.UNCLEAR,
+            evidence_quote="maybe support PayPal later",
+            evidence_status=EvidenceStatus.VERIFIED,
+        ),
+    ]
+
+    questions, _ = build_clarification_questions(
+        requirements,
+        [
+            ExtractedClarificationCandidate(
+                id="q-bud",
+                question="What is your budget?",
+                target_item_id="req-bud-miss",
+            )
+        ],
+        category_by_id={
+            "req-bud-ok": "budget",
+            "req-bud-miss": "budget",
+            "req-admin-ok": "users_roles",
+            "req-roles-miss": "users_roles",
+            "req-pay-ok": "payments",
+            "req-pay-tentative": "payments",
+        },
+    )
+
+    assert [q.target_item_id for q in questions] == ["req-roles-miss", "req-pay-tentative"]

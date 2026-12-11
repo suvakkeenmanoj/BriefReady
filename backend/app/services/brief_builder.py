@@ -15,6 +15,10 @@ from app.schemas.brief import (
     RequirementItem,
     RequirementStatus,
 )
+from app.services.completeness import (
+    infer_requirement_subfacet,
+    resolved_confirmed_subfacets,
+)
 from app.services.evidence_verifier import OUT_OF_CURRENT_SCOPE_RE, verify_requirements
 
 _WHITESPACE_RE = re.compile(r"\s+")
@@ -148,9 +152,18 @@ _SCOPE_CONSTRAINT_TITLE_RE = re.compile(
 )
 
 
+def _item_evidence_text(item: RequirementItem) -> str:
+    """Collect unique quote strings from legacy evidence_quote and multi-passage evidence_items."""
+    quotes = [q for q in (item.evidence_quote, *(ev.quote for ev in item.evidence_items)) if q]
+    return " ".join(dict.fromkeys(quotes))
+
+
+def _combined_item_text(item: RequirementItem) -> str:
+    return f"{item.title} {item.description} {_item_evidence_text(item)}"
+
+
 def _is_explicitly_out_of_current_scope(item: RequirementItem) -> bool:
-    combined = f"{item.title} {item.description} {item.evidence_quote or ''}"
-    return bool(OUT_OF_CURRENT_SCOPE_RE.search(combined))
+    return bool(OUT_OF_CURRENT_SCOPE_RE.search(_combined_item_text(item)))
 
 _INTERNAL_INFRA_CONSTRAINT_RE = re.compile(
     r"(?:"
@@ -203,10 +216,155 @@ _TECH_PREFERENCE_CONSTRAINT_RE = re.compile(
 )
 
 
+_STOPWORDS = frozenset(
+    {
+        "what",
+        "which",
+        "when",
+        "where",
+        "who",
+        "how",
+        "is",
+        "are",
+        "be",
+        "should",
+        "will",
+        "would",
+        "can",
+        "could",
+        "do",
+        "does",
+        "did",
+        "the",
+        "a",
+        "an",
+        "for",
+        "of",
+        "to",
+        "in",
+        "on",
+        "with",
+        "and",
+        "or",
+        "this",
+        "that",
+        "these",
+        "those",
+        "your",
+        "you",
+        "we",
+        "our",
+        "project",
+        "please",
+        "clarify",
+        "specify",
+        "define",
+        "needed",
+        "required",
+        "expected",
+        "have",
+        "has",
+        "been",
+        "any",
+        "there",
+        "about",
+        "into",
+        "mind",
+        "preferred",
+        "target",
+    }
+)
+
+_TOKEN_STEM_MAP = {
+    "payments": "payment",
+    "methods": "method",
+    "gateways": "gateway",
+    "providers": "provider",
+    "budgets": "budget",
+    "costs": "cost",
+    "prices": "price",
+    "pricing": "price",
+    "timelines": "timeline",
+    "deadlines": "deadline",
+    "dates": "date",
+    "schedules": "schedule",
+    "milestones": "milestone",
+    "hosts": "host",
+    "hosting": "host",
+    "servers": "server",
+    "platforms": "platform",
+    "roles": "role",
+    "permissions": "permission",
+    "accounts": "account",
+    "users": "user",
+    "deliveries": "delivery",
+    "charges": "charge",
+    "fees": "fee",
+    "zones": "zone",
+    "options": "option",
+    "rules": "rule",
+    "styles": "style",
+    "colors": "color",
+    "devices": "device",
+    "integrations": "integration",
+    "services": "service",
+    "notifications": "notification",
+    "updates": "update",
+    "requirements": "requirement",
+}
+
+_SUBFACET_INTENT_TOKENS: dict[str, frozenset[str]] = {
+    "budget": frozenset({"budget", "cost", "price", "spend", "funding", "retainer", "cap"}),
+    "timeline_constraints": frozenset({"timeline", "deadline", "launch", "release", "date", "schedule", "milestone"}),
+    "payments": frozenset({"payment", "gateway", "method", "checkout", "billing", "provider"}),
+    "infrastructure_hosting": frozenset({"host", "server", "cloud", "deploy", "deployment", "platform"}),
+    "maintenance_support": frozenset({"maintenance", "support", "sla", "retainer", "ownership", "owner", "update"}),
+    "acceptance_criteria": frozenset({"acceptance", "sign", "done", "criteria", "uat", "metric"}),
+}
+
+
 def _normalize_question_key(text: str) -> str:
     """Normalize question wording to detect duplicate or near-identical questions."""
     collapsed = _WHITESPACE_RE.sub(" ", text.strip().casefold())
     return collapsed.rstrip("?.!")
+
+
+def _question_content_tokens(text: str) -> frozenset[str]:
+    raw_tokens = re.findall(r"[a-z0-9]+", text.casefold())
+    normalized: set[str] = set()
+    for tok in raw_tokens:
+        if tok in _STOPWORDS or len(tok) <= 1:
+            continue
+        normalized.add(_TOKEN_STEM_MAP.get(tok, tok))
+    return frozenset(normalized)
+
+
+def _is_semantically_duplicate_question(
+    subfacet: str | None,
+    tokens: frozenset[str],
+    seen_topic_tokens: Mapping[str, list[frozenset[str]]],
+) -> bool:
+    if not subfacet or subfacet == "functional_scope" or not tokens:
+        return False
+    prior_list = seen_topic_tokens.get(subfacet)
+    if not prior_list:
+        return False
+
+    intent_group = _SUBFACET_INTENT_TOKENS.get(subfacet)
+    has_intent = bool(intent_group and (tokens & intent_group))
+    for prev in prior_list:
+        if not prev:
+            continue
+        intersection = len(tokens & prev)
+        union = len(tokens | prev)
+        min_len = min(len(tokens), len(prev))
+        jaccard = intersection / union if union else 0.0
+        overlap = intersection / min_len if min_len else 0.0
+        if jaccard >= 0.5 or overlap >= 0.5:
+            return True
+        if has_intent and intent_group and (prev & intent_group):
+            return True
+    return False
 
 
 def build_clarification_questions(
@@ -214,6 +372,7 @@ def build_clarification_questions(
     candidates: Sequence[ExtractedClarificationCandidate] = (),
     id_mapping: Mapping[str, str] | None = None,
     suggested_questions: Mapping[str, tuple[str, str]] | None = None,
+    category_by_id: Mapping[str, str] | None = None,
 ) -> tuple[list[ClarificationQuestion], list[str]]:
     """Link deduplicated clarification questions strictly to UNCLEAR and MISSING requirements."""
     items_by_id = {item.id: item for item in requirements}
@@ -222,6 +381,8 @@ def build_clarification_questions(
     covered_item_ids: set[str] = set()
     used_question_ids: set[str] = set()
     seen_question_keys: set[str] = set()
+    seen_topic_tokens: dict[str, list[frozenset[str]]] = {}
+    confirmed_subfacets = resolved_confirmed_subfacets(requirements, category_by_id)
 
     def _next_question_id(raw_id: str, fallback_index: int) -> str:
         trimmed = raw_id.strip()
@@ -235,6 +396,14 @@ def build_clarification_questions(
             generated = f"q-{seq}"
         used_question_ids.add(generated)
         return generated
+
+    def _is_answered_in_confirmed_state(item: RequirementItem, subfacet: str | None) -> bool:
+        if not subfacet or subfacet not in confirmed_subfacets:
+            return False
+        return (
+            item.status == RequirementStatus.MISSING
+            or item.evidence_status == EvidenceStatus.UNSUPPORTED
+        )
 
     suggestions = suggested_questions or {}
     for idx, candidate in enumerate(candidates, start=1):
@@ -258,6 +427,11 @@ def build_clarification_questions(
             covered_item_ids.add(target_item.id)
             continue
 
+        subfacet = infer_requirement_subfacet(target_item, category_by_id)
+        if _is_answered_in_confirmed_state(target_item, subfacet):
+            covered_item_ids.add(target_item.id)
+            continue
+
         question_key = _normalize_question_key(candidate.question)
         if target_item.id in covered_item_ids:
             continue
@@ -265,6 +439,11 @@ def build_clarification_questions(
             # Avoid emitting a redundant fallback when Gemini repeats the same question for an overlapping item.
             if target_item.id not in suggestions:
                 covered_item_ids.add(target_item.id)
+            continue
+
+        content_tokens = _question_content_tokens(candidate.question)
+        if _is_semantically_duplicate_question(subfacet, content_tokens, seen_topic_tokens):
+            covered_item_ids.add(target_item.id)
             continue
 
         question_id = _next_question_id(candidate.id, idx)
@@ -281,12 +460,19 @@ def build_clarification_questions(
         )
         covered_item_ids.add(target_item.id)
         seen_question_keys.add(question_key)
+        if subfacet and subfacet != "functional_scope":
+            seen_topic_tokens.setdefault(subfacet, []).append(content_tokens)
 
     next_index = len(questions) + 1
     for item in requirements:
         if item.status == RequirementStatus.CONFIRMED or item.id in covered_item_ids:
             continue
         if _is_explicitly_out_of_current_scope(item):
+            continue
+
+        subfacet = infer_requirement_subfacet(item, category_by_id)
+        if _is_answered_in_confirmed_state(item, subfacet):
+            covered_item_ids.add(item.id)
             continue
 
         if item.id in suggestions:
@@ -300,6 +486,11 @@ def build_clarification_questions(
 
         question_key = _normalize_question_key(prompt)
         if question_key in seen_question_keys:
+            continue
+
+        content_tokens = _question_content_tokens(prompt)
+        if _is_semantically_duplicate_question(subfacet, content_tokens, seen_topic_tokens):
+            covered_item_ids.add(item.id)
             continue
 
         question_id = _next_question_id("", next_index)
@@ -316,6 +507,8 @@ def build_clarification_questions(
         )
         covered_item_ids.add(item.id)
         seen_question_keys.add(question_key)
+        if subfacet and subfacet != "functional_scope":
+            seen_topic_tokens.setdefault(subfacet, []).append(content_tokens)
 
     return questions, warnings
 
@@ -325,15 +518,16 @@ def is_deliverable_eligible(
     category: str | None = None,
 ) -> bool:
     """Return True only when a verified CONFIRMED item is an actionable implementation deliverable."""
+    evidence_text = _item_evidence_text(item)
     if (
         item.status != RequirementStatus.CONFIRMED
         or item.evidence_status != EvidenceStatus.VERIFIED
-        or not item.evidence_quote
+        or not evidence_text
     ):
         return False
 
     title = item.title.strip()
-    combined = f"{title} {item.description} {item.evidence_quote}"
+    combined = f"{title} {item.description} {evidence_text}"
 
     if category == _BUDGET_CATEGORY:
         return False
@@ -515,6 +709,7 @@ def build_analysis_response(
         requirements=verification.requirements,
         candidates=payload.clarification_questions,
         id_mapping=verification.id_mapping,
+        category_by_id=verification.category_by_id,
     )
     brief = build_project_brief(
         verification.requirements,

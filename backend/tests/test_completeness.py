@@ -9,12 +9,19 @@ import pytest
 from app.core.config import Settings
 from app.schemas import (
     AnalysisRequest,
+    EvidenceItem,
+    EvidenceSourceId,
     EvidenceStatus,
     RequirementItem,
     RequirementStatus,
 )
 from app.services.analyzer import analyze_client_request
-from app.services.completeness import COMPLETENESS_DIMENSIONS, evaluate_completeness
+from app.services.completeness import (
+    COMPLETENESS_DIMENSIONS,
+    evaluate_completeness,
+    infer_requirement_dimension,
+    infer_requirement_subfacet,
+)
 from app.services.evidence_verifier import verify_reclassification
 from app.services.gemini_client import GeminiRequirementExtractor
 
@@ -2119,3 +2126,160 @@ def test_role_and_integration_guardrails_retain_questions_when_genuinely_unclear
         {"r1": "functional_scope"},
     )
     assert "req-gap-integrations" in {r.id for r in generic_notif.requirements}
+
+
+def test_l1_semantic_coverage_for_exclusive_online_payments_timelines_budgets_hosts_and_single_role() -> None:
+    """L1 semantic coverage resolves clearly stated policies without breaking bare Round 2 checks."""
+    # Policy-scoped online payments only covers payments; bare 'online payments' stays uncovered
+    only_online = evaluate_completeness(
+        "Build an online store for digital books. We accept online payments only.",
+        [
+            RequirementItem(
+                id="r-pay",
+                title="Payment Policy",
+                description="Customers pay online only.",
+                status=RequirementStatus.CONFIRMED,
+                evidence_quote="accept online payments only",
+                evidence_status=EvidenceStatus.VERIFIED,
+            )
+        ],
+    )
+    assert "req-gap-payments" not in {r.id for r in only_online.requirements}
+
+    # Written-out timeline, release date, spend limit, Cloudflare / internal servers, single-role internal tool
+    full_internal = (
+        "Build an internal inventory tool for warehouse staff only. "
+        "Spend limit is ₹75,000 and we need to launch within two weeks. "
+        "Deploy on Cloudflare Pages."
+    )
+    internal_outcome = evaluate_completeness(
+        full_internal,
+        [
+            RequirementItem(
+                id="r-tool",
+                title="Warehouse Inventory Tool",
+                description="Internal tool for warehouse staff only.",
+                status=RequirementStatus.CONFIRMED,
+                evidence_quote="internal inventory tool for warehouse staff only",
+                evidence_status=EvidenceStatus.VERIFIED,
+            )
+        ],
+    )
+    internal_ids = {r.id for r in internal_outcome.requirements}
+    assert "req-gap-budget" not in internal_ids
+    assert "req-gap-timeline_constraints" not in internal_ids
+    assert "req-gap-users_roles" not in internal_ids
+    assert "req-gap-infrastructure_hosting" not in internal_ids
+
+    release_outcome = evaluate_completeness(
+        "Build a booking site. Release date is 15 May and it will be hosted on internal servers.",
+        [],
+    )
+    release_ids = {r.id for r in release_outcome.requirements}
+    assert "req-gap-timeline_constraints" not in release_ids
+    assert "req-gap-infrastructure_hosting" not in release_ids
+
+
+def test_l1_clause_scoped_payment_deferral_preserves_concrete_payment_clauses() -> None:
+    """Unrelated 'and maybe ... later' subclauses do not negate concrete payment methods."""
+    mixed_clause = evaluate_completeness(
+        "Build an online shop. Accept Razorpay and maybe add gift cards later.",
+        [],
+    )
+    assert "req-gap-payments" not in {r.id for r in mixed_clause.requirements}
+
+    deferred_payment = evaluate_completeness(
+        "Build an online shop. Maybe accept Razorpay and Stripe later.",
+        [],
+    )
+    assert "req-gap-payments" in {r.id for r in deferred_payment.requirements}
+
+
+def test_l1_prunes_redundant_gemini_missing_items_without_dropping_real_gaps_or_subfacets() -> None:
+    """Redundant MISSING items already satisfied by verified multi-passage evidence are pruned cleanly."""
+    request = (
+        "Build an online store. Accept UPI and Razorpay. Spend limit is ₹75,000. "
+        "I already own a domain name."
+    )
+    verified = [
+        RequirementItem(
+            id="r-pay",
+            title="Checkout Gateways",
+            description="Support checkout gateways.",
+            status=RequirementStatus.CONFIRMED,
+            evidence_items=[
+                EvidenceItem(
+                    source_id=EvidenceSourceId.ORIGINAL_REQUEST,
+                    quote="Accept UPI and Razorpay",
+                    start_offset=23,
+                    end_offset=46,
+                    verification_status=EvidenceStatus.VERIFIED,
+                )
+            ],
+        ),
+        RequirementItem(
+            id="r-bud",
+            title="Financial Cap",
+            description="Client stated total spend limit.",
+            status=RequirementStatus.CONFIRMED,
+            evidence_items=[
+                EvidenceItem(
+                    source_id=EvidenceSourceId.ORIGINAL_REQUEST,
+                    quote="Spend limit is ₹75,000",
+                    start_offset=48,
+                    end_offset=70,
+                    verification_status=EvidenceStatus.VERIFIED,
+                )
+            ],
+        ),
+        RequirementItem(
+            id="r-dom",
+            title="Registered Domain",
+            description="Client owns domain name.",
+            status=RequirementStatus.CONFIRMED,
+            evidence_quote="already own a domain name",
+            evidence_status=EvidenceStatus.VERIFIED,
+        ),
+        RequirementItem(
+            id="r-dup-pay",
+            title="Payment Gateway",
+            description="Payment provider missing.",
+            status=RequirementStatus.MISSING,
+            evidence_quote=None,
+            evidence_status=EvidenceStatus.NOT_APPLICABLE,
+        ),
+        RequirementItem(
+            id="r-dup-bud",
+            title="Project Budget",
+            description="Budget missing.",
+            status=RequirementStatus.MISSING,
+            evidence_quote=None,
+            evidence_status=EvidenceStatus.NOT_APPLICABLE,
+        ),
+        RequirementItem(
+            id="r-real-host",
+            title="Hosting Provider Selection",
+            description="Where to host the store is unspecified.",
+            status=RequirementStatus.MISSING,
+            evidence_quote=None,
+            evidence_status=EvidenceStatus.NOT_APPLICABLE,
+        ),
+    ]
+
+    assert infer_requirement_subfacet(verified[0]) == "payments"
+    assert infer_requirement_dimension(verified[1]) == "budget"
+    assert infer_requirement_subfacet(verified[2], {"r-dom": "infrastructure_hosting"}) == "domain_ownership"
+    assert infer_requirement_dimension(verified[2], {"r-dom": "infrastructure_hosting"}) == "infrastructure_hosting"
+
+    outcome = evaluate_completeness(
+        request,
+        verified,
+        category_by_id={"r-dom": "infrastructure_hosting"},
+    )
+    ids = {item.id for item in outcome.requirements}
+    assert "r-dup-pay" not in ids
+    assert "r-dup-bud" not in ids
+    assert "req-gap-payments" not in ids
+    assert "req-gap-budget" not in ids
+    assert "r-real-host" in ids
+    assert "req-gap-infrastructure_hosting" not in ids
