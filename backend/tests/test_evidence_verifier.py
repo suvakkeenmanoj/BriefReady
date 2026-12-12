@@ -706,3 +706,479 @@ def test_splitters_populate_evidence_items_with_verified_offsets() -> None:
         == dh_confirmed.evidence_quote
     )
     assert by_id["req-dh"].evidence_items == []
+
+
+def test_split_mixed_unclear_aborts_when_applicable_scope_exclusion_passage_present() -> None:
+    """Major #13 & sibling: scope-exclusion passages block promoting mixed platform/UI or capacity items to CONFIRMED."""
+    original = (
+        "The application should work on desktop and mobile browsers and have a clean, professional interface. "
+        "This feature is not part of the current scope. "
+        "The platform should initially support 200 employees and scale smoothly as the company grows."
+    )
+    candidates = [
+        ExtractedRequirementCandidate(
+            id="req-ui",
+            title="Cross-browser UI",
+            description="Browser support and visual polish.",
+            proposed_status=RequirementStatus.UNCLEAR,
+            evidence_quote=None,
+            evidence_quotes=[
+                "work on desktop and mobile browsers and have a clean, professional interface",
+                "This feature is not part of the current scope.",
+            ],
+            category="design_ux",
+        ),
+        ExtractedRequirementCandidate(
+            id="req-cap",
+            title="Employee Capacity and Scaling",
+            description="Support initial employees and future growth.",
+            proposed_status=RequirementStatus.UNCLEAR,
+            evidence_quote=None,
+            evidence_quotes=[
+                "initially support 200 employees and scale smoothly as the company grows",
+                "This feature is not part of the current scope.",
+            ],
+            category="functional_scope",
+        ),
+    ]
+
+    outcome = verify_requirements(original, candidates)
+    by_id = {item.id: item for item in outcome.requirements}
+
+    assert "req-ui-confirmed" not in by_id
+    assert "req-cap-confirmed" not in by_id
+    assert all(item.status != RequirementStatus.CONFIRMED for item in outcome.requirements)
+
+    for req_id in ("req-ui", "req-cap"):
+        item = by_id[req_id]
+        assert item.status == RequirementStatus.UNCLEAR
+        assert item.evidence_status == EvidenceStatus.VERIFIED
+        assert len(item.evidence_items) == 2
+        assert any("not part of the current scope" in ev.quote for ev in item.evidence_items)
+        assert item.evidence_note is not None
+        assert "excluded from the current project scope" in item.evidence_note.lower()
+        for ev in item.evidence_items:
+            assert original[ev.start_offset : ev.end_offset] == ev.quote
+
+
+def test_split_mixed_unclear_preserves_additional_supporting_passages_without_exclusion() -> None:
+    """Mixed split retains additional applicable passages while ignoring an unrelated feature exclusion."""
+    original = (
+        "The application should work on desktop and mobile browsers and have a clean, professional interface. "
+        "Responsive layout must support Safari and Chrome cleanly. "
+        "Ensure smooth visual polish without clutter. "
+        "PDF export is not part of the current scope."
+    )
+    outcome = verify_requirements(
+        original,
+        [
+            ExtractedRequirementCandidate(
+                id="req-ui",
+                title="Browser Support and UI",
+                description="Desktop and mobile browser compatibility plus modern styling.",
+                proposed_status=RequirementStatus.UNCLEAR,
+                evidence_quote="work on desktop and mobile browsers and have a clean, professional interface",
+                evidence_quotes=[
+                    "Responsive layout must support Safari and Chrome cleanly.",
+                    "Ensure smooth visual polish without clutter.",
+                    "PDF export is not part of the current scope.",
+                ],
+            )
+        ],
+    )
+    by_id = {item.id: item for item in outcome.requirements}
+
+    confirmed_child = by_id["req-ui-confirmed"]
+    assert confirmed_child.status == RequirementStatus.CONFIRMED
+    assert [ev.quote for ev in confirmed_child.evidence_items] == [
+        "work on desktop and mobile browsers",
+        "Responsive layout must support Safari and Chrome cleanly.",
+    ]
+
+    unclear_child = by_id["req-ui"]
+    assert unclear_child.status == RequirementStatus.UNCLEAR
+    assert [ev.quote for ev in unclear_child.evidence_items] == [
+        "have a clean, professional interface",
+        "Ensure smooth visual polish without clutter.",
+    ]
+    assert unclear_child.evidence_note is None
+
+
+def test_split_compound_domain_and_hosting_across_separate_passages() -> None:
+    """Minor 499-500: domain ownership and undecided hosting split even when arriving as separate passages."""
+    original = (
+        "Build a company portal. "
+        "I already own a domain name. "
+        "Existing DNS records are under our domain registrar. "
+        "I have not selected a hosting provider yet."
+    )
+
+    for proposed in (RequirementStatus.CONFIRMED, RequirementStatus.UNCLEAR):
+        outcome = verify_requirements(
+            original,
+            [
+                ExtractedRequirementCandidate(
+                    id="req-dh",
+                    title="Domain and Hosting",
+                    description="Client owns domain; hosting undecided.",
+                    proposed_status=proposed,
+                    evidence_quote="I already own a domain name",
+                    evidence_quotes=[
+                        "Existing DNS records are under our domain registrar.",
+                        "I have not selected a hosting provider yet.",
+                    ],
+                    category="infrastructure_hosting",
+                )
+            ],
+        )
+        by_id = {item.id: item for item in outcome.requirements}
+
+        domain_item = by_id["req-dh-domain"]
+        assert domain_item.status == RequirementStatus.CONFIRMED
+        assert domain_item.evidence_status == EvidenceStatus.VERIFIED
+        assert [ev.quote for ev in domain_item.evidence_items] == [
+            "I already own a domain name",
+            "Existing DNS records are under our domain registrar.",
+        ]
+
+        hosting_item = by_id["req-dh"]
+        assert hosting_item.status == RequirementStatus.MISSING
+        assert hosting_item.evidence_status == EvidenceStatus.NOT_APPLICABLE
+        assert hosting_item.evidence_items == []
+
+    # Domain + hosting pair with an applicable scope exclusion stays UNCLEAR without CONFIRMED split
+    excluded_original = (
+        "I already own a domain name. "
+        "I have not selected a hosting provider yet. "
+        "This feature is not part of the current scope."
+    )
+    excluded_outcome = verify_requirements(
+        excluded_original,
+        [
+            ExtractedRequirementCandidate(
+                id="req-dh-excl",
+                title="Domain and Hosting",
+                description="Domain and hosting deferred out of scope.",
+                proposed_status=RequirementStatus.UNCLEAR,
+                evidence_quote="I already own a domain name",
+                evidence_quotes=[
+                    "I have not selected a hosting provider yet.",
+                    "This feature is not part of the current scope.",
+                ],
+                category="infrastructure_hosting",
+            )
+        ],
+    )
+    excluded_by_id = {item.id: item for item in excluded_outcome.requirements}
+    assert "req-dh-excl-domain" not in excluded_by_id
+    assert excluded_by_id["req-dh-excl"].status == RequirementStatus.UNCLEAR
+    assert len(excluded_by_id["req-dh-excl"].evidence_items) == 3
+
+
+def test_verify_reclassification_preserves_repeated_occurrence_offsets_and_revalidates_tampered_spans() -> None:
+    """Minor 786-790 & reclassification guard: preserve valid repeated spans; reject/re-verify tampered spans."""
+    original = (
+        "Section 1: Shipping is free for orders above ₹2,000. "
+        "Section 2: Shipping is free for VIP members."
+    )
+    clarification = "Client also confirmed shipping rules apply online."
+    sources = {
+        EvidenceSourceId.ORIGINAL_REQUEST.value: original,
+        EvidenceSourceId.LATEST_CLARIFICATION_RESPONSE.value: clarification,
+    }
+    first_start = original.index("Shipping is free")
+    second_start = original.index("Shipping is free", first_start + 1)
+
+    ev1 = EvidenceItem(
+        source_id=EvidenceSourceId.ORIGINAL_REQUEST,
+        quote="Shipping is free",
+        start_offset=first_start,
+        end_offset=first_start + len("Shipping is free"),
+        verification_status=EvidenceStatus.VERIFIED,
+    )
+    ev2 = EvidenceItem(
+        source_id=EvidenceSourceId.ORIGINAL_REQUEST,
+        quote="Shipping is free",
+        start_offset=second_start,
+        end_offset=second_start + len("Shipping is free"),
+        verification_status=EvidenceStatus.VERIFIED,
+    )
+    ev_clar = EvidenceItem(
+        source_id=EvidenceSourceId.LATEST_CLARIFICATION_RESPONSE,
+        quote="shipping rules apply online",
+        start_offset=clarification.index("shipping rules apply online"),
+        end_offset=clarification.index("shipping rules apply online") + len("shipping rules apply online"),
+        verification_status=EvidenceStatus.VERIFIED,
+    )
+    item = RequirementItem(
+        id="req-ship",
+        title="Shipping Rules",
+        description="Two shipping passages and clarification note.",
+        status=RequirementStatus.UNCLEAR,
+        evidence_items=[ev1, ev2, ev_clar],
+    )
+
+    same_status = verify_reclassification(original, item, RequirementStatus.UNCLEAR, sources=sources)
+    assert same_status.status == RequirementStatus.UNCLEAR
+    assert len(same_status.evidence_items) == 3
+    assert [
+        (ev.source_id, ev.start_offset, ev.end_offset) for ev in same_status.evidence_items
+    ] == [
+        (EvidenceSourceId.ORIGINAL_REQUEST, first_start, first_start + len("Shipping is free")),
+        (EvidenceSourceId.ORIGINAL_REQUEST, second_start, second_start + len("Shipping is free")),
+        (
+            EvidenceSourceId.LATEST_CLARIFICATION_RESPONSE,
+            ev_clar.start_offset,
+            ev_clar.end_offset,
+        ),
+    ]
+
+    promoted = verify_reclassification(original, same_status, RequirementStatus.CONFIRMED, sources=sources)
+    assert promoted.status == RequirementStatus.CONFIRMED
+    assert len(promoted.evidence_items) == 3
+
+    # Exact duplicate span pointer must deduplicate cleanly rather than remapping to another occurrence
+    dup_span_item = RequirementItem(
+        id="req-dup",
+        title="Duplicate span",
+        description="Same span listed twice.",
+        status=RequirementStatus.UNCLEAR,
+        evidence_items=[ev1, ev1],
+    )
+    deduped = verify_reclassification(original, dup_span_item, RequirementStatus.CONFIRMED, sources=sources)
+    assert len(deduped.evidence_items) == 1
+    assert (deduped.evidence_items[0].start_offset, deduped.evidence_items[0].end_offset) == (
+        ev1.start_offset,
+        ev1.end_offset,
+    )
+
+    # Tampered VERIFIED status + non-matching offset/slice must NOT bypass verification
+    mid_word_source = "Need clinic setup."
+    mid_word_start = mid_word_source.index("ini")
+    mid_word_tamper = RequirementItem(
+        id="req-midword",
+        title="Mid-word slice",
+        description="Attempted bypass with VERIFIED mid-word slice.",
+        status=RequirementStatus.UNCLEAR,
+        evidence_items=[
+            EvidenceItem(
+                source_id=EvidenceSourceId.ORIGINAL_REQUEST,
+                quote="ini",
+                start_offset=mid_word_start,
+                end_offset=mid_word_start + 3,
+                verification_status=EvidenceStatus.VERIFIED,
+            )
+        ],
+    )
+    with pytest.raises(ValueError, match="Unsupported or unverified evidence"):
+        verify_reclassification(mid_word_source, mid_word_tamper, RequirementStatus.CONFIRMED)
+
+    # VERIFIED low-alnum punctuation quote must NOT bypass minimum substantive alphanumeric threshold
+    punct_source = ".. build clinic portal."
+    punct_tamper = RequirementItem(
+        id="req-punct",
+        title="Punctuation slice",
+        description="Non-substantive quote.",
+        status=RequirementStatus.UNCLEAR,
+        evidence_items=[
+            EvidenceItem(
+                source_id=EvidenceSourceId.ORIGINAL_REQUEST,
+                quote="..",
+                start_offset=0,
+                end_offset=2,
+                verification_status=EvidenceStatus.VERIFIED,
+            )
+        ],
+    )
+    with pytest.raises(ValueError, match="Unsupported or unverified evidence"):
+        verify_reclassification(punct_source, punct_tamper, RequirementStatus.CONFIRMED)
+
+    # Mismatched offset where quote actually exists elsewhere falls back cleanly to strict verification
+    wrong_offset_but_real_quote = RequirementItem(
+        id="req-relocate",
+        title="Wrong Offset Real Quote",
+        description="Offset stale relative to updated occurrence.",
+        status=RequirementStatus.UNCLEAR,
+        evidence_items=[
+            EvidenceItem(
+                source_id=EvidenceSourceId.ORIGINAL_REQUEST,
+                quote="Shipping is free",
+                start_offset=0,
+                end_offset=16,  # does NOT match 'Shipping is free' at index 11
+                verification_status=EvidenceStatus.VERIFIED,
+            ),
+            ev2,
+        ],
+    )
+    relocated = verify_reclassification(
+        original,
+        wrong_offset_but_real_quote,
+        RequirementStatus.CONFIRMED,
+        sources=sources,
+    )
+    assert [(ev.start_offset, ev.end_offset) for ev in relocated.evidence_items] == [
+        (first_start, first_start + len("Shipping is free")),
+        (second_start, second_start + len("Shipping is free")),
+    ]
+
+
+def test_unrelated_pdf_export_exclusion_does_not_downgrade_confirmed_spreadsheet_export() -> None:
+    """Unrelated future-phase PDF export exclusion never downgrades CONFIRMED Spreadsheet Export."""
+    request = (
+        "Users must be able to run Spreadsheet Export for monthly accounting. "
+        "We may add PDF export in a future phase, and it is not part of the current scope."
+    )
+    split_quote_result = verify_requirements(
+        request,
+        [
+            ExtractedRequirementCandidate(
+                id="req-spreadsheet-1",
+                title="Spreadsheet Export",
+                description="Generate spreadsheet export for monthly accounting.",
+                proposed_status=RequirementStatus.CONFIRMED,
+                evidence_quote="Users must be able to run Spreadsheet Export for monthly accounting.",
+                evidence_quotes=[
+                    "Users must be able to run Spreadsheet Export for monthly accounting.",
+                    "We may add PDF export in a future phase, and it is not part of the current scope.",
+                ],
+            )
+        ],
+    )
+    combined_quote_result = verify_requirements(
+        request,
+        [
+            ExtractedRequirementCandidate(
+                id="req-spreadsheet-2",
+                title="Spreadsheet Export",
+                description="Generate spreadsheet export for monthly accounting.",
+                proposed_status=RequirementStatus.CONFIRMED,
+                evidence_quote=request,
+            )
+        ],
+    )
+
+    assert split_quote_result.requirements[0].status == RequirementStatus.CONFIRMED
+    assert split_quote_result.requirements[0].evidence_status == EvidenceStatus.VERIFIED
+    assert combined_quote_result.requirements[0].status == RequirementStatus.CONFIRMED
+    assert combined_quote_result.requirements[0].evidence_status == EvidenceStatus.VERIFIED
+
+
+def test_targeted_pdf_export_exclusion_still_downgrades_to_unclear() -> None:
+    """Explicit exclusion or future-phase deferral targeting PDF Export still downgrades it to UNCLEAR."""
+    from app.services.evidence_verifier import _is_scope_exclusion_applicable_to_text
+
+    request = (
+        "Users must be able to run Spreadsheet Export for monthly accounting. "
+        "We may add PDF export in a future phase, and it is not part of the current scope."
+    )
+    result = verify_requirements(
+        request,
+        [
+            ExtractedRequirementCandidate(
+                id="req-pdf",
+                title="PDF Export",
+                description="Export reports as PDF.",
+                proposed_status=RequirementStatus.CONFIRMED,
+                evidence_quote="We may add PDF export in a future phase, and it is not part of the current scope.",
+            )
+        ],
+    )
+
+    assert result.requirements[0].status == RequirementStatus.UNCLEAR
+    assert result.requirements[0].evidence_status == EvidenceStatus.VERIFIED
+    assert result.requirements[0].evidence_note
+    assert (
+        _is_scope_exclusion_applicable_to_text(
+            "PDF Export",
+            "Generate PDF export",
+            ["PDF export is not part of the current scope."],
+        )
+        is True
+    )
+
+
+def test_mixed_spreadsheet_and_pdf_exclusion_splits_cleanly_without_losing_spreadsheet() -> None:
+    """Shared generic action head 'export' does not bleed PDF exclusion onto Spreadsheet Export."""
+    from app.services.evidence_verifier import _is_scope_exclusion_applicable_to_text
+
+    assert (
+        _is_scope_exclusion_applicable_to_text(
+            "Spreadsheet Export",
+            "Generate spreadsheet export",
+            ["PDF export is not part of the current scope."],
+        )
+        is False
+    )
+    assert (
+        _is_scope_exclusion_applicable_to_text(
+            "Spreadsheet Export",
+            "Generate spreadsheet export; PDF export is not part of the current scope.",
+            [],
+        )
+        is False
+    )
+
+    request = (
+        "Users need Spreadsheet export for accounting, while PDF export is not part of the current scope."
+    )
+    result = verify_requirements(
+        request,
+        [
+            ExtractedRequirementCandidate(
+                id="req-sheet",
+                title="Spreadsheet Export",
+                description="Generate spreadsheet export for accounting.",
+                proposed_status=RequirementStatus.CONFIRMED,
+                evidence_quote="Users need Spreadsheet export for accounting",
+            ),
+            ExtractedRequirementCandidate(
+                id="req-pdf-excl",
+                title="PDF Export",
+                description="Generate PDF export for accounting.",
+                proposed_status=RequirementStatus.CONFIRMED,
+                evidence_quote="PDF export is not part of the current scope.",
+            ),
+        ],
+    )
+    by_id = {item.id: item for item in result.requirements}
+    assert by_id["req-sheet"].status == RequirementStatus.CONFIRMED
+    assert by_id["req-pdf-excl"].status == RequirementStatus.UNCLEAR
+
+
+def test_pronominal_exclusion_following_foreign_capability_does_not_downgrade_unrelated_item() -> None:
+    """Pronominal 'This feature is not part of the current scope' stays bound to preceding foreign PDF export."""
+    from app.services.evidence_verifier import _is_scope_exclusion_applicable_to_text
+
+    passage = "PDF export might be useful. This feature is not part of the current scope."
+    assert (
+        _is_scope_exclusion_applicable_to_text(
+            "Spreadsheet Export",
+            "Generate spreadsheet export",
+            [passage],
+        )
+        is False
+    )
+
+    request = f"Users must be able to run Spreadsheet Export. {passage}"
+    result = verify_requirements(
+        request,
+        [
+            ExtractedRequirementCandidate(
+                id="req-sheet-pronoun",
+                title="Spreadsheet Export",
+                description="Generate spreadsheet export.",
+                proposed_status=RequirementStatus.CONFIRMED,
+                evidence_quotes=["Users must be able to run Spreadsheet Export.", passage],
+            ),
+            ExtractedRequirementCandidate(
+                id="req-ga-future",
+                title="Google Analytics (Future Phase)",
+                description="We may consider Google Analytics in a future phase.",
+                proposed_status=RequirementStatus.CONFIRMED,
+                evidence_quote=passage,
+            ),
+        ],
+    )
+    by_id = {item.id: item for item in result.requirements}
+    assert by_id["req-sheet-pronoun"].status == RequirementStatus.CONFIRMED
+    assert by_id["req-ga-future"].status == RequirementStatus.UNCLEAR

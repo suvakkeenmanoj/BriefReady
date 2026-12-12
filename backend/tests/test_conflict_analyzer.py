@@ -20,7 +20,13 @@ from app.schemas.brief import (
     ExtractedConflictCandidate,
     ExtractedConflictEvidenceCandidate,
 )
-from app.services.conflict_analyzer import analyze_conflicts
+from app.services.conflict_analyzer import (
+    _assess_timeline_intervals,
+    _has_disjoint_candidate_budgets,
+    _is_mutually_exclusive_possible_conflict,
+    _verify_candidate_conflict_passages,
+    analyze_conflicts,
+)
 
 
 def test_direct_adjacent_contradiction_downgrades_confirmed_and_creates_question_target() -> None:
@@ -99,7 +105,7 @@ def test_distant_long_request_contradictions_detected_across_paragraphs() -> Non
         "Separately, finance confirmed the store does not require online payments, "
         "though checkout should accept UPI for instant confirmations. "
         "Finance also noted the allocated budget for this website build is ₹2,00,000 "
-        "and launch must finish within 2 weeks, while legal sign-off needs launch within 3 months."
+        "and launch must finish within 2 weeks, while legal sign-off requires the launch to happen no earlier than 3 months."
     )
     requirements = [
         RequirementItem(
@@ -309,37 +315,85 @@ def test_unverifiable_conflict_quotes_rejected_and_two_source_repeated_phrases_d
     # Candidate itself was ignored (no c-fake ID present)
     assert all(c.conflict_id != "c-fake" for c in rejected_outcome.conflicts)
 
+    direct_warnings: list[str] = []
+    repeated_passages = [
+        ExtractedConflictEvidenceCandidate(
+            source_id=EvidenceSourceId.ORIGINAL_REQUEST.value,
+            quote="no online payments",
+        ),
+        ExtractedConflictEvidenceCandidate(
+            source_id=EvidenceSourceId.ORIGINAL_REQUEST.value,
+            quote="no online payments",
+        ),
+        ExtractedConflictEvidenceCandidate(
+            source_id=EvidenceSourceId.LATEST_CLARIFICATION_RESPONSE.value,
+            quote="no online payments",
+        ),
+    ]
+    direct_verified = _verify_candidate_conflict_passages(
+        sources,
+        repeated_passages,
+        "Direct Repeated Span Check",
+        direct_warnings,
+    )
+    assert len(direct_verified) == 3
+    direct_spans = [(ev.source_id.value, ev.start_offset, ev.end_offset) for ev in direct_verified]
+    assert len(set(direct_spans)) == 3
+    assert direct_spans[0][1] < direct_spans[1][1]
+    assert direct_spans[2][0] == EvidenceSourceId.LATEST_CLARIFICATION_RESPONSE.value
+
+    repeated_without_opposition = [
+        ExtractedConflictCandidate(
+            id="c-repeat-only",
+            title="Repeated Identical Phrases Without Opposition",
+            proposed_relationship=ConflictRelationship.CONTRADICTION,
+            explanation="Three identical mentions without an opposing rule.",
+            evidence_passages=repeated_passages,
+        )
+    ]
+    isolated_no_opposition_sources = {
+        EvidenceSourceId.ORIGINAL_REQUEST.value: (
+            "Section 1: Standard policy says no online payments. "
+            "Section 2: Checkout still says no online payments."
+        ),
+        EvidenceSourceId.LATEST_CLARIFICATION_RESPONSE.value: (
+            "Client confirmed: no online payments after all."
+        ),
+    }
+    unopposed_outcome = analyze_conflicts(
+        isolated_no_opposition_sources,
+        [],
+        candidate_conflicts=repeated_without_opposition,
+    )
+    assert unopposed_outcome.conflicts == []
+    assert any("fewer than two distinct statements" in w for w in unopposed_outcome.warnings)
+
     repeated = [
         ExtractedConflictCandidate(
             id="c-multi-src",
             title="Repeated Phrase Across Two Sources",
             proposed_relationship=ConflictRelationship.CONTRADICTION,
-            explanation="Conflicting 'no online payments' vs clarification statement.",
+            explanation="Conflicting 'no online payments' across sources vs UPI allowance.",
             evidence_passages=[
+                *repeated_passages,
                 ExtractedConflictEvidenceCandidate(
                     source_id=EvidenceSourceId.ORIGINAL_REQUEST.value,
-                    quote="no online payments",
-                ),
-                ExtractedConflictEvidenceCandidate(
-                    source_id=EvidenceSourceId.ORIGINAL_REQUEST.value,
-                    quote="no online payments",
-                ),
-                ExtractedConflictEvidenceCandidate(
-                    source_id=EvidenceSourceId.LATEST_CLARIFICATION_RESPONSE.value,
-                    quote="no online payments",
+                    quote="accept UPI",
                 ),
             ],
         )
     ]
     multi_outcome = analyze_conflicts(sources, [], candidate_conflicts=repeated)
     c_multi = next(c for c in multi_outcome.conflicts if c.conflict_id == "c-multi-src")
-    assert len(c_multi.evidence_items) == 3
+    assert len(c_multi.evidence_items) == 4
     spans = [(ev.source_id.value, ev.start_offset, ev.end_offset) for ev in c_multi.evidence_items]
-    assert len(set(spans)) == 3
+    assert len(set(spans)) == 4
     assert spans[0][0] == EvidenceSourceId.ORIGINAL_REQUEST.value
     assert spans[1][0] == EvidenceSourceId.ORIGINAL_REQUEST.value
     assert spans[0][1] < spans[1][1]
     assert spans[2][0] == EvidenceSourceId.LATEST_CLARIFICATION_RESPONSE.value
+    assert spans[3][0] == EvidenceSourceId.ORIGINAL_REQUEST.value
+    assert c_multi.evidence_items[3].quote == "accept UPI"
     for ev in c_multi.evidence_items:
         assert sources[ev.source_id.value][ev.start_offset : ev.end_offset] == ev.quote
 
@@ -438,3 +492,791 @@ def test_missing_requirements_never_conflicts_and_response_validator_enforces_pa
             ],
             project_brief=brief,
         )
+
+
+def test_candidate_contradiction_rejected_without_opposing_evidence_and_protects_confirmed_scope() -> None:
+    """Major #7: Unopposed duplicates, same-side negations, and plain features never emit false contradictions."""
+    text = (
+        "Checkout supports no online payments. Later note: no online payments. "
+        "Admin also confirmed online payments are not allowed. "
+        "Users need dark mode in settings. Users can export PDF invoices. "
+        "Admin dashboard only manages inventory. Customers view past orders."
+    )
+    reqs = [
+        RequirementItem(
+            id="req-no-online",
+            title="Offline Payments Only",
+            description="No online payments.",
+            status=RequirementStatus.CONFIRMED,
+            evidence_quote="no online payments",
+            evidence_status=EvidenceStatus.VERIFIED,
+            evidence_items=[
+                EvidenceItem(
+                    source_id=EvidenceSourceId.ORIGINAL_REQUEST,
+                    quote="no online payments",
+                    start_offset=text.index("no online payments"),
+                    end_offset=text.index("no online payments") + len("no online payments"),
+                    verification_status=EvidenceStatus.VERIFIED,
+                )
+            ],
+        ),
+        RequirementItem(
+            id="req-admin-inv",
+            title="Admin Inventory Scope",
+            description="Admin dashboard only manages inventory.",
+            status=RequirementStatus.CONFIRMED,
+            evidence_quote="Admin dashboard only manages inventory.",
+            evidence_status=EvidenceStatus.VERIFIED,
+            evidence_items=[
+                EvidenceItem(
+                    source_id=EvidenceSourceId.ORIGINAL_REQUEST,
+                    quote="Admin dashboard only manages inventory.",
+                    start_offset=text.index("Admin dashboard only manages inventory."),
+                    end_offset=text.index("Admin dashboard only manages inventory.")
+                    + len("Admin dashboard only manages inventory."),
+                    verification_status=EvidenceStatus.VERIFIED,
+                )
+            ],
+        ),
+    ]
+    candidates = [
+        ExtractedConflictCandidate(
+            id="c-dup-punct",
+            title="Punctuation Variant Duplicate",
+            involved_requirement_ids=["req-no-online"],
+            proposed_relationship=ConflictRelationship.CONTRADICTION,
+            explanation="Repeated no online payments.",
+            evidence_passages=[
+                ExtractedConflictEvidenceCandidate(quote="no online payments"),
+                ExtractedConflictEvidenceCandidate(quote="no online payments."),
+            ],
+        ),
+        ExtractedConflictCandidate(
+            id="c-same-side-neg",
+            title="Same-Side Double Negation",
+            involved_requirement_ids=["req-no-online"],
+            proposed_relationship=ConflictRelationship.CONTRADICTION,
+            explanation="Both say online payments are excluded.",
+            evidence_passages=[
+                ExtractedConflictEvidenceCandidate(quote="no online payments"),
+                ExtractedConflictEvidenceCandidate(quote="online payments are not allowed"),
+            ],
+        ),
+        ExtractedConflictCandidate(
+            id="c-additive",
+            title="Additive Features Misclassified",
+            proposed_relationship=ConflictRelationship.CONTRADICTION,
+            explanation="Dark mode vs PDF export.",
+            evidence_passages=[
+                ExtractedConflictEvidenceCandidate(quote="Users need dark mode in settings."),
+                ExtractedConflictEvidenceCandidate(quote="Users can export PDF invoices."),
+            ],
+        ),
+        ExtractedConflictCandidate(
+            id="c-non-excl-only",
+            title="Non-Exclusive Possible Conflict",
+            involved_requirement_ids=["req-admin-inv"],
+            proposed_relationship=ConflictRelationship.POSSIBLE_CONFLICT,
+            explanation="Separate admin and customer roles.",
+            evidence_passages=[
+                ExtractedConflictEvidenceCandidate(quote="Admin dashboard only manages inventory."),
+                ExtractedConflictEvidenceCandidate(quote="Customers view past orders."),
+            ],
+        ),
+    ]
+
+    outcome = analyze_conflicts({EvidenceSourceId.ORIGINAL_REQUEST.value: text}, reqs, candidates)
+    assert all(c.relationship != ConflictRelationship.CONTRADICTION for c in outcome.conflicts)
+    assert [c.conflict_id for c in outcome.conflicts] == ["c-non-excl-only"]
+    assert outcome.conflicts[0].resolution_status == ConflictResolutionStatus.NEEDS_REVIEW
+    by_id = {r.id: r for r in outcome.requirements}
+    assert by_id["req-no-online"].status == RequirementStatus.CONFIRMED
+    assert by_id["req-admin-inv"].status == RequirementStatus.CONFIRMED
+
+
+def test_possible_conflict_upgraded_by_stronger_deterministic_contradiction_with_single_question() -> None:
+    """Major #8: Weak Gemini POSSIBLE_CONFLICT never suppresses deterministic CONTRADICTION on same spans."""
+    text = "Project launch in 2 weeks. Project completion in 8 weeks."
+    reqs = [
+        RequirementItem(
+            id="req-2w",
+            title="2-Week Launch",
+            description="Launch in 2 weeks.",
+            status=RequirementStatus.CONFIRMED,
+            evidence_quote="Project launch in 2 weeks.",
+            evidence_status=EvidenceStatus.VERIFIED,
+            evidence_items=[
+                EvidenceItem(
+                    source_id=EvidenceSourceId.ORIGINAL_REQUEST,
+                    quote="Project launch in 2 weeks.",
+                    start_offset=text.index("Project launch in 2 weeks."),
+                    end_offset=text.index("Project launch in 2 weeks.") + len("Project launch in 2 weeks."),
+                    verification_status=EvidenceStatus.VERIFIED,
+                )
+            ],
+        ),
+        RequirementItem(
+            id="req-8w",
+            title="8-Week Completion",
+            description="Completion in 8 weeks.",
+            status=RequirementStatus.CONFIRMED,
+            evidence_quote="Project completion in 8 weeks.",
+            evidence_status=EvidenceStatus.VERIFIED,
+            evidence_items=[
+                EvidenceItem(
+                    source_id=EvidenceSourceId.ORIGINAL_REQUEST,
+                    quote="Project completion in 8 weeks.",
+                    start_offset=text.index("Project completion in 8 weeks."),
+                    end_offset=text.index("Project completion in 8 weeks.") + len("Project completion in 8 weeks."),
+                    verification_status=EvidenceStatus.VERIFIED,
+                )
+            ],
+        ),
+    ]
+    weak_candidate = [
+        ExtractedConflictCandidate(
+            id="cand-weak-timeline",
+            title="Possible Timeline Difference",
+            involved_requirement_ids=["req-2w", "req-8w"],
+            proposed_relationship=ConflictRelationship.POSSIBLE_CONFLICT,
+            explanation="Launch vs completion may overlap.",
+            evidence_passages=[
+                ExtractedConflictEvidenceCandidate(quote="Project launch in 2 weeks."),
+                ExtractedConflictEvidenceCandidate(quote="Project completion in 8 weeks."),
+            ],
+            clarification_question="Could 2 weeks and 8 weeks refer to different milestones?",
+        )
+    ]
+
+    outcome = analyze_conflicts(
+        {EvidenceSourceId.ORIGINAL_REQUEST.value: text},
+        reqs,
+        candidate_conflicts=weak_candidate,
+        category_by_id={"req-2w": "timeline_constraints", "req-8w": "timeline_constraints"},
+    )
+    assert len(outcome.conflicts) == 1
+    upgraded = outcome.conflicts[0]
+    assert upgraded.conflict_id != "cand-weak-timeline"
+    assert upgraded.relationship == ConflictRelationship.CONTRADICTION
+    assert upgraded.resolution_status == ConflictResolutionStatus.UNRESOLVED
+    assert set(upgraded.involved_requirement_ids) == {"req-2w", "req-8w"}
+    assert len(outcome.conflict_target_by_id) == 1
+    by_id = {r.id: r for r in outcome.requirements}
+    assert by_id["req-2w"].status == RequirementStatus.UNCLEAR
+    assert by_id["req-8w"].status == RequirementStatus.UNCLEAR
+
+
+def test_compatible_timeline_upper_bounds_do_not_contradict_while_incompatible_bounds_do() -> None:
+    """Decision 1 + Major #9 + Minor 673: Separated interval incompatibility, significance, and overflow safety."""
+    # Direct separation verification between incompatibility and material significance
+    narrow_eval = _assess_timeline_intervals((0.0, 10.0), (12.0, float("inf")))
+    assert narrow_eval.is_incompatible is True
+    assert narrow_eval.is_materially_significant is False
+    assert narrow_eval.gap_days == 2.0
+    assert narrow_eval.relationship == ConflictRelationship.POSSIBLE_CONFLICT
+    assert narrow_eval.resolution_status == ConflictResolutionStatus.NEEDS_REVIEW
+
+    major_eval = _assess_timeline_intervals((0.0, 14.0), (90.0, float("inf")))
+    assert major_eval.is_incompatible is True
+    assert major_eval.is_materially_significant is True
+    assert major_eval.relationship == ConflictRelationship.CONTRADICTION
+    assert major_eval.resolution_status == ConflictResolutionStatus.UNRESOLVED
+
+    compat_eval = _assess_timeline_intervals((0.0, 14.0), (0.0, 42.0))
+    assert compat_eval.is_incompatible is False
+    assert compat_eval.is_materially_significant is False
+    assert compat_eval.relationship is None
+
+    # Compatible timeline intervals must NOT produce conflicts
+    for compat_text in [
+        "Project launch within 2 weeks. Legal sign-off launch within 6 weeks.",
+        "Project launch at least 2 weeks out. Project launch within 6 weeks.",
+        "After 5 years of spreadsheets, launch the web portal within 4 weeks.",
+    ]:
+        compat_outcome = analyze_conflicts({EvidenceSourceId.ORIGINAL_REQUEST.value: compat_text}, [])
+        assert compat_outcome.conflicts == []
+
+    # Narrowly disjoint bounds ("within 10 days" vs "no earlier than 12 days") must NOT be treated as compatible
+    narrow_text = "Complete project launch within 10 days. Complete project launch no earlier than 12 days."
+    narrow_reqs = [
+        RequirementItem(
+            id="req-10d",
+            title="10-Day Upper Bound",
+            description="Complete within 10 days.",
+            status=RequirementStatus.CONFIRMED,
+            evidence_quote="Complete project launch within 10 days.",
+            evidence_status=EvidenceStatus.VERIFIED,
+            evidence_items=[
+                EvidenceItem(
+                    source_id=EvidenceSourceId.ORIGINAL_REQUEST,
+                    quote="Complete project launch within 10 days.",
+                    start_offset=narrow_text.index("Complete project launch within 10 days."),
+                    end_offset=narrow_text.index("Complete project launch within 10 days.")
+                    + len("Complete project launch within 10 days."),
+                    verification_status=EvidenceStatus.VERIFIED,
+                )
+            ],
+        ),
+        RequirementItem(
+            id="req-12d",
+            title="12-Day Lower Bound",
+            description="Complete no earlier than 12 days.",
+            status=RequirementStatus.CONFIRMED,
+            evidence_quote="Complete project launch no earlier than 12 days.",
+            evidence_status=EvidenceStatus.VERIFIED,
+            evidence_items=[
+                EvidenceItem(
+                    source_id=EvidenceSourceId.ORIGINAL_REQUEST,
+                    quote="Complete project launch no earlier than 12 days.",
+                    start_offset=narrow_text.index("Complete project launch no earlier than 12 days."),
+                    end_offset=narrow_text.index("Complete project launch no earlier than 12 days.")
+                    + len("Complete project launch no earlier than 12 days."),
+                    verification_status=EvidenceStatus.VERIFIED,
+                )
+            ],
+        ),
+    ]
+    narrow_outcome = analyze_conflicts(
+        {EvidenceSourceId.ORIGINAL_REQUEST.value: narrow_text},
+        narrow_reqs,
+        category_by_id={"req-10d": "timeline_constraints", "req-12d": "timeline_constraints"},
+    )
+    assert len(narrow_outcome.conflicts) == 1
+    assert narrow_outcome.conflicts[0].relationship == ConflictRelationship.POSSIBLE_CONFLICT
+    assert narrow_outcome.conflicts[0].resolution_status == ConflictResolutionStatus.NEEDS_REVIEW
+    assert "disjoint" in narrow_outcome.conflicts[0].explanation.lower()
+    narrow_by_id = {r.id: r for r in narrow_outcome.requirements}
+    assert narrow_by_id["req-10d"].status == RequirementStatus.UNCLEAR
+    assert narrow_by_id["req-12d"].status == RequirementStatus.UNCLEAR
+
+    # Genuinely incompatible major timeline bounds emit CONTRADICTION (UNRESOLVED)
+    for incompatible_text in [
+        "Project launch within 2 weeks. Legal sign-off requires launch no earlier than 3 months.",
+        "Project launch within 2 weeks. Project completion requires a minimum of 3 months.",
+        "Project launch within 2 weeks. Project release is not before 3 months.",
+        "Project launch within 2 weeks. Project release at least 6 weeks out.",
+        "Project launch in 2 weeks. Project completion in 8 weeks.",
+    ]:
+        incompat_outcome = analyze_conflicts({EvidenceSourceId.ORIGINAL_REQUEST.value: incompatible_text}, [])
+        assert any(c.relationship == ConflictRelationship.CONTRADICTION for c in incompat_outcome.conflicts)
+
+    # Minor 673: overflow/huge integer duration strings never crash with OverflowError or int_max_str_digits ValueError
+    huge_float_text = f"Project launch in {'1' + ('0' * 309)} days. Build booking portal."
+    huge_digits_text = f"Project launch in {'9' * 4500} days. Build booking portal."
+    assert analyze_conflicts({EvidenceSourceId.ORIGINAL_REQUEST.value: huge_float_text}, []).conflicts == []
+    assert analyze_conflicts({EvidenceSourceId.ORIGINAL_REQUEST.value: huge_digits_text}, []).conflicts == []
+
+
+def test_deterministic_conflict_preserves_selected_clause_offsets_after_skipped_phase2_match() -> None:
+    """Major #10: Skipped Phase 2 occurrence must never hijack later selected clause offsets."""
+    text = "Phase 2 will Offer nationwide shipping. No shipping in MVP. Offer nationwide shipping."
+    outcome = analyze_conflicts({EvidenceSourceId.ORIGINAL_REQUEST.value: text}, [])
+    assert len(outcome.conflicts) == 1
+    ship_conflict = outcome.conflicts[0]
+    expected_start = text.rindex("Offer nationwide shipping")
+    matched_inclusion = next(ev for ev in ship_conflict.evidence_items if ev.quote == "Offer nationwide shipping")
+    assert matched_inclusion.start_offset == expected_start
+    assert matched_inclusion.end_offset == expected_start + len("Offer nationwide shipping")
+    assert text[matched_inclusion.start_offset : matched_inclusion.end_offset] == matched_inclusion.quote
+
+
+def test_free_shipping_and_handling_surcharge_emit_conditional_overlap_not_contradiction() -> None:
+    """Major #11: Appliance handling charges never falsely trigger base shipping contradictions."""
+    text = "Shipping is free for all orders. Large appliances have an additional ₹100 handling charge."
+    reqs = [
+        RequirementItem(
+            id="req-free",
+            title="Universal Free Shipping",
+            description="Free shipping on all orders.",
+            status=RequirementStatus.CONFIRMED,
+            evidence_quote="Shipping is free for all orders.",
+            evidence_status=EvidenceStatus.VERIFIED,
+            evidence_items=[
+                EvidenceItem(
+                    source_id=EvidenceSourceId.ORIGINAL_REQUEST,
+                    quote="Shipping is free for all orders.",
+                    start_offset=0,
+                    end_offset=len("Shipping is free for all orders."),
+                    verification_status=EvidenceStatus.VERIFIED,
+                )
+            ],
+        ),
+        RequirementItem(
+            id="req-app",
+            title="Appliance Handling Surcharge",
+            description="Additional ₹100 handling charge for large appliances.",
+            status=RequirementStatus.CONFIRMED,
+            evidence_quote="Large appliances have an additional ₹100 handling charge.",
+            evidence_status=EvidenceStatus.VERIFIED,
+            evidence_items=[
+                EvidenceItem(
+                    source_id=EvidenceSourceId.ORIGINAL_REQUEST,
+                    quote="Large appliances have an additional ₹100 handling charge.",
+                    start_offset=text.index("Large appliances"),
+                    end_offset=len(text),
+                    verification_status=EvidenceStatus.VERIFIED,
+                )
+            ],
+        ),
+    ]
+
+    # Deterministic detection path (u + h)
+    det_outcome = analyze_conflicts({EvidenceSourceId.ORIGINAL_REQUEST.value: text}, reqs)
+    assert len(det_outcome.conflicts) == 1
+    assert det_outcome.conflicts[0].relationship == ConflictRelationship.CONDITIONAL_OVERLAP
+    assert det_outcome.conflicts[0].resolution_status == ConflictResolutionStatus.NEEDS_REVIEW
+    det_by_id = {r.id: r for r in det_outcome.requirements}
+    assert det_by_id["req-free"].status == RequirementStatus.CONFIRMED
+    assert det_by_id["req-app"].status == RequirementStatus.CONFIRMED
+
+    # Gemini candidate misclassified as CONTRADICTION path
+    gemini_cand = [
+        ExtractedConflictCandidate(
+            id="cand-ship-handling",
+            title="Free Shipping vs Appliance Handling",
+            involved_requirement_ids=["req-free", "req-app"],
+            proposed_relationship=ConflictRelationship.CONTRADICTION,
+            explanation="Free shipping conflicts with ₹100 appliance handling charge.",
+            evidence_passages=[
+                ExtractedConflictEvidenceCandidate(quote="Shipping is free for all orders."),
+                ExtractedConflictEvidenceCandidate(quote="Large appliances have an additional ₹100 handling charge."),
+            ],
+        )
+    ]
+    cand_outcome = analyze_conflicts(
+        {EvidenceSourceId.ORIGINAL_REQUEST.value: text},
+        reqs,
+        candidate_conflicts=gemini_cand,
+    )
+    assert len(cand_outcome.conflicts) == 1
+    assert cand_outcome.conflicts[0].relationship == ConflictRelationship.CONDITIONAL_OVERLAP
+    assert cand_outcome.conflicts[0].resolution_status == ConflictResolutionStatus.NEEDS_REVIEW
+    cand_by_id = {r.id: r for r in cand_outcome.requirements}
+    assert cand_by_id["req-free"].status == RequirementStatus.CONFIRMED
+    assert cand_by_id["req-app"].status == RequirementStatus.CONFIRMED
+
+    # Coexisting u + b + h (ANTIGRAVITY.md:177-185)
+    coexist_text = (
+        "Shipping is free for all orders. "
+        "Shipping costs ₹50 for orders below ₹2,000. "
+        "Large appliances have an additional ₹100 handling charge."
+    )
+    coexist_outcome = analyze_conflicts({EvidenceSourceId.ORIGINAL_REQUEST.value: coexist_text}, [])
+    rels = {c.relationship for c in coexist_outcome.conflicts}
+    assert rels == {ConflictRelationship.CONTRADICTION, ConflictRelationship.CONDITIONAL_OVERLAP}
+    contradiction = next(c for c in coexist_outcome.conflicts if c.relationship == ConflictRelationship.CONTRADICTION)
+    contradiction_quotes = " ".join(ev.quote for ev in contradiction.evidence_items)
+    assert "₹50" in contradiction_quotes
+    assert "handling charge" not in contradiction_quotes.lower()
+
+    # Explicitly clarified stacking produces no spurious handling conflict on deterministic or candidate paths
+    stacked_text = (
+        "Shipping is free for all orders. "
+        "Large appliances have an additional ₹100 handling charge in addition to free shipping."
+    )
+    assert analyze_conflicts({EvidenceSourceId.ORIGINAL_REQUEST.value: stacked_text}, []).conflicts == []
+    stacked_cand = [
+        ExtractedConflictCandidate(
+            id="cand-stacked",
+            title="Stacked Handling Rule",
+            proposed_relationship=ConflictRelationship.CONTRADICTION,
+            explanation="Free shipping vs stacked handling.",
+            evidence_passages=[
+                ExtractedConflictEvidenceCandidate(quote="Shipping is free for all orders."),
+                ExtractedConflictEvidenceCandidate(
+                    quote="Large appliances have an additional ₹100 handling charge in addition to free shipping."
+                ),
+            ],
+        )
+    ]
+    assert (
+        analyze_conflicts({EvidenceSourceId.ORIGINAL_REQUEST.value: stacked_text}, [], candidate_conflicts=stacked_cand).conflicts
+        == []
+    )
+
+
+def test_conflict_attribution_completes_missing_side_and_ignores_unrelated_model_requirement_ids() -> None:
+    """Major #12 + Security Finding 1: Evidence determines attribution; unrelated LLM IDs never downgrade scope."""
+    text = "Checkout accepts no online payments. Checkout must accept UPI. Include dark mode in settings."
+    reqs = [
+        RequirementItem(
+            id="req-no-pay",
+            title="No Online Payments",
+            description="No online payments.",
+            status=RequirementStatus.CONFIRMED,
+            evidence_quote="no online payments",
+            evidence_status=EvidenceStatus.VERIFIED,
+            evidence_items=[
+                EvidenceItem(
+                    source_id=EvidenceSourceId.ORIGINAL_REQUEST,
+                    quote="no online payments",
+                    start_offset=text.index("no online payments"),
+                    end_offset=text.index("no online payments") + len("no online payments"),
+                    verification_status=EvidenceStatus.VERIFIED,
+                )
+            ],
+        ),
+        RequirementItem(
+            id="req-upi",
+            title="UPI Payment Support",
+            description="Accept UPI.",
+            status=RequirementStatus.CONFIRMED,
+            evidence_quote="accept UPI",
+            evidence_status=EvidenceStatus.VERIFIED,
+            evidence_items=[
+                EvidenceItem(
+                    source_id=EvidenceSourceId.ORIGINAL_REQUEST,
+                    quote="accept UPI",
+                    start_offset=text.index("accept UPI"),
+                    end_offset=text.index("accept UPI") + len("accept UPI"),
+                    verification_status=EvidenceStatus.VERIFIED,
+                )
+            ],
+        ),
+        RequirementItem(
+            id="req-dark-mode",
+            title="Dark Mode UI",
+            description="Include dark mode.",
+            status=RequirementStatus.CONFIRMED,
+            evidence_quote="Include dark mode in settings.",
+            evidence_status=EvidenceStatus.VERIFIED,
+            evidence_items=[
+                EvidenceItem(
+                    source_id=EvidenceSourceId.ORIGINAL_REQUEST,
+                    quote="Include dark mode in settings.",
+                    start_offset=text.index("Include dark mode in settings."),
+                    end_offset=text.index("Include dark mode in settings.") + len("Include dark mode in settings."),
+                    verification_status=EvidenceStatus.VERIFIED,
+                )
+            ],
+        ),
+    ]
+    candidate = [
+        ExtractedConflictCandidate(
+            id="c-attr",
+            title="Payment Contradiction",
+            involved_requirement_ids=["req-no-pay", "req-dark-mode"],  # omits req-upi, adds unrelated req-dark-mode!
+            proposed_relationship=ConflictRelationship.CONTRADICTION,
+            explanation="Payment rules conflict.",
+            evidence_passages=[
+                ExtractedConflictEvidenceCandidate(quote="Checkout accepts no online payments."),
+                ExtractedConflictEvidenceCandidate(quote="Checkout must accept UPI."),
+            ],
+        )
+    ]
+
+    outcome = analyze_conflicts({EvidenceSourceId.ORIGINAL_REQUEST.value: text}, reqs, candidate_conflicts=candidate)
+    assert len(outcome.conflicts) == 1
+    assert set(outcome.conflicts[0].involved_requirement_ids) == {"req-no-pay", "req-upi"}
+    assert "req-dark-mode" not in outcome.conflicts[0].involved_requirement_ids
+    assert any("Ignored unverified requirement association 'req-dark-mode'" in w for w in outcome.warnings)
+    by_id = {r.id: r for r in outcome.requirements}
+    assert by_id["req-no-pay"].status == RequirementStatus.UNCLEAR
+    assert by_id["req-upi"].status == RequirementStatus.UNCLEAR
+    assert by_id["req-dark-mode"].status == RequirementStatus.CONFIRMED
+
+
+def test_inclusive_threshold_overlap_reviewed_budget_all_pairs_and_invalid_source_key_rejected() -> None:
+    """Minors 485, 911-912, 401: Inclusive threshold boundaries, order-independent budget pairs, and source key checks."""
+    # Minor 485: at least $200 vs <= $200 shares boundary $200 (not cleanly disjoint -> CONDITIONAL_OVERLAP)
+    inclusive_text = "Shipping is free for orders at least $200. Shipping costs $15 for orders <= $200."
+    inclusive_outcome = analyze_conflicts({EvidenceSourceId.ORIGINAL_REQUEST.value: inclusive_text}, [])
+    assert len(inclusive_outcome.conflicts) == 1
+    assert inclusive_outcome.conflicts[0].relationship == ConflictRelationship.CONDITIONAL_OVERLAP
+
+    # Strictly partitioned $200 threshold remains cleanly disjoint (0 conflicts)
+    strict_text = "Shipping is free for orders at least $200. Shipping costs $15 for orders below $200."
+    assert analyze_conflicts({EvidenceSourceId.ORIGINAL_REQUEST.value: strict_text}, []).conflicts == []
+
+    # Minor 911-912: "$10,000 cap" [0, 10000] stays compatible with $3,000 and $6,000, while pair (1, 2) detects $3k vs $6k
+    budget_text = "Total budget cap is $10,000. Target MVP budget is $3,000. Alternate budget is $6,000."
+    budget_outcome = analyze_conflicts({EvidenceSourceId.ORIGINAL_REQUEST.value: budget_text}, [])
+    assert len(budget_outcome.conflicts) == 1
+    budget_conflict = budget_outcome.conflicts[0]
+    assert budget_conflict.relationship == ConflictRelationship.CONTRADICTION
+    budget_quotes = [ev.quote for ev in budget_conflict.evidence_items]
+    assert any("$3,000" in q for q in budget_quotes)
+    assert any("$6,000" in q for q in budget_quotes)
+    assert all("$10,000" not in q for q in budget_quotes)
+
+    # Minor 401: Unsupported source key fails explicitly upfront
+    with pytest.raises(ValueError, match="Unsupported evidence source key"):
+        analyze_conflicts({"unknown_source": "Some request text."}, [])
+
+
+def _req_with_span(
+    req_id: str,
+    title: str,
+    text: str,
+    quote: str,
+    category: str = "budget",
+) -> RequirementItem:
+    start = text.index(quote)
+    return RequirementItem(
+        id=req_id,
+        title=title,
+        description=quote,
+        status=RequirementStatus.CONFIRMED,
+        evidence_quote=quote,
+        evidence_status=EvidenceStatus.VERIFIED,
+        evidence_items=[
+            EvidenceItem(
+                source_id=EvidenceSourceId.ORIGINAL_REQUEST,
+                quote=quote,
+                start_offset=start,
+                end_offset=start + len(quote),
+                verification_status=EvidenceStatus.VERIFIED,
+            )
+        ],
+    )
+
+
+def test_compatible_budget_constraints_with_only_never_exclusively_produce_no_conflict_or_downgrade() -> None:
+    """Compatible overlapping budgets with only/never/exclusively never trigger conflicts or CONFIRMED downgrades."""
+    scenarios = [
+        (
+            "Total budget cap is $10,000. Phase 1 budget is $8,000 only.",
+            "Total budget cap is $10,000.",
+            "Phase 1 budget is $8,000 only.",
+        ),
+        (
+            "Never exceed $10,000 total budget. Phase 1 budget is $8,000 exclusively.",
+            "Never exceed $10,000 total budget.",
+            "Phase 1 budget is $8,000 exclusively.",
+        ),
+    ]
+    for text, q_cap, q_p1 in scenarios:
+        req_cap = _req_with_span("req-cap", "Total Budget Cap", text, q_cap)
+        req_p1 = _req_with_span("req-p1", "Phase 1 Budget", text, q_p1)
+        for proposed in (ConflictRelationship.CONTRADICTION, ConflictRelationship.POSSIBLE_CONFLICT):
+            candidate = ExtractedConflictCandidate(
+                id="c-compat-budget",
+                title="Budget Constraint Tension",
+                involved_requirement_ids=["req-cap", "req-p1"],
+                proposed_relationship=proposed,
+                explanation="Potential budget limit mismatch.",
+                evidence_quotes=[
+                    ExtractedConflictEvidenceCandidate(
+                        source_id=EvidenceSourceId.ORIGINAL_REQUEST,
+                        quote=q_cap,
+                    ),
+                    ExtractedConflictEvidenceCandidate(
+                        source_id=EvidenceSourceId.ORIGINAL_REQUEST,
+                        quote=q_p1,
+                    ),
+                ],
+                clarification_question="Does $8,000 fit under the $10,000 cap?",
+            )
+            outcome = analyze_conflicts(
+                {EvidenceSourceId.ORIGINAL_REQUEST.value: text},
+                [req_cap, req_p1],
+                candidate_conflicts=[candidate],
+                category_by_id={"req-cap": "budget", "req-p1": "budget"},
+            )
+            assert outcome.conflicts == []
+            assert {r.id: r.status for r in outcome.requirements} == {
+                "req-cap": RequirementStatus.CONFIRMED,
+                "req-p1": RequirementStatus.CONFIRMED,
+            }
+
+
+def test_mixed_compatible_and_incompatible_budget_constraints_keep_real_conflict() -> None:
+    """Compatible ($10k cap vs $8k Phase 1) pair must never suppress incompatible ($12k minimum) pair."""
+    q_cap = "Total budget cap: $10,000."
+    q_p1 = "Phase 1 budget: $8,000 only."
+    q_p2 = "Another phase budget: minimum $12,000."
+    text = f"{q_cap} {q_p1} {q_p2}"
+
+    req_cap = _req_with_span("req-cap", "Total Budget Cap", text, q_cap)
+    req_p1 = _req_with_span("req-p1", "Phase 1 Budget", text, q_p1)
+    req_p2 = _req_with_span("req-p2", "Another Phase Budget", text, q_p2)
+
+    # Case 1: Gemini submits a false candidate for the compatible pair, while the 3rd constraint clashes.
+    false_compat_cand = ExtractedConflictCandidate(
+        id="c-false-compat",
+        title="Cap vs Phase 1",
+        involved_requirement_ids=["req-cap", "req-p1"],
+        proposed_relationship=ConflictRelationship.POSSIBLE_CONFLICT,
+        explanation="Phase 1 mentions $8,000 only.",
+        evidence_quotes=[
+            ExtractedConflictEvidenceCandidate(source_id=EvidenceSourceId.ORIGINAL_REQUEST, quote=q_cap),
+            ExtractedConflictEvidenceCandidate(source_id=EvidenceSourceId.ORIGINAL_REQUEST, quote=q_p1),
+        ],
+    )
+    outcome_split = analyze_conflicts(
+        {EvidenceSourceId.ORIGINAL_REQUEST.value: text},
+        [req_cap, req_p1, req_p2],
+        candidate_conflicts=[false_compat_cand],
+        category_by_id={"req-cap": "budget", "req-p1": "budget", "req-p2": "budget"},
+    )
+    assert len(outcome_split.conflicts) == 1
+    c_real = outcome_split.conflicts[0]
+    assert c_real.relationship == ConflictRelationship.CONTRADICTION
+    assert c_real.resolution_status == ConflictResolutionStatus.UNRESOLVED
+    assert any("$12,000" in ev.quote for ev in c_real.evidence_items)
+    split_statuses = {r.id: r.status for r in outcome_split.requirements}
+    assert split_statuses["req-cap"] == RequirementStatus.UNCLEAR
+    assert split_statuses["req-p2"] == RequirementStatus.UNCLEAR
+    assert split_statuses["req-p1"] == RequirementStatus.CONFIRMED
+
+    # Case 2: Gemini bundles all three quotes (compatible pair + incompatible 3rd quote) in one candidate.
+    bundled_cand = ExtractedConflictCandidate(
+        id="c-bundled",
+        title="Combined Budget Constraints",
+        involved_requirement_ids=["req-cap", "req-p1", "req-p2"],
+        proposed_relationship=ConflictRelationship.POSSIBLE_CONFLICT,
+        explanation="Combined budget constraints exceed the $10,000 cap.",
+        evidence_quotes=[
+            ExtractedConflictEvidenceCandidate(source_id=EvidenceSourceId.ORIGINAL_REQUEST, quote=q_cap),
+            ExtractedConflictEvidenceCandidate(source_id=EvidenceSourceId.ORIGINAL_REQUEST, quote=q_p1),
+            ExtractedConflictEvidenceCandidate(source_id=EvidenceSourceId.ORIGINAL_REQUEST, quote=q_p2),
+        ],
+    )
+    outcome_bundled = analyze_conflicts(
+        {EvidenceSourceId.ORIGINAL_REQUEST.value: text},
+        [req_cap, req_p1, req_p2],
+        candidate_conflicts=[bundled_cand],
+        category_by_id={"req-cap": "budget", "req-p1": "budget", "req-p2": "budget"},
+    )
+    assert len(outcome_bundled.conflicts) >= 1
+    assert any(
+        c.relationship == ConflictRelationship.CONTRADICTION
+        and any("$12,000" in ev.quote for ev in c.evidence_items)
+        for c in outcome_bundled.conflicts
+    )
+
+    # Case 3: Compatible pair placed before Total budget cap still preserves real conflict against $12k.
+    reordered_text = f"{q_p1} {q_cap} {q_p2}"
+    r_p1 = _req_with_span("req-p1", "Phase 1 Budget", reordered_text, q_p1)
+    r_cap = _req_with_span("req-cap", "Total Budget Cap", reordered_text, q_cap)
+    r_p2 = _req_with_span("req-p2", "Another Phase Budget", reordered_text, q_p2)
+    outcome_reordered = analyze_conflicts(
+        {EvidenceSourceId.ORIGINAL_REQUEST.value: reordered_text},
+        [r_p1, r_cap, r_p2],
+        category_by_id={"req-p1": "budget", "req-cap": "budget", "req-p2": "budget"},
+    )
+    assert any(
+        c.relationship == ConflictRelationship.CONTRADICTION
+        and c.resolution_status == ConflictResolutionStatus.UNRESOLVED
+        and any("$12,000" in ev.quote for ev in c.evidence_items)
+        for c in outcome_reordered.conflicts
+    )
+    reordered_statuses = {r.id: r.status for r in outcome_reordered.requirements}
+    assert reordered_statuses["req-p2"] == RequirementStatus.UNCLEAR
+
+
+def test_is_mutually_exclusive_possible_conflict_false_for_compatible_budgets_with_cue_words() -> None:
+    """Direct guard: compatible budgets with cue words return False; mixed incompatible triplets stay True."""
+    compat_conflict = ConflictItem(
+        conflict_id="c-compat",
+        title="Compatible Budget Cue Words",
+        involved_requirement_ids=["req-cap", "req-p1"],
+        relationship=ConflictRelationship.POSSIBLE_CONFLICT,
+        explanation="Compatible budget bounds.",
+        evidence_items=[
+            EvidenceItem(
+                source_id=EvidenceSourceId.ORIGINAL_REQUEST,
+                quote="Total budget cap is $10,000.",
+                start_offset=0,
+                end_offset=28,
+            ),
+            EvidenceItem(
+                source_id=EvidenceSourceId.ORIGINAL_REQUEST,
+                quote="Phase 1 budget is $8,000 only.",
+                start_offset=29,
+                end_offset=59,
+            ),
+        ],
+        resolution_status=ConflictResolutionStatus.NEEDS_REVIEW,
+    )
+    never_excl_conflict = ConflictItem(
+        conflict_id="c-compat-never",
+        title="Compatible Never Exceed Bound",
+        involved_requirement_ids=["req-cap", "req-p1"],
+        relationship=ConflictRelationship.POSSIBLE_CONFLICT,
+        explanation="Compatible never-exceed bound.",
+        evidence_items=[
+            EvidenceItem(
+                source_id=EvidenceSourceId.ORIGINAL_REQUEST,
+                quote="Never exceed $10,000 total budget.",
+                start_offset=0,
+                end_offset=34,
+            ),
+            EvidenceItem(
+                source_id=EvidenceSourceId.ORIGINAL_REQUEST,
+                quote="Phase 1 budget is $8,000 exclusively.",
+                start_offset=35,
+                end_offset=72,
+            ),
+        ],
+        resolution_status=ConflictResolutionStatus.NEEDS_REVIEW,
+    )
+    mixed_incompatible_conflict = ConflictItem(
+        conflict_id="c-mixed-incompat",
+        title="Mixed Incompatible Third Budget",
+        involved_requirement_ids=["req-cap", "req-p1", "req-p2"],
+        relationship=ConflictRelationship.POSSIBLE_CONFLICT,
+        explanation="Third constraint breaches cap.",
+        evidence_items=[
+            EvidenceItem(
+                source_id=EvidenceSourceId.ORIGINAL_REQUEST,
+                quote="Total budget cap: $10,000.",
+                start_offset=0,
+                end_offset=26,
+            ),
+            EvidenceItem(
+                source_id=EvidenceSourceId.ORIGINAL_REQUEST,
+                quote="Phase 1 budget: $8,000 only.",
+                start_offset=27,
+                end_offset=55,
+            ),
+            EvidenceItem(
+                source_id=EvidenceSourceId.ORIGINAL_REQUEST,
+                quote="Another phase budget: minimum $12,000.",
+                start_offset=56,
+                end_offset=94,
+            ),
+        ],
+        resolution_status=ConflictResolutionStatus.NEEDS_REVIEW,
+    )
+
+    assert _is_mutually_exclusive_possible_conflict(compat_conflict) is False
+    assert _is_mutually_exclusive_possible_conflict(never_excl_conflict) is False
+    assert _is_mutually_exclusive_possible_conflict(mixed_incompatible_conflict) is True
+
+
+def test_has_disjoint_candidate_budgets_respects_currency_comparability() -> None:
+    """Different explicit currencies are marked non-comparable rather than falsely compatible."""
+    assert _has_disjoint_candidate_budgets(
+        ["Total budget cap is $10,000.", "Phase 1 budget is INR 8,000 only."]
+    ) == (False, False)
+    assert _has_disjoint_candidate_budgets(
+        ["Total budget cap is $10,000.", "Phase 1 budget is $8,000 only."]
+    ) == (True, False)
+    assert _has_disjoint_candidate_budgets(
+        [
+            "Total budget cap: $10,000.",
+            "Phase 1 budget: $8,000 only.",
+            "Another phase budget: minimum $12,000.",
+        ]
+    ) == (True, True)
+
+
+def test_incompatible_budget_positive_controls_still_detect_contradiction() -> None:
+    """Positive control: genuinely disjoint budget bounds still emit CONTRADICTION without Gemini candidates."""
+    text = "Maximum budget is $5,000. Minimum Phase 1 budget is $8,000."
+    req_max = _req_with_span("req-max", "Max Budget", text, "Maximum budget is $5,000.")
+    req_min = _req_with_span("req-min", "Min Phase 1 Budget", text, "Minimum Phase 1 budget is $8,000.")
+
+    outcome = analyze_conflicts(
+        {EvidenceSourceId.ORIGINAL_REQUEST.value: text},
+        [req_max, req_min],
+        category_by_id={"req-max": "budget", "req-min": "budget"},
+    )
+    assert len(outcome.conflicts) == 1
+    assert outcome.conflicts[0].relationship == ConflictRelationship.CONTRADICTION
+    assert outcome.conflicts[0].resolution_status == ConflictResolutionStatus.UNRESOLVED
+    assert {r.id: r.status for r in outcome.requirements} == {
+        "req-max": RequirementStatus.UNCLEAR,
+        "req-min": RequirementStatus.UNCLEAR,
+    }

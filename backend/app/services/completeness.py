@@ -126,7 +126,7 @@ _VAGUE_BUDGET_RE = re.compile(
 _INDECISION_OR_DEFERRAL_RE = re.compile(
     r"\b("
     r"flexible|negotiable|undecided|tbd|to\s+be\s+(?:decided|determined|confirmed|finalized)"
-    r"|not\s+(?:sure|decided|finalized|fixed)|not\s+(?:yet\s+)?(?:selected|chosen|picked)"
+    r"|not\s+(?:yet\s+)?(?:sure|decided|confirmed|finalized|fixed)|not\s+(?:yet\s+)?(?:selected|chosen|picked)"
     r"|haven'?t\s+(?:decided|selected|chosen|picked)|have\s+not\s+(?:decided|selected|chosen|picked|finalized)|has\s+not\s+been\s+decided"
     r"|no\s+idea|open\s+to|pending|later(?:\s+on)?|phase\s*2|future\s+phase|eventually"
     r"|down\s+the\s+line|maybe|might|could|asap|as\s+soon\s+as\s+possible|soon|no\s+rush"
@@ -157,10 +157,17 @@ _CONCRETE_PAYMENT_METHOD_RE = re.compile(
     re.IGNORECASE,
 )
 
+_RAILWAY_HOSTING_PATTERN = (
+    r"(?:railway\.app"
+    r"|railway\s+(?:hosting|cloud|platform|deployment|app\s+hosting)"
+    r"|(?:deploy(?:ed|ing)?|host(?:ed|ing)?|run(?:ning)?)\s+(?:on|to|with)\s+railway"
+    r"|(?:hosting(?:\s+provider)?|host|deployment(?:\s+platform)?|platform)\s*(?:is|:)\s*railway)"
+)
+
 _CONCRETE_HOSTING_RE = re.compile(
     r"\b("
     r"aws|amazon\s+web\s+services|gcp|google\s+cloud|azure|vercel|render|netlify|"
-    r"heroku|digitalocean|shopify|cloudflare(?:\s+(?:pages|workers))?|railway|fly\.io|"
+    rf"heroku|digitalocean|shopify|cloudflare(?:\s+(?:pages|workers))?|{_RAILWAY_HOSTING_PATTERN}|fly\.io|"
     r"firebase\s+hosting|deploy(?:ed)?\s+(?:on|to)\s+firebase|supabase|linode|hostinger|"
     r"on[- ]premise|self[- ]hosted|vps|cloud\s+hosting|dedicated\s+server|"
     r"internal\s+servers?|company\s+servers?|host(?:ed)?\s+on\s+[a-z0-9_-]+"
@@ -370,7 +377,7 @@ _DESIGN_UX_CONCRETE_RE = re.compile(
 )
 
 _HOSTING_REQ_RE = re.compile(
-    r"\b(hosting|dns|aws|amazon\s+web\s+services|gcp|google\s+cloud|azure|vercel|render|netlify|heroku|digitalocean|shopify|cloudflare(?:\s+(?:pages|workers))?|railway|fly\.io|firebase\s+hosting|supabase|linode|hostinger|self[- ]hosted|vps|on[- ]premise|cloud\s+hosting|deployment\s+environment|internal\s+servers?|company\s+servers?)\b",
+    rf"\b(hosting|dns|aws|amazon\s+web\s+services|gcp|google\s+cloud|azure|vercel|render|netlify|heroku|digitalocean|shopify|cloudflare(?:\s+(?:pages|workers))?|{_RAILWAY_HOSTING_PATTERN}|fly\.io|firebase\s+hosting|supabase|linode|hostinger|self[- ]hosted|vps|on[- ]premise|cloud\s+hosting|deployment\s+environment|internal\s+servers?|company\s+servers?)\b",
     re.IGNORECASE,
 )
 
@@ -967,6 +974,20 @@ def _design_ux_covered(
     return bool(_DESIGN_UX_CONCRETE_RE.search(original_request))
 
 
+def _is_domain_only_text(text: str) -> bool:
+    """Return True when `text` references domain ownership without hosting selection or hosting indecision."""
+    cleaned = _strip_comparative_references(text)
+    return bool(
+        _DOMAIN_HINT_RE.search(text)
+        and not (
+            _HOSTING_REQ_RE.search(cleaned)
+            or _CONCRETE_HOSTING_RE.search(cleaned)
+            or _HOSTING_INDECISION_RE.search(cleaned)
+            or "hosting provider" in text.casefold()
+        )
+    )
+
+
 def _hosting_covered(
     original_request: str,
     requirements: Sequence[RequirementItem],
@@ -977,8 +998,10 @@ def _hosting_covered(
         for item in requirements:
             if item.status == RequirementStatus.CONFIRMED:
                 continue
-            if category_by_id.get(item.id) == "infrastructure_hosting" or _HOSTING_REQ_RE.search(
-                _strip_comparative_references(_combined_req_text(item))
+            item_text = _combined_req_text(item)
+            cleaned_item = _strip_comparative_references(item_text)
+            if _HOSTING_REQ_RE.search(cleaned_item) or (
+                category_by_id.get(item.id) == "infrastructure_hosting" and not _is_domain_only_text(item_text)
             ):
                 return True
         return False
@@ -996,8 +1019,8 @@ def _hosting_covered(
                 return True
             continue
 
-        if category_by_id.get(item.id) == "infrastructure_hosting" or _HOSTING_REQ_RE.search(
-            cleaned_text
+        if _HOSTING_REQ_RE.search(cleaned_text) or (
+            category_by_id.get(item.id) == "infrastructure_hosting" and not _is_domain_only_text(text)
         ):
             return True
 
@@ -1095,7 +1118,10 @@ def _integrations_covered(
 
 
 _PAYMENT_DEFERRAL_CLAUSE_SPLIT_RE = re.compile(
-    r"(?:[.!?\n;,]+|\s+(?:,\s*)?(?:but|however|though|although|while|yet)\s+"
+    r"(?:[.!?\n;]+"
+    r"|(?:\s*,\s*|\s+)(?:but|however|though|although|while)\s+"
+    r"|,\s*yet\s+"
+    r"|,\s*(?=(?:(?:maybe|might|could)|(?:we|they|i)\s+(?:may|might|could))\s+(?:add|integrate|include|defer|enable|support|connect)\b)"
     r"|\s+\band\s+(?=(?:maybe|might|could|later|(?:we|they|i)\s+(?:may|might|could)|add|integrate|defer|phase\s*2)\b))",
     re.IGNORECASE,
 )
@@ -1543,7 +1569,16 @@ def infer_requirement_subfacet(
         return "delivery_tracking"
 
     has_non_payment_integration = bool(_NON_PAYMENT_INTEGRATION_RE.search(text))
-    if _PAYMENT_INTEGRATION_CONTEXT_RE.search(text) and not has_non_payment_integration:
+    is_budget_pricing_terms = bool(
+        cat == "budget"
+        and _BUDGET_PRICING_SUBTOPIC_RE.search(text)
+        and not _CHECKOUT_PAYMENT_PROVIDER_RE.search(text)
+    )
+    if (
+        _PAYMENT_INTEGRATION_CONTEXT_RE.search(text)
+        and not has_non_payment_integration
+        and not is_budget_pricing_terms
+    ):
         return "payments"
 
     if cat in _ALL_DIMENSION_IDS:
@@ -1690,27 +1725,526 @@ def resolved_confirmed_subfacets(
     return resolved
 
 
-def _covered_dimensions_from_evidence(
+_INTEGRATION_SUBDECISION_TOKEN_RE = re.compile(
+    r"\b("
+    r"analytics|ga4|mixpanel|posthog|segment|amplitude|"
+    r"hubspot|salesforce|zoho|crm|erp|sap|xero|tally|accounting|quickbooks|inventory|"
+    r"email|smtp|sendgrid|mailgun|postmark|mailchimp|"
+    r"whatsapp|sms|twilio|firebase|fcm|push|webhook|slack|calendar|"
+    r"shiprocket|delhivery|courier|zapier"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_TENTATIVE_CLAUSE_SPLIT_RE = re.compile(
+    r"(?:[.!?\n;]+|(?:\s*,\s*|\s+)(?:but|however|though|although|while)\s+|,\s*yet\s+|\s+\band\s+(?=(?:we|they|i)\s+(?:may|might|could)\b|(?:maybe|might|could)\b))",
+    re.IGNORECASE,
+)
+
+_MISSING_DELIVERY_ZONES_TOPIC_RE = re.compile(
+    r"\b(?:(?:shipping|delivery)\s+(?:zones?|regions?|areas?|coverage|radius|destinations?|locations?)"
+    r"|zones?|regions?|coverage|destinations?|local\s+vs\.?\s+nationwide|nationwide|international\s+shipping)\b",
+    re.IGNORECASE,
+)
+_MISSING_DELIVERY_CHARGES_TOPIC_RE = re.compile(
+    r"\b(?:(?:delivery|shipping)\s+(?:fee|fees|charge|charges|cost|costs|pric(?:e|ing)|rates?|thresholds?)"
+    r"|free\s+shipping|fee\s+rules?)\b",
+    re.IGNORECASE,
+)
+_MISSING_DELIVERY_METHOD_TOPIC_RE = re.compile(
+    r"\b(?:couriers?(?:\s+partners?)?|delivery\s+partners?|fulfil?lment\s+(?:partners?|providers?|methods?|workflows?)"
+    r"|shipping\s+(?:providers?|carriers?|methods?|partners?)|carriers?|riders?|fleet|pickup(?:\s+options?)?|dispatch(?:\s+rules?)?)\b",
+    re.IGNORECASE,
+)
+_MISSING_DELIVERY_HANDLING_TOPIC_RE = re.compile(
+    r"\b(?:special\s+handling|perishable|cold[- ]pack|fragile|handling\s+instructions?)\b",
+    re.IGNORECASE,
+)
+_CONFIRMED_DELIVERY_HANDLING_RE = re.compile(
+    r"\b(?:cold[- ]pack|insulated\s+packaging|perishable\s+handling|special\s+handling)\b",
+    re.IGNORECASE,
+)
+
+_MISSING_PAYMENT_REFUND_TOPIC_RE = re.compile(
+    r"\b(?:refunds?|cancellations?|chargebacks?|disputes?)\b",
+    re.IGNORECASE,
+)
+_MISSING_PAYMENT_TAX_TOPIC_RE = re.compile(
+    r"\b(?:tax(?:es)?|gst|vat|invoic\w*|receipts?)\b",
+    re.IGNORECASE,
+)
+_MISSING_PAYMENT_BILLING_TOPIC_RE = re.compile(
+    r"\b(?:billing\s+(?:cadence|cycle)|monthly|annual|plan\s+tiers?|pricing\s+tiers?)\b",
+    re.IGNORECASE,
+)
+_MISSING_PAYMENT_CURRENCY_TOPIC_RE = re.compile(
+    r"\b(?:currenc(?:y|ies)|multi[- ]currency)\b",
+    re.IGNORECASE,
+)
+
+_MISSING_HOSTING_OPS_TOPIC_RE = re.compile(
+    r"\b(?:ci/cd|deployment\s+ownership|owns?\s+deployment|pipeline|ssl|dns\s+(?:setup|configuration))\b",
+    re.IGNORECASE,
+)
+_MISSING_MAINT_OWNERSHIP_TOPIC_RE = re.compile(
+    r"\b(?:(?:content|data)\s+(?:ownership|updates?|management)|who\s+will\s+(?:own|update))\b",
+    re.IGNORECASE,
+)
+_CONFIRMED_MAINT_OWNERSHIP_RE = re.compile(
+    r"\b(?:(?:in[- ]house|internal)\s+(?:team|staff)\s+(?:will\s+)?(?:maintain|manage|update)|client\s+(?:owns?|manages?|updates?)\s+(?:content|data)|handover)\b",
+    re.IGNORECASE,
+)
+
+_BUDGET_PRICING_SUBTOPIC_RE = re.compile(
+    r"\b("
+    r"pricing\s+(?:structure|model|tiers?)"
+    r"|commercial\s+payment\s+terms?"
+    r"|milestone\s+(?:retainer|payments?|payment\s+terms?)"
+    r"|retainer"
+    r"|invoicing\s+schedule"
+    r"|fee\s+structure"
+    r"|deposit"
+    r"|advance"
+    r"|on\s+delivery"
+    r"|payment\s+(?:split|schedule|terms?)"
+    r"|billing\s+schedule"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_CHECKOUT_PAYMENT_PROVIDER_RE = re.compile(
+    r"\b("
+    r"upi|stripe|razorpay|paypal|payu|cashfree|phonepe|paytm|"
+    r"cod|cash\s+on\s+delivery|credit\s+card|debit\s+card|cards?|"
+    r"net\s*banking|wallets?|checkout\s+gateway|payment\s+gateway"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_TIMELINE_MILESTONE_SUBTOPIC_RE = re.compile(
+    r"\b("
+    r"milestones?"
+    r"|release\s+cadence"
+    r"|phase\s+breakdown"
+    r"|sprint\s+(?:plan|cadence|schedule)"
+    r"|delivery\s+(?:phases?|schedule|cadence)"
+    r"|uat\s+(?:window|phase|handoff)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_ROLE_GRANULAR_PERMISSIONS_RE = re.compile(
+    r"\b("
+    r"granular\s+permissions?"
+    r"|rbac"
+    r"|role[- ]based\s+access(?:\s+control)?"
+    r"|permission\s+matrix"
+    r"|access\s+control\s+(?:matrix|rules?)"
+    r"|approval\s+hierarch(?:y|ies)"
+    r"|(?:view|edit|delete|create)\s+permissions?"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_ROLE_PERMISSION_EVIDENCE_RE = re.compile(
+    r"\b("
+    r"granular\s+permissions?"
+    r"|rbac"
+    r"|role[- ]based\s+access(?:\s+control)?"
+    r"|permission\s+matrix"
+    r"|access\s+control\s+(?:matrix|rules?)"
+    r"|approval\s+hierarch(?:y|ies)"
+    r"|(?:view|edit|delete|create)[- ]only\s+permissions?"
+    r"|(?:can|cannot|only)\s+(?:view|edit|approve|delete|manage)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_NEGATED_OR_UNDECIDED_CLAUSE_RE = re.compile(
+    r"\b("
+    r"undecided|tbd|not\s+(?:yet\s+)?(?:mentioned|decided|defined|specified|confirmed|finalized|clear|covered)"
+    r"|no\s+(?:clear\s+|explicit\s+|specific\s+)?(?:refund|tax|billing|currency|pricing|retainer|milestone|permission|rbac|policy|terms?)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_PAYMENT_POLICY_EXTRA_SUBTOPIC_RE = re.compile(
+    r"\b(?:refund\s+window|cancellation\s+policy|chargeback|payout|settlement)\b",
+    re.IGNORECASE,
+)
+
+_PAYMENT_PROVIDER_ALIAS_MAP: dict[str, str] = {
+    "cash on delivery": "cod",
+    "cod": "cod",
+    "upi": "upi",
+    "stripe": "stripe",
+    "razorpay": "razorpay",
+    "paypal": "paypal",
+    "payu": "payu",
+    "cashfree": "cashfree",
+    "phonepe": "phonepe",
+    "paytm": "paytm",
+    "credit card": "card",
+    "debit card": "card",
+    "cards": "card",
+    "card": "card",
+    "net banking": "netbanking",
+    "netbanking": "netbanking",
+    "net-banking": "netbanking",
+    "wallets": "wallet",
+    "wallet": "wallet",
+}
+
+_CANONICAL_PAYMENT_PROVIDER_RE = re.compile(
+    r"\b("
+    r"cash\s+on\s+delivery|credit\s+card|debit\s+card|net\s*banking|net-banking|"
+    r"cod|upi|stripe|razorpay|paypal|payu|cashfree|phonepe|paytm|cards?|wallets?"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def _canonical_payment_providers(text: str) -> set[str]:
+    """Extract normalized canonical payment provider tokens from requirement or request text."""
+    providers: set[str] = set()
+    for match in _CANONICAL_PAYMENT_PROVIDER_RE.finditer(text):
+        norm = re.sub(r"\s+", " ", match.group(1).casefold()).strip()
+        providers.add(_PAYMENT_PROVIDER_ALIAS_MAP.get(norm, norm))
+    return providers
+
+
+def _strip_non_deferred_confirmed_clauses(text: str) -> str:
+    """Keep only affirmative clauses without tentative, undecided, negated, or out-of-scope markers."""
+    kept: list[str] = []
+    for clause in _split_payment_clauses(text):
+        if (
+            _INDECISION_OR_DEFERRAL_RE.search(clause)
+            or _TENTATIVE_INTEGRATION_RE.search(clause)
+            or _NEGATED_OR_UNDECIDED_CLAUSE_RE.search(clause)
+            or OUT_OF_CURRENT_SCOPE_RE.search(clause)
+        ):
+            continue
+        kept.append(clause)
+    return " ".join(kept)
+
+
+def _dimension_confirmed_evidence_text(
+    dimension_id: str,
     original_request: str,
     requirements: Sequence[RequirementItem],
     resolved_categories: Mapping[str, str],
-) -> set[str]:
-    """Identify completeness dimensions already satisfied by original text or non-MISSING requirements."""
-    non_missing = [item for item in requirements if item.status != RequirementStatus.MISSING]
-    covered: set[str] = set()
-    for dimension in COMPLETENESS_DIMENSIONS:
-        if dimension.id == "functional_scope":
+    uncontested: bool,
+) -> str:
+    """Collect confirmed evidence scoped strictly to `dimension_id`, using clean request clauses only when empty."""
+    dim_confirmed_items = _confirmed_items_for_dimension(
+        dimension_id, requirements, resolved_categories
+    )
+    parts = [
+        _strip_non_deferred_confirmed_clauses(_combined_req_text(item))
+        for item in dim_confirmed_items
+    ]
+    if uncontested and not dim_confirmed_items and original_request:
+        parts.append(_strip_non_deferred_confirmed_clauses(original_request))
+    return " ".join(part for part in parts if part)
+
+
+def _confirmed_items_for_dimension(
+    dimension_id: str,
+    requirements: Sequence[RequirementItem],
+    resolved_categories: Mapping[str, str],
+) -> list[RequirementItem]:
+    return [
+        item
+        for item in requirements
+        if item.status == RequirementStatus.CONFIRMED
+        and infer_requirement_dimension(item, resolved_categories) == dimension_id
+    ]
+
+
+def _is_dimension_uncontested_by_unclear(
+    dimension_id: str,
+    requirements: Sequence[RequirementItem],
+    resolved_categories: Mapping[str, str],
+) -> bool:
+    """Return True when no UNCLEAR item contests `dimension_id`."""
+    for item in requirements:
+        if item.status != RequirementStatus.UNCLEAR:
             continue
-        if dimension.is_covered(original_request, non_missing, resolved_categories):
-            covered.add(dimension.id)
-    return covered
+        subfacet = infer_requirement_subfacet(item, resolved_categories)
+        if subfacet in {"delivery_tracking", "domain_ownership"}:
+            continue
+        if infer_requirement_dimension(item, resolved_categories) == dimension_id:
+            return False
+    return True
+
+
+def _confirmed_decision_context(
+    dimension_id: str,
+    original_request: str,
+    requirements: Sequence[RequirementItem],
+    resolved_categories: Mapping[str, str],
+) -> tuple[str, list[RequirementItem], bool]:
+    """Gather strictly confirmed text (plus uncontested original_request fallback) for pruning checks."""
+    confirmed_all = [item for item in requirements if item.status == RequirementStatus.CONFIRMED]
+    confirmed_dim = _confirmed_items_for_dimension(dimension_id, requirements, resolved_categories)
+    uncontested = _is_dimension_uncontested_by_unclear(dimension_id, requirements, resolved_categories)
+
+    parts = [_combined_req_text(item) for item in confirmed_all]
+    if uncontested and original_request:
+        parts.append(original_request)
+    return " ".join(parts), confirmed_dim or confirmed_all, uncontested
+
+
+def _strip_tentative_clauses(text: str) -> str:
+    """Exclude clauses expressing tentative/future intent before computing confirmed integration tokens."""
+    kept: list[str] = []
+    for clause in _TENTATIVE_CLAUSE_SPLIT_RE.split(text):
+        stripped = clause.strip()
+        if not stripped:
+            continue
+        if _TENTATIVE_INTEGRATION_RE.search(stripped) or _INDECISION_OR_DEFERRAL_RE.search(stripped):
+            continue
+        kept.append(stripped)
+    return " ".join(kept)
+
+
+def _confirmed_evidence_answers_missing_decision(
+    item: RequirementItem,
+    inferred_dim: str | None,
+    inferred_subfacet: str | None,
+    original_request: str,
+    requirements: Sequence[RequirementItem],
+    resolved_categories: Mapping[str, str],
+) -> bool:
+    """Return True only when verified CONFIRMED evidence concretely resolves the specific MISSING decision."""
+    if not inferred_dim or inferred_dim == "functional_scope":
+        return False
+    if inferred_subfacet in {
+        "domain_ownership",
+        "delivery_tracking",
+        "admin_role",
+        "customer_role",
+    }:
+        return False
+
+    confirmed_ctx, confirmed_items, uncontested = _confirmed_decision_context(
+        inferred_dim,
+        original_request,
+        requirements,
+        resolved_categories,
+    )
+    if not uncontested and not confirmed_items:
+        return False
+
+    item_text = f"{item.title} {item.description}"
+
+    if inferred_dim == "budget":
+        budget_confirmed_text = _dimension_confirmed_evidence_text(
+            "budget", original_request, requirements, resolved_categories, uncontested
+        )
+        if _BUDGET_PRICING_SUBTOPIC_RE.search(item_text):
+            return bool(
+                uncontested and _BUDGET_PRICING_SUBTOPIC_RE.search(budget_confirmed_text)
+            )
+        has_confirmed_budget = any(
+            _CONCRETE_BUDGET_RE.search(_combined_req_text(r))
+            and not _INDECISION_OR_DEFERRAL_RE.search(_combined_req_text(r))
+            for r in confirmed_items
+            if infer_requirement_dimension(r, resolved_categories) == "budget"
+        )
+        if has_confirmed_budget:
+            return True
+        if not uncontested or _confirmed_items_for_dimension("budget", requirements, resolved_categories):
+            return False
+        return any(
+            _CONCRETE_BUDGET_RE.search(clause) and not _INDECISION_OR_DEFERRAL_RE.search(clause)
+            for clause in re.split(r"[.!?\n;]+", original_request)
+            if clause.strip()
+        )
+
+    if inferred_dim == "timeline_constraints":
+        timeline_confirmed_text = _dimension_confirmed_evidence_text(
+            "timeline_constraints", original_request, requirements, resolved_categories, uncontested
+        )
+        if _TIMELINE_MILESTONE_SUBTOPIC_RE.search(item_text):
+            return bool(
+                uncontested and _TIMELINE_MILESTONE_SUBTOPIC_RE.search(timeline_confirmed_text)
+            )
+        has_confirmed_timeline = any(
+            _CONCRETE_TIMELINE_RE.search(_combined_req_text(r))
+            and not _INDECISION_OR_DEFERRAL_RE.search(_combined_req_text(r))
+            for r in confirmed_items
+            if infer_requirement_dimension(r, resolved_categories) == "timeline_constraints"
+        )
+        if has_confirmed_timeline:
+            return True
+        if not uncontested or _confirmed_items_for_dimension(
+            "timeline_constraints", requirements, resolved_categories
+        ):
+            return False
+        return any(
+            _CONCRETE_TIMELINE_RE.search(clause) and not _INDECISION_OR_DEFERRAL_RE.search(clause)
+            for clause in re.split(r"[.!?\n;]+", original_request)
+            if clause.strip()
+        )
+
+    if inferred_dim == "users_roles":
+        if _ROLE_PERMISSION_INDECISION_RE.search(original_request) or _ROLE_PERMISSION_INDECISION_RE.search(
+            confirmed_ctx
+        ):
+            return False
+        if not uncontested:
+            return False
+        roles_confirmed_text = _dimension_confirmed_evidence_text(
+            "users_roles", original_request, requirements, resolved_categories, uncontested
+        )
+        if _ROLE_GRANULAR_PERMISSIONS_RE.search(item_text) and not _ROLE_PERMISSION_EVIDENCE_RE.search(
+            roles_confirmed_text
+        ):
+            return False
+        confirmed_only = [r for r in requirements if r.status == RequirementStatus.CONFIRMED]
+        req_for_roles = original_request if uncontested else ""
+        return _users_roles_covered(req_for_roles, confirmed_only, resolved_categories)
+
+    if inferred_dim == "design_ux":
+        return bool(uncontested and _DESIGN_UX_CONCRETE_RE.search(confirmed_ctx))
+
+    if inferred_dim == "infrastructure_hosting":
+        cleaned_confirmed = _strip_comparative_references(confirmed_ctx)
+        if not uncontested or _HOSTING_INDECISION_RE.search(cleaned_confirmed) or _INDECISION_OR_DEFERRAL_RE.search(
+            cleaned_confirmed
+        ):
+            return False
+        if not _CONCRETE_HOSTING_RE.search(cleaned_confirmed):
+            return False
+        if _MISSING_HOSTING_OPS_TOPIC_RE.search(item_text) and not _MISSING_HOSTING_OPS_TOPIC_RE.search(
+            cleaned_confirmed
+        ):
+            return False
+        return True
+
+    if inferred_dim == "security_privacy":
+        if not uncontested or not _CONCRETE_SECURITY_RE.search(confirmed_ctx):
+            return False
+        item_tokens = {m.group(0).casefold() for m in _CONCRETE_SECURITY_RE.finditer(item_text)}
+        if "data retention" in item_text.casefold():
+            item_tokens.add("data retention")
+        if item_tokens:
+            confirmed_tokens = {m.group(0).casefold() for m in _CONCRETE_SECURITY_RE.finditer(confirmed_ctx)}
+            if "data retention" in confirmed_ctx.casefold():
+                confirmed_tokens.add("data retention")
+            return item_tokens.issubset(confirmed_tokens)
+        return True
+
+    if inferred_dim == "maintenance_support":
+        if not uncontested or not _CONCRETE_MAINTENANCE_RE.search(confirmed_ctx):
+            return False
+        if _MISSING_MAINT_OWNERSHIP_TOPIC_RE.search(item_text) and not _CONFIRMED_MAINT_OWNERSHIP_RE.search(
+            confirmed_ctx
+        ):
+            return False
+        return True
+
+    if inferred_dim == "acceptance_criteria":
+        return bool(uncontested and _CONCRETE_ACCEPTANCE_RE.search(confirmed_ctx))
+
+    if inferred_dim == "integrations":
+        if not uncontested:
+            return False
+        item_tokens = {
+            m.group(1).casefold() for m in _INTEGRATION_SUBDECISION_TOKEN_RE.finditer(item_text)
+        }
+        confirmed_only = [r for r in requirements if r.status == RequirementStatus.CONFIRMED]
+        active_text = _strip_tentative_clauses(_active_trigger_context(original_request, confirmed_only))
+        if item_tokens:
+            active_tokens = {
+                m.group(1).casefold() for m in _INTEGRATION_SUBDECISION_TOKEN_RE.finditer(active_text)
+            }
+            return item_tokens.issubset(active_tokens)
+        has_confirmed_integration = any(
+            _NON_PAYMENT_INTEGRATION_RE.search(_strip_tentative_clauses(_combined_req_text(r)))
+            for r in confirmed_only
+            if not OUT_OF_CURRENT_SCOPE_RE.search(_combined_req_text(r))
+        )
+        return bool(
+            (has_confirmed_integration or _STANDALONE_INTEGRATION_RE.search(active_text))
+            and not _TENTATIVE_INTEGRATION_RE.search(original_request)
+        )
+
+    if inferred_dim == "payments":
+        if not uncontested:
+            return False
+        confirmed_payment_items = _confirmed_items_for_dimension("payments", requirements, resolved_categories)
+        has_confirmed_payment = any(
+            _has_non_deferred_concrete_payment(_combined_req_text(r)) for r in confirmed_payment_items
+        )
+        if not has_confirmed_payment and not confirmed_payment_items:
+            has_confirmed_payment = _has_non_deferred_concrete_payment(original_request)
+        if not has_confirmed_payment:
+            return False
+
+        payment_confirmed_text = _dimension_confirmed_evidence_text(
+            "payments", original_request, requirements, resolved_categories, uncontested
+        )
+        confirmed_providers = _canonical_payment_providers(payment_confirmed_text)
+        missing_providers = _canonical_payment_providers(item_text)
+        if missing_providers and not missing_providers.issubset(confirmed_providers):
+            return False
+
+        for pattern in (
+            _MISSING_PAYMENT_REFUND_TOPIC_RE,
+            _MISSING_PAYMENT_TAX_TOPIC_RE,
+            _MISSING_PAYMENT_BILLING_TOPIC_RE,
+            _MISSING_PAYMENT_CURRENCY_TOPIC_RE,
+            _PAYMENT_POLICY_EXTRA_SUBTOPIC_RE,
+        ):
+            if pattern.search(item_text) and not pattern.search(payment_confirmed_text):
+                return False
+        return True
+
+    if inferred_dim == "delivery_fulfillment":
+        if not uncontested:
+            return False
+        if _COURIER_OR_DELIVERY_INDECISION_RE.search(original_request) or _COURIER_OR_DELIVERY_INDECISION_RE.search(
+            confirmed_ctx
+        ):
+            return False
+        if _DELIVERY_PICKUP_ONLY_RE.search(confirmed_ctx):
+            return True
+
+        has_zones = bool(_DELIVERY_ZONES_RE.search(confirmed_ctx))
+        has_charges = bool(_DELIVERY_CHARGES_RE.search(confirmed_ctx))
+        has_method = bool(_DELIVERY_FULFILLMENT_METHOD_RE.search(confirmed_ctx))
+        has_handling = bool(_CONFIRMED_DELIVERY_HANDLING_RE.search(confirmed_ctx))
+
+        if _MISSING_DELIVERY_HANDLING_TOPIC_RE.search(item_text) and not has_handling:
+            return False
+
+        matched_specific_topic = False
+        if _MISSING_DELIVERY_ZONES_TOPIC_RE.search(item_text):
+            matched_specific_topic = True
+            if not has_zones:
+                return False
+        if _MISSING_DELIVERY_CHARGES_TOPIC_RE.search(item_text):
+            matched_specific_topic = True
+            if not has_charges:
+                return False
+        if _MISSING_DELIVERY_METHOD_TOPIC_RE.search(item_text):
+            matched_specific_topic = True
+            if not has_method:
+                return False
+
+        if matched_specific_topic:
+            return True
+        return has_zones and has_charges and has_method
+
+    return False
 
 
 def _should_prune_inapplicable_missing(
     item: RequirementItem,
     resolved_categories: Mapping[str, str],
     explicitly_excluded_dims: set[str],
-    covered_dimensions: set[str],
     original_request: str,
     requirements: Sequence[RequirementItem],
 ) -> bool:
@@ -1736,30 +2270,14 @@ def _should_prune_inapplicable_missing(
     ):
         return True
 
-    if inferred_dim in covered_dimensions and inferred_subfacet not in {
-        "domain_ownership",
-        "delivery_tracking",
-        "admin_role",
-        "customer_role",
-    }:
-        if inferred_dim == "integrations":
-            item_tokens = {
-                m.group(1).casefold() for m in _SPECIFIC_INTEGRATION_TOKEN_RE.finditer(text)
-            }
-            if item_tokens:
-                active_text = _active_trigger_context(
-                    original_request,
-                    [r for r in requirements if r.status != RequirementStatus.MISSING],
-                )
-                active_tokens = {
-                    m.group(1).casefold()
-                    for m in _SPECIFIC_INTEGRATION_TOKEN_RE.finditer(active_text)
-                }
-                if not item_tokens.issubset(active_tokens):
-                    return False
-        return True
-
-    return False
+    return _confirmed_evidence_answers_missing_decision(
+        item,
+        inferred_dim,
+        inferred_subfacet,
+        original_request,
+        requirements,
+        resolved_categories,
+    )
 
 
 def evaluate_completeness(
@@ -1779,11 +2297,6 @@ def evaluate_completeness(
         verified_requirements,
         inapplicable_dims,
     )
-    covered_dimensions = _covered_dimensions_from_evidence(
-        original_request,
-        verified_requirements,
-        resolved_categories,
-    )
     base_requirements = [
         item
         for item in verified_requirements
@@ -1791,7 +2304,6 @@ def evaluate_completeness(
             item,
             resolved_categories,
             explicitly_excluded_dims,
-            covered_dimensions,
             original_request,
             verified_requirements,
         )
@@ -1812,7 +2324,7 @@ def evaluate_completeness(
         for existing in base_requirements:
             if (
                 existing.status == RequirementStatus.MISSING
-                and infer_requirement_dimension(existing, resolved_categories) == dimension.id
+                and infer_requirement_subfacet(existing, resolved_categories) == dimension.id
             ):
                 suggested_questions.setdefault(existing.id, dimension_question)
 

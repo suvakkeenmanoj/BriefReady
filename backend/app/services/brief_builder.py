@@ -19,6 +19,8 @@ from app.schemas.brief import (
     RequirementStatus,
 )
 from app.services.completeness import (
+    _confirmed_evidence_answers_missing_decision,
+    infer_requirement_dimension,
     infer_requirement_subfacet,
     resolved_confirmed_subfacets,
 )
@@ -33,7 +35,8 @@ _TIMELINE_CATEGORY = "timeline_constraints"
 _FEATURE_NOUN_GUARD_RE = re.compile(
     r"\b(app|application|website|site|store|storefront|portal|dashboard|panel|platform|"
     r"cart|checkout|payment|payments|tracking|tracker|calculator|module|workflow|feature|"
-    r"filter|filtering|booking|appointment|integration|api|catalog|inventory|chat|cms)\b",
+    r"filter|filtering|booking|appointment|integration|api|catalog|inventory|chat|cms|"
+    r"export|exports|download|downloads|report|reports)\b",
     re.IGNORECASE,
 )
 
@@ -166,8 +169,293 @@ def _combined_item_text(item: RequirementItem) -> str:
     return f"{item.title} {item.description} {_item_evidence_text(item)}"
 
 
+_SCOPE_EXCLUSION_SPLIT_RE = re.compile(
+    r"(?:"
+    r"[.;!\n]+"
+    r"|(?:\s*,\s*|\s+)\b(?:but|however|though|although|while)\b\s+"
+    r"|,\s*\band\b\s+(?=(?:it|this|that|these|those|they|which)\b)"
+    r"|\s+\band\b\s+(?=(?:it|this|that|these|those|they|which)\s+(?:is|are|will|would|should|may|might)\b)"
+    r")",
+    re.IGNORECASE,
+)
+
+_SCOPE_TRAILING_CONTEXT_RE = re.compile(
+    r"\bfor\s+(?:the\s+)?(?:orders?|customers?|users?|admins?|products?|items?|store|website|app|clients?|checkout)\b",
+    re.IGNORECASE,
+)
+
+_SCOPE_FRAGMENT_SPLIT_RE = re.compile(r"\s*(?:,|/|\band\b|\bor\b)\s*", re.IGNORECASE)
+
+_SCOPE_WRAPPER_AND_PROPOSAL_WORDS = frozenset(
+    {
+        "this",
+        "that",
+        "these",
+        "those",
+        "it",
+        "they",
+        "which",
+        "not",
+        "part",
+        "we",
+        "our",
+        "you",
+        "your",
+        "i",
+        "my",
+        "only",
+        "also",
+        "just",
+        "is",
+        "are",
+        "was",
+        "were",
+        "be",
+        "been",
+        "being",
+        "will",
+        "would",
+        "shall",
+        "should",
+        "may",
+        "might",
+        "can",
+        "could",
+        "the",
+        "a",
+        "an",
+        "in",
+        "on",
+        "of",
+        "to",
+        "for",
+        "with",
+        "from",
+        "by",
+        "as",
+        "feature",
+        "features",
+        "functionality",
+        "functionalities",
+        "capability",
+        "capabilities",
+        "option",
+        "options",
+        "item",
+        "items",
+        "requirement",
+        "requirements",
+        "phase",
+        "future",
+        "later",
+        "v2",
+        "mvp",
+        "current",
+        "initial",
+        "optional",
+        "planned",
+        "additional",
+        "extra",
+        "1",
+        "2",
+        "consider",
+        "considering",
+        "considered",
+        "add",
+        "adding",
+        "added",
+        "include",
+        "including",
+        "included",
+        "implement",
+        "implementing",
+        "implemented",
+        "support",
+        "supporting",
+        "supported",
+        "build",
+        "building",
+        "built",
+        "generate",
+        "generating",
+        "generated",
+        "create",
+        "creating",
+        "created",
+        "use",
+        "using",
+        "used",
+        "enable",
+        "enabling",
+        "enabled",
+        "need",
+        "needs",
+        "needed",
+        "want",
+        "wants",
+        "wanted",
+        "require",
+        "requires",
+        "required",
+    }
+)
+
+_GENERIC_CAPABILITY_ACTION_HEADS = frozenset(
+    {
+        "export",
+        "download",
+        "integration",
+        "module",
+        "system",
+        "workflow",
+        "tool",
+        "service",
+        "file",
+        "support",
+        "sync",
+        "mode",
+        "report",
+    }
+)
+
+_SCOPE_PLURAL_NORMALIZE = {
+    "spreadsheets": "spreadsheet",
+    "exports": "export",
+    "downloads": "download",
+    "integrations": "integration",
+    "modules": "module",
+    "systems": "system",
+    "workflows": "workflow",
+    "tools": "tool",
+    "services": "service",
+    "files": "file",
+    "reports": "report",
+    "analytics": "analytics",
+    "orders": "order",
+    "customers": "customer",
+    "users": "user",
+    "admins": "admin",
+    "products": "product",
+    "payments": "payment",
+    "receipts": "receipt",
+    "pdfs": "pdf",
+}
+
+_SCOPE_TARGET_STOPWORDS = frozenset(
+    {"the", "a", "an", "and", "or", "for", "of", "to", "in", "on", "with", "by", "as", "is", "are"}
+)
+
+
+def _normalize_scope_capability_tokens(
+    text: str,
+    *,
+    strip_wrapper_words: bool = True,
+    strip_action_heads: bool = False,
+) -> frozenset[str]:
+    """Tokenize capability terms with consistent plural folding for scope-exclusion matching."""
+    cleaned = _SCOPE_TRAILING_CONTEXT_RE.sub(" ", text) if strip_wrapper_words else text
+    tokens: set[str] = set()
+    for raw in re.findall(r"[a-z0-9]+", cleaned.casefold()):
+        if strip_wrapper_words and raw in _SCOPE_WRAPPER_AND_PROPOSAL_WORDS:
+            continue
+        if not strip_wrapper_words and raw in _SCOPE_TARGET_STOPWORDS:
+            continue
+        norm = _SCOPE_PLURAL_NORMALIZE.get(raw)
+        if norm is None:
+            if len(raw) > 4 and raw.endswith("s") and not raw.endswith(("ss", "us", "is", "cs")):
+                norm = raw[:-1]
+            else:
+                norm = raw
+        if strip_wrapper_words and norm in _SCOPE_WRAPPER_AND_PROPOSAL_WORDS:
+            continue
+        if strip_action_heads and norm in _GENERIC_CAPABILITY_ACTION_HEADS:
+            continue
+        tokens.add(norm)
+    return frozenset(tokens)
+
+
+def _clause_targets_positive_capability(
+    clause_prefix: str,
+    positive_tokens: frozenset[str],
+) -> bool | None:
+    """Return True if named fragment matches item, False if naming another capability, None if bare/pronominal."""
+    has_named_fragment = False
+    for fragment in _SCOPE_FRAGMENT_SPLIT_RE.split(clause_prefix):
+        frag_tokens = _normalize_scope_capability_tokens(
+            fragment,
+            strip_wrapper_words=True,
+            strip_action_heads=False,
+        )
+        if not frag_tokens:
+            continue
+        has_named_fragment = True
+        specific_frag = frag_tokens - _GENERIC_CAPABILITY_ACTION_HEADS
+        if specific_frag:
+            if specific_frag <= positive_tokens:
+                return True
+        elif frag_tokens <= positive_tokens:
+            return True
+    return False if has_named_fragment else None
+
+
+def _has_applicable_scope_exclusion(item: RequirementItem) -> bool:
+    """Return True only when an out-of-current-scope clause targets this item rather than a separate feature."""
+    if OUT_OF_CURRENT_SCOPE_RE.search(item.title):
+        return True
+
+    candidate_texts = [
+        text.strip()
+        for text in (item.description, item.evidence_quote, *(ev.quote for ev in item.evidence_items))
+        if text and text.strip()
+    ]
+    unique_texts = list(dict.fromkeys(candidate_texts))
+    if not unique_texts:
+        return False
+
+    exclusion_free_target_texts = [item.title]
+    exclusion_clauses: list[tuple[list[str], int, str]] = []
+    for text in unique_texts:
+        if not OUT_OF_CURRENT_SCOPE_RE.search(text):
+            exclusion_free_target_texts.append(text)
+            continue
+        clause_list = [
+            clause.strip()
+            for clause in _SCOPE_EXCLUSION_SPLIT_RE.split(text)
+            if clause and clause.strip()
+        ]
+        for idx, clause in enumerate(clause_list):
+            if OUT_OF_CURRENT_SCOPE_RE.search(clause):
+                exclusion_clauses.append((clause_list, idx, clause))
+
+    if not exclusion_clauses:
+        return False
+
+    positive_tokens = _normalize_scope_capability_tokens(
+        " ".join(exclusion_free_target_texts),
+        strip_wrapper_words=False,
+        strip_action_heads=False,
+    )
+    for clause_list, idx, excl_clause in exclusion_clauses:
+        match = OUT_OF_CURRENT_SCOPE_RE.search(excl_clause)
+        if match is None:
+            continue
+        prefix = excl_clause[: match.start()]
+        match_status = _clause_targets_positive_capability(prefix, positive_tokens)
+        if match_status is True:
+            return True
+        if match_status is False:
+            continue
+        if idx == 0:
+            return True
+        prev_status = _clause_targets_positive_capability(clause_list[idx - 1], positive_tokens)
+        if prev_status is not False:
+            return True
+
+    return False
+
+
 def _is_explicitly_out_of_current_scope(item: RequirementItem) -> bool:
-    return bool(OUT_OF_CURRENT_SCOPE_RE.search(_combined_item_text(item)))
+    return _has_applicable_scope_exclusion(item)
 
 _INTERNAL_INFRA_CONSTRAINT_RE = re.compile(
     r"(?:"
@@ -263,6 +551,7 @@ _STOPWORDS = frozenset(
         "clarify",
         "specify",
         "define",
+        "defined",
         "needed",
         "required",
         "expected",
@@ -294,19 +583,50 @@ _TOKEN_STEM_MAP = {
     "schedules": "schedule",
     "milestones": "milestone",
     "hosts": "host",
+    "hosted": "host",
     "hosting": "host",
     "servers": "server",
     "platforms": "platform",
+    "deploy": "deployment",
+    "deployed": "deployment",
+    "deploying": "deployment",
+    "deployments": "deployment",
+    "own": "owner",
+    "owns": "owner",
+    "owners": "owner",
+    "ownership": "owner",
+    "handles": "handle",
+    "handling": "handle",
+    "handled": "handle",
+    "manages": "manage",
+    "managing": "manage",
+    "management": "manage",
+    "domains": "domain",
+    "certificates": "certificate",
+    "pipelines": "pipeline",
     "roles": "role",
     "permissions": "permission",
     "accounts": "account",
     "users": "user",
     "deliveries": "delivery",
+    "fulfilment": "fulfillment",
     "charges": "charge",
     "fees": "fee",
+    "rates": "rate",
+    "thresholds": "threshold",
     "zones": "zone",
+    "regions": "region",
+    "areas": "area",
+    "destinations": "destination",
+    "locations": "location",
+    "partners": "partner",
+    "couriers": "courier",
+    "carriers": "carrier",
+    "riders": "rider",
     "options": "option",
     "rules": "rule",
+    "orders": "order",
+    "applies": "apply",
     "styles": "style",
     "colors": "color",
     "devices": "device",
@@ -315,16 +635,121 @@ _TOKEN_STEM_MAP = {
     "notifications": "notification",
     "updates": "update",
     "requirements": "requirement",
+    "invoicing": "invoice",
+    "invoices": "invoice",
+    "receipts": "receipt",
+    "refunds": "refund",
+    "refunded": "refund",
+    "refunding": "refund",
+    "cancellations": "cancellation",
+    "subscriptions": "subscription",
+    "plans": "plan",
+    "tiers": "tier",
+    "currencies": "currency",
+    "cards": "card",
+    "wallets": "wallet",
+    "supported": "support",
+    "supporting": "support",
+    "supports": "support",
 }
 
-_SUBFACET_INTENT_TOKENS: dict[str, frozenset[str]] = {
-    "budget": frozenset({"budget", "cost", "price", "spend", "funding", "retainer", "cap"}),
-    "timeline_constraints": frozenset({"timeline", "deadline", "launch", "release", "date", "schedule", "milestone"}),
-    "payments": frozenset({"payment", "gateway", "method", "checkout", "billing", "provider"}),
-    "infrastructure_hosting": frozenset({"host", "server", "cloud", "deploy", "deployment", "platform"}),
-    "maintenance_support": frozenset({"maintenance", "support", "sla", "retainer", "ownership", "owner", "update"}),
-    "acceptance_criteria": frozenset({"acceptance", "sign", "done", "criteria", "uat", "metric"}),
+_CONCRETE_PAYMENT_PROVIDER_TOKENS = frozenset(
+    {
+        "upi",
+        "stripe",
+        "razorpay",
+        "paypal",
+        "paytm",
+        "phonepe",
+        "cashfree",
+        "payu",
+        "square",
+        "adyen",
+        "braintree",
+        "cod",
+        "card",
+        "wallet",
+    }
+)
+
+_SUBFACET_DECISION_TOPICS: dict[str, dict[str, frozenset[str]]] = {
+    "infrastructure_hosting": {
+        "hosting_provider": frozenset(
+            {"host", "cloud", "server", "platform", "environment", "provider", "aws", "gcp", "azure", "vercel", "render", "railway"}
+        ),
+        "deployment_ownership": frozenset({"owner", "manage", "handle", "responsibility", "responsible"}),
+        "cicd_dns_ssl": frozenset({"ci", "cd", "pipeline", "dns", "ssl", "certificate", "domain"}),
+    },
+    "payments": {
+        "payment_methods": frozenset(
+            {"payment", "gateway", "method", "checkout", "provider", "upi", "stripe", "razorpay", "paypal", "paytm", "phonepe", "cashfree", "payu", "square", "adyen", "cod", "card", "wallet"}
+        ),
+        "refunds": frozenset({"refund", "cancellation", "chargeback", "dispute"}),
+        "tax_invoicing": frozenset({"tax", "gst", "vat", "invoice", "receipt"}),
+        "billing_cadence": frozenset({"billing", "cadence", "cycle", "subscription", "monthly", "annual", "tier", "plan"}),
+        "currency": frozenset({"currency", "inr", "usd", "eur"}),
+    },
+    "delivery_fulfillment": {
+        "delivery_zones": frozenset(
+            {"zone", "region", "area", "coverage", "destination", "location", "radius", "local", "nationwide", "international"}
+        ),
+        "delivery_charges": frozenset({"fee", "charge", "cost", "rate", "threshold", "free", "price"}),
+        "courier_method": frozenset(
+            {"courier", "partner", "carrier", "rider", "fleet", "dispatch", "pickup", "fulfillment"}
+        ),
+        "special_handling": frozenset({"perishable", "handling", "cold", "fragile"}),
+    },
+    "maintenance_support": {
+        "support_sla": frozenset({"sla", "support", "maintenance", "retainer", "bug", "backup", "uptime"}),
+        "content_ownership": frozenset({"owner", "content", "data", "update", "manage"}),
+    },
+    "budget": {
+        "budget_amount": frozenset({"budget", "cost", "spend", "cap", "funding", "price"}),
+        "pricing_structure": frozenset({"retainer", "milestone", "installment", "schedule", "structure", "terms"}),
+    },
+    "timeline_constraints": {
+        "launch_date": frozenset({"launch", "release", "deadline", "timeline", "date"}),
+        "milestones": frozenset({"milestone", "phase", "schedule", "cadence", "breakdown"}),
+    },
 }
+
+_SINGLE_TOPIC_INTENT_ALIASES: dict[tuple[str, str], frozenset[str]] = {
+    ("infrastructure_hosting", "hosting_provider"): frozenset(
+        {"host", "cloud", "server", "platform", "environment", "provider", "aws", "gcp", "azure", "vercel", "render", "railway", "deployment"}
+    ),
+    ("payments", "payment_methods"): frozenset(
+        {"payment", "gateway", "method", "checkout", "provider", "upi", "stripe", "razorpay", "paypal", "cod", "card", "wallet"}
+    ),
+    ("budget", "budget_amount"): frozenset({"budget", "cost", "price", "spend", "funding", "cap"}),
+    ("timeline_constraints", "launch_date"): frozenset({"timeline", "deadline", "launch", "release", "date", "schedule"}),
+    ("maintenance_support", "support_sla"): frozenset({"maintenance", "support", "sla", "retainer", "bug", "backup", "uptime"}),
+    ("acceptance_criteria", "acceptance_criteria"): frozenset({"acceptance", "sign", "done", "criteria", "uat", "metric"}),
+}
+
+
+def _question_decision_topics(subfacet: str, tokens: frozenset[str]) -> set[str]:
+    """Identify which distinct decision sub-topics within `subfacet` are referenced by `tokens`."""
+    topic_map = _SUBFACET_DECISION_TOPICS.get(subfacet)
+    if not topic_map:
+        return set()
+    matched = {
+        topic
+        for topic, keywords in topic_map.items()
+        if tokens & keywords
+    }
+    if (
+        subfacet == "infrastructure_hosting"
+        and "deployment" in tokens
+        and not (matched & {"deployment_ownership", "cicd_dns_ssl"})
+    ):
+        matched.add("hosting_provider")
+    if (
+        subfacet == "delivery_fulfillment"
+        and (tokens & {"shipping", "delivery"})
+        and not (matched & {"delivery_zones", "delivery_charges", "special_handling"})
+    ):
+        matched.add("courier_method")
+    return matched
 
 
 def _normalize_question_key(text: str) -> str:
@@ -354,21 +779,97 @@ def _is_semantically_duplicate_question(
     if not prior_list:
         return False
 
-    intent_group = _SUBFACET_INTENT_TOKENS.get(subfacet)
-    has_intent = bool(intent_group and (tokens & intent_group))
+    cur_topics = _question_decision_topics(subfacet, tokens)
+    cur_providers = tokens & _CONCRETE_PAYMENT_PROVIDER_TOKENS if subfacet == "payments" else frozenset()
     for prev in prior_list:
         if not prev:
             continue
+        prev_topics = _question_decision_topics(subfacet, prev)
+        if cur_topics and prev_topics and cur_topics != prev_topics:
+            continue
+        if cur_providers:
+            prev_providers = prev & _CONCRETE_PAYMENT_PROVIDER_TOKENS
+            if prev_providers and not (cur_providers & prev_providers):
+                continue
+
         intersection = len(tokens & prev)
         union = len(tokens | prev)
         min_len = min(len(tokens), len(prev))
         jaccard = intersection / union if union else 0.0
         overlap = intersection / min_len if min_len else 0.0
-        if jaccard >= 0.5 or overlap >= 0.5:
+        if (jaccard >= 0.5 or overlap >= 0.5) and (
+            not cur_topics or not prev_topics or cur_topics == prev_topics
+        ):
             return True
-        if has_intent and intent_group and (prev & intent_group):
-            return True
+
+        if len(cur_topics) == 1 and cur_topics == prev_topics:
+            single_topic = next(iter(cur_topics))
+            intent_group = _SINGLE_TOPIC_INTENT_ALIASES.get((subfacet, single_topic))
+            if intent_group and (tokens & intent_group) and (prev & intent_group):
+                return True
     return False
+
+
+_UNCONFIRMED_PAYMENT_PROVIDER_RE = re.compile(
+    r"\b("
+    r"upi|stripe|razorpay|paypal|paytm|phonepe|cashfree|payu|square|adyen|braintree|"
+    r"apple\s+pay|google\s+pay|cod|cash\s+on\s+delivery|"
+    r"credit\s+cards?|debit\s+cards?|net\s*banking"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_BUDGET_PRICING_SUBTOPIC_RE = re.compile(
+    r"\b(?:pricing\s+structure|retainer|installments?|milestone\s+payments?|payment\s+terms)\b",
+    re.IGNORECASE,
+)
+
+_TIMELINE_MILESTONE_SUBTOPIC_RE = re.compile(
+    r"\b(?:milestones?|phase\s+breakdown|release\s+cadence)\b",
+    re.IGNORECASE,
+)
+
+_ROLE_GRANULAR_PERMISSIONS_RE = re.compile(
+    r"\b(?:granular\s+permissions?|rbac|permission\s+matrix|approval\s+hierarch(?:y|ies))\b",
+    re.IGNORECASE,
+)
+
+_ROLE_PERMISSION_EVIDENCE_RE = re.compile(
+    r"\b(?:permissions?|rbac|approval|matrix|role[- ]based)\b",
+    re.IGNORECASE,
+)
+
+
+def _canonical_payment_providers(text: str) -> set[str]:
+    """Extract canonicalized payment provider identifiers from text."""
+    providers: set[str] = set()
+    for match in _UNCONFIRMED_PAYMENT_PROVIDER_RE.finditer(text):
+        norm = _WHITESPACE_RE.sub(" ", match.group(1).strip().casefold())
+        if norm == "cash on delivery":
+            norm = "cod"
+        elif norm == "credit cards":
+            norm = "credit card"
+        elif norm == "debit cards":
+            norm = "debit card"
+        elif norm == "netbanking":
+            norm = "net banking"
+        providers.add(norm)
+    return providers
+
+
+def _effective_question_subfacet(
+    item: RequirementItem,
+    category_by_id: Mapping[str, str] | None,
+) -> str | None:
+    """Resolve question subfacet while keeping budget commercial-term items separate from checkout payments."""
+    resolved = infer_requirement_subfacet(item, category_by_id)
+    if (
+        resolved == "payments"
+        and (category_by_id or {}).get(item.id) == _BUDGET_CATEGORY
+        and _BUDGET_PRICING_SUBTOPIC_RE.search(f"{item.title} {item.description}")
+    ):
+        return _BUDGET_CATEGORY
+    return resolved
 
 
 _DOWNGRADED_CONFLICT_ID_RE = re.compile(
@@ -460,15 +961,99 @@ def build_clarification_questions(
         used_question_ids.add(generated)
         return generated
 
+    resolved_cats = category_by_id or {}
+    confirmed_items = [req for req in requirements if req.status == RequirementStatus.CONFIRMED]
+
+    def _confirmed_dimension_text(dimension_id: str | None) -> str:
+        if not dimension_id:
+            return ""
+        return " ".join(
+            _combined_item_text(req)
+            for req in confirmed_items
+            if infer_requirement_dimension(req, resolved_cats) == dimension_id
+        )
+
     def _is_answered_in_confirmed_state(item: RequirementItem, subfacet: str | None) -> bool:
         if item.id in target_to_conflict:
             return False
-        if not subfacet or subfacet not in confirmed_subfacets:
-            return False
-        return (
+        if not (
             item.status == RequirementStatus.MISSING
             or item.evidence_status == EvidenceStatus.UNSUPPORTED
+        ):
+            return False
+        if not subfacet or subfacet not in confirmed_subfacets:
+            return False
+
+        inferred_dim = infer_requirement_dimension(item, resolved_cats)
+        item_text = f"{item.title} {item.description}"
+        if (
+            (subfacet == "budget" or resolved_cats.get(item.id) == "budget")
+            and _BUDGET_PRICING_SUBTOPIC_RE.search(item_text)
+            and not _BUDGET_PRICING_SUBTOPIC_RE.search(_confirmed_dimension_text("budget"))
+        ):
+            return False
+        item_topics = _question_decision_topics(
+            subfacet,
+            _question_content_tokens(item_text),
         )
+        eval_requirements: list[RequirementItem] = []
+        for req in requirements:
+            if req.status == RequirementStatus.CONFIRMED:
+                eval_requirements.append(req)
+            elif req.status == RequirementStatus.MISSING:
+                if req.id != item.id:
+                    eval_requirements.append(req)
+            elif req.status == RequirementStatus.UNCLEAR and req.id != item.id:
+                if req.evidence_status != EvidenceStatus.VERIFIED:
+                    continue
+                if infer_requirement_dimension(req, resolved_cats) != inferred_dim:
+                    eval_requirements.append(req)
+                    continue
+                req_subfacet = infer_requirement_subfacet(req, resolved_cats) or subfacet
+                req_topics = _question_decision_topics(
+                    req_subfacet,
+                    _question_content_tokens(f"{req.title} {req.description}"),
+                )
+                if not item_topics or not req_topics or (item_topics & req_topics):
+                    eval_requirements.append(req)
+
+        if not _confirmed_evidence_answers_missing_decision(
+            item,
+            inferred_dim,
+            subfacet,
+            "",
+            eval_requirements,
+            resolved_cats,
+        ):
+            return False
+
+        confirmed_text = _confirmed_dimension_text(inferred_dim)
+        if subfacet == "payments":
+            item_providers = _canonical_payment_providers(item_text)
+            if item_providers:
+                confirmed_providers = _canonical_payment_providers(confirmed_text)
+                if not item_providers.issubset(confirmed_providers):
+                    return False
+        elif subfacet == "infrastructure_hosting":
+            ops_topics = item_topics - {"hosting_provider"}
+            if ops_topics:
+                confirmed_hosting_topics = _question_decision_topics(
+                    "infrastructure_hosting",
+                    _question_content_tokens(confirmed_text),
+                )
+                if not ops_topics.issubset(confirmed_hosting_topics):
+                    return False
+        elif subfacet == "budget" and _BUDGET_PRICING_SUBTOPIC_RE.search(item_text):
+            if not _BUDGET_PRICING_SUBTOPIC_RE.search(confirmed_text):
+                return False
+        elif subfacet == "timeline_constraints" and _TIMELINE_MILESTONE_SUBTOPIC_RE.search(item_text):
+            if not _TIMELINE_MILESTONE_SUBTOPIC_RE.search(confirmed_text):
+                return False
+        elif subfacet == "users_roles" and _ROLE_GRANULAR_PERMISSIONS_RE.search(item_text):
+            if not _ROLE_PERMISSION_EVIDENCE_RE.search(confirmed_text):
+                return False
+
+        return True
 
     def _is_secondary_downgraded_conflict_sibling(item: RequirementItem) -> bool:
         if item.id in target_to_conflict or not item.evidence_note:
@@ -476,10 +1061,8 @@ def build_clarification_questions(
         match = _DOWNGRADED_CONFLICT_ID_RE.search(item.evidence_note)
         return bool(match and match.group("conflict_id") in active_conflict_ids)
 
-    suggestions: dict[str, tuple[str, str]] = {
-        **(suggested_questions or {}),
-        **(conflict_questions or {}),
-    }
+    suggested_questions_map: dict[str, tuple[str, str]] = dict(suggested_questions or {})
+    conflict_questions_map: dict[str, tuple[str, str]] = dict(conflict_questions or {})
     for idx, candidate in enumerate(candidates, start=1):
         raw_target = candidate.target_item_id.strip()
         resolved_target = (id_mapping or {}).get(raw_target, raw_target)
@@ -498,11 +1081,15 @@ def build_clarification_questions(
             continue
 
         is_conflict_target = target_item.id in target_to_conflict
-        if not is_conflict_target and _is_explicitly_out_of_current_scope(target_item):
+        if is_conflict_target:
+            # Reserve conflict-assigned requirements strictly for conflict-specific questions in Loop 2.
+            continue
+
+        if _is_explicitly_out_of_current_scope(target_item):
             covered_item_ids.add(target_item.id)
             continue
 
-        subfacet = infer_requirement_subfacet(target_item, category_by_id)
+        subfacet = _effective_question_subfacet(target_item, category_by_id)
         if _is_answered_in_confirmed_state(target_item, subfacet):
             covered_item_ids.add(target_item.id)
             continue
@@ -510,19 +1097,20 @@ def build_clarification_questions(
         question_key = _normalize_question_key(candidate.question)
         if target_item.id in covered_item_ids:
             continue
-        if not is_conflict_target and question_key in seen_question_keys:
+        if question_key in seen_question_keys:
             # Avoid emitting a redundant fallback when Gemini repeats the same question for an overlapping item.
-            if target_item.id not in suggestions:
+            if target_item.id not in suggested_questions_map:
                 covered_item_ids.add(target_item.id)
             continue
 
         content_tokens = _question_content_tokens(candidate.question)
-        if not is_conflict_target and _is_semantically_duplicate_question(
+        if _is_semantically_duplicate_question(
             subfacet,
             content_tokens,
             seen_topic_tokens,
         ):
-            covered_item_ids.add(target_item.id)
+            if target_item.id not in suggested_questions_map:
+                covered_item_ids.add(target_item.id)
             continue
 
         question_id = _next_question_id(candidate.id, idx)
@@ -535,7 +1123,7 @@ def build_clarification_questions(
                 target_item_id=target_item.id,
                 target_status=target_item.status,
                 rationale=rationale,
-                linked_conflict_id=target_to_conflict.get(target_item.id),
+                linked_conflict_id=None,
             )
         )
         covered_item_ids.add(target_item.id)
@@ -555,18 +1143,20 @@ def build_clarification_questions(
             covered_item_ids.add(item.id)
             continue
 
-        subfacet = infer_requirement_subfacet(item, category_by_id)
+        subfacet = _effective_question_subfacet(item, category_by_id)
         if _is_answered_in_confirmed_state(item, subfacet):
             covered_item_ids.add(item.id)
             continue
 
         linked_conflict_id = target_to_conflict.get(item.id)
-        if item.id in suggestions:
-            prompt, rationale = suggestions[item.id]
+        if linked_conflict_id and item.id in conflict_questions_map:
+            prompt, rationale = conflict_questions_map[item.id]
         elif linked_conflict_id and linked_conflict_id in conflict_by_id:
             conflict_obj = conflict_by_id[linked_conflict_id]
             prompt = f"How should conflicting requirements for '{conflict_obj.title}' be resolved?"
             rationale = conflict_obj.explanation
+        elif item.id in suggested_questions_map:
+            prompt, rationale = suggested_questions_map[item.id]
         elif item.status == RequirementStatus.UNCLEAR:
             prompt = f"What specific scope, constraints, or acceptance details are expected for '{item.title}'?"
             rationale = item.description
@@ -685,7 +1275,7 @@ def is_deliverable_eligible(
     ):
         return False
 
-    if OUT_OF_CURRENT_SCOPE_RE.search(combined) or _NEGATED_TITLE_EXCLUSION_RE.search(title):
+    if _has_applicable_scope_exclusion(item) or _NEGATED_TITLE_EXCLUSION_RE.search(title):
         return False
 
     non_deliverable_title = bool(_SCOPE_CONSTRAINT_TITLE_RE.search(title) or not _FEATURE_NOUN_GUARD_RE.search(title))

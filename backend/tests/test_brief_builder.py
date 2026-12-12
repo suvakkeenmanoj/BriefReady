@@ -1060,6 +1060,14 @@ def test_conditional_overlap_question_exempted_from_confirmed_subfacet_suppressi
 
     questions, warnings = build_clarification_questions(
         requirements,
+        candidates=[
+            ExtractedClarificationCandidate(
+                id="cq-ordinary-ship",
+                question="Which regions count as standard shipping zones?",
+                target_item_id="req-conflict-conf-1",
+                rationale="Ordinary candidate competing on the conflict target.",
+            )
+        ],
         conflicts=[conflict],
         conflict_target_by_id={"conf-1": "req-conflict-conf-1"},
         conflict_questions={
@@ -1079,3 +1087,753 @@ def test_conditional_overlap_question_exempted_from_confirmed_subfacet_suppressi
     assert len(questions) == 1
     assert questions[0].target_item_id == "req-conflict-conf-1"
     assert questions[0].linked_conflict_id == "conf-1"
+    assert (
+        questions[0].question
+        == "Do premium members still pay the ₹100 large appliance handling charge?"
+    )
+
+    # Also verify direct exemption at _is_answered_in_confirmed_state when subfacet IS in confirmed_subfacets
+    pay_confirmed = RequirementItem(
+        id="req-upi-ok",
+        title="UPI Checkout",
+        description="Accept UPI payments.",
+        status=RequirementStatus.CONFIRMED,
+        evidence_quote="accept UPI",
+        evidence_status=EvidenceStatus.VERIFIED,
+    )
+    pay_dup_missing = RequirementItem(
+        id="req-pay-dup-ctrl",
+        title="Payment Gateway",
+        description="Payment gateway missing.",
+        status=RequirementStatus.MISSING,
+        evidence_quote=None,
+        evidence_status=EvidenceStatus.NOT_APPLICABLE,
+    )
+    pay_conflict_item = RequirementItem(
+        id="req-pay-conflict",
+        title="Payment Gateway Conflict",
+        description="Conflicting payment requirement.",
+        status=RequirementStatus.UNCLEAR,
+        evidence_quote=None,
+        evidence_status=EvidenceStatus.UNSUPPORTED,
+    )
+    pay_conflict = ConflictItem(
+        conflict_id="conf-pay-ex",
+        title="Payment Conflict",
+        involved_requirement_ids=["req-pay-conflict"],
+        relationship=ConflictRelationship.CONTRADICTION,
+        explanation="Conflicting payment rules.",
+        evidence_items=[
+            EvidenceItem(
+                source_id=EvidenceSourceId.ORIGINAL_REQUEST,
+                quote="Accept online UPI payments only.",
+                start_offset=0,
+                end_offset=32,
+                verification_status=EvidenceStatus.VERIFIED,
+            ),
+            EvidenceItem(
+                source_id=EvidenceSourceId.ORIGINAL_REQUEST,
+                quote="Do not accept any online payments.",
+                start_offset=33,
+                end_offset=67,
+                verification_status=EvidenceStatus.VERIFIED,
+            ),
+        ],
+        resolution_status=ConflictResolutionStatus.UNRESOLVED,
+    )
+    pay_questions, pay_warnings = build_clarification_questions(
+        [pay_confirmed, pay_dup_missing, pay_conflict_item],
+        conflicts=[pay_conflict],
+        conflict_target_by_id={"conf-pay-ex": "req-pay-conflict"},
+        conflict_questions={
+            "req-pay-conflict": (
+                "Which payment gateway rule should apply?",
+                pay_conflict.explanation,
+            )
+        },
+        category_by_id={
+            "req-upi-ok": "payments",
+            "req-pay-dup-ctrl": "payments",
+            "req-pay-conflict": "payments",
+        },
+    )
+    assert pay_warnings == []
+    assert [q.target_item_id for q in pay_questions] == ["req-pay-conflict"]
+    assert pay_questions[0].linked_conflict_id == "conf-pay-ex"
+    assert pay_questions[0].question == "Which payment gateway rule should apply?"
+
+
+def test_distinct_hosting_payment_and_delivery_subdecision_questions_not_deduplicated() -> None:
+    """Major #1: distinct sub-decisions within hosting, payments, and delivery are kept; paraphrased duplicates recover distinct suggestions."""
+    # Pair 1: infrastructure_hosting distinct sub-decisions (provider vs ownership vs CI/CD & SSL)
+    hosting_reqs = [
+        RequirementItem(
+            id="req-host-prov",
+            title="Hosting Provider",
+            description="Where should we host the app?",
+            status=RequirementStatus.MISSING,
+            evidence_status=EvidenceStatus.NOT_APPLICABLE,
+        ),
+        RequirementItem(
+            id="req-deploy-own",
+            title="Deployment Ownership",
+            description="Who owns deployment?",
+            status=RequirementStatus.MISSING,
+            evidence_status=EvidenceStatus.NOT_APPLICABLE,
+        ),
+        RequirementItem(
+            id="req-cicd-ssl",
+            title="CI/CD and SSL",
+            description="CI/CD pipelines and SSL setup.",
+            status=RequirementStatus.MISSING,
+            evidence_status=EvidenceStatus.NOT_APPLICABLE,
+        ),
+    ]
+    hosting_candidates = [
+        ExtractedClarificationCandidate(
+            id="q-h1",
+            question="Where should we host?",
+            target_item_id="req-host-prov",
+        ),
+        ExtractedClarificationCandidate(
+            id="q-h2",
+            question="Who owns deployment?",
+            target_item_id="req-deploy-own",
+        ),
+        ExtractedClarificationCandidate(
+            id="q-h3",
+            question="Do we need CI/CD or SSL configuration?",
+            target_item_id="req-cicd-ssl",
+        ),
+    ]
+    hosting_cats = {req.id: "infrastructure_hosting" for req in hosting_reqs}
+    hosting_qs, hosting_warnings = build_clarification_questions(
+        hosting_reqs,
+        hosting_candidates,
+        category_by_id=hosting_cats,
+    )
+    assert hosting_warnings == []
+    assert [q.target_item_id for q in hosting_qs] == [
+        "req-host-prov",
+        "req-deploy-own",
+        "req-cicd-ssl",
+    ]
+
+    # Pair 2: paraphrased duplicate candidate hits L520-526 and recovers distinct completeness fallback in Loop 2
+    recovery_qs, recovery_warnings = build_clarification_questions(
+        hosting_reqs[:2],
+        candidates=[
+            ExtractedClarificationCandidate(
+                id="q-host-1",
+                question="Where should we host?",
+                target_item_id="req-host-prov",
+            ),
+            ExtractedClarificationCandidate(
+                id="q-host-dup-paraphrase",
+                question="Which cloud server should host the app?",
+                target_item_id="req-deploy-own",
+            ),
+        ],
+        suggested_questions={
+            "req-deploy-own": (
+                "Who owns deployment and CI/CD?",
+                "Deployment responsibility and pipeline ownership must be assigned.",
+            )
+        },
+        category_by_id={
+            "req-host-prov": "infrastructure_hosting",
+            "req-deploy-own": "infrastructure_hosting",
+        },
+    )
+    assert recovery_warnings == []
+    assert [q.target_item_id for q in recovery_qs] == ["req-host-prov", "req-deploy-own"]
+    assert recovery_qs[1].question == "Who owns deployment and CI/CD?"
+
+    # Pair 3: payments distinct sub-decisions + true payment-methods duplicate deduplication
+    pay_reqs = [
+        RequirementItem(
+            id="req-pay-gw",
+            title="Payment Gateway",
+            description="Select checkout payment gateway.",
+            status=RequirementStatus.MISSING,
+            evidence_status=EvidenceStatus.NOT_APPLICABLE,
+        ),
+        RequirementItem(
+            id="req-pay-ref",
+            title="Refund Policy",
+            description="Order refund and cancellation policy.",
+            status=RequirementStatus.MISSING,
+            evidence_status=EvidenceStatus.NOT_APPLICABLE,
+        ),
+        RequirementItem(
+            id="req-pay-tax",
+            title="Tax & Invoicing",
+            description="GST and customer invoices.",
+            status=RequirementStatus.MISSING,
+            evidence_status=EvidenceStatus.NOT_APPLICABLE,
+        ),
+        RequirementItem(
+            id="req-pay-dup",
+            title="Checkout Payment Methods",
+            description="Payment methods at checkout.",
+            status=RequirementStatus.MISSING,
+            evidence_status=EvidenceStatus.NOT_APPLICABLE,
+        ),
+    ]
+    pay_candidates = [
+        ExtractedClarificationCandidate(
+            id="q-p1",
+            question="Which payment gateway should checkout support?",
+            target_item_id="req-pay-gw",
+        ),
+        ExtractedClarificationCandidate(
+            id="q-p2",
+            question="What refund policy applies to orders?",
+            target_item_id="req-pay-ref",
+        ),
+        ExtractedClarificationCandidate(
+            id="q-p3",
+            question="What tax and invoicing rules apply?",
+            target_item_id="req-pay-tax",
+        ),
+        ExtractedClarificationCandidate(
+            id="q-p4",
+            question="What payment gateway and methods do you want for checkout?",
+            target_item_id="req-pay-dup",
+        ),
+    ]
+    pay_qs, pay_warnings = build_clarification_questions(
+        pay_reqs,
+        pay_candidates,
+        category_by_id={req.id: "payments" for req in pay_reqs},
+    )
+    assert pay_warnings == []
+    assert [q.target_item_id for q in pay_qs] == ["req-pay-gw", "req-pay-ref", "req-pay-tax"]
+
+    # Pair 4: delivery_fulfillment distinct sub-decisions (zones vs charges vs courier partners)
+    del_reqs = [
+        RequirementItem(
+            id="req-del-zone",
+            title="Shipping Zones",
+            description="Regions where orders ship.",
+            status=RequirementStatus.MISSING,
+            evidence_status=EvidenceStatus.NOT_APPLICABLE,
+        ),
+        RequirementItem(
+            id="req-del-fee",
+            title="Delivery Charges",
+            description="Shipping charge rules.",
+            status=RequirementStatus.MISSING,
+            evidence_status=EvidenceStatus.NOT_APPLICABLE,
+        ),
+        RequirementItem(
+            id="req-del-courier",
+            title="Courier Partners",
+            description="External courier carrier integration.",
+            status=RequirementStatus.MISSING,
+            evidence_status=EvidenceStatus.NOT_APPLICABLE,
+        ),
+    ]
+    del_candidates = [
+        ExtractedClarificationCandidate(
+            id="q-d1",
+            question="Which shipping zones do you support?",
+            target_item_id="req-del-zone",
+        ),
+        ExtractedClarificationCandidate(
+            id="q-d2",
+            question="What are the delivery charges?",
+            target_item_id="req-del-fee",
+        ),
+        ExtractedClarificationCandidate(
+            id="q-d3",
+            question="Which courier partners should we integrate?",
+            target_item_id="req-del-courier",
+        ),
+    ]
+    del_qs, del_warnings = build_clarification_questions(
+        del_reqs,
+        del_candidates,
+        category_by_id={req.id: "delivery_fulfillment" for req in del_reqs},
+    )
+    assert del_warnings == []
+    assert [q.target_item_id for q in del_qs] == [
+        "req-del-zone",
+        "req-del-fee",
+        "req-del-courier",
+    ]
+
+
+def test_conflict_target_reservation_preserves_conflict_prompt_over_ordinary_candidate() -> None:
+    """Major #3: conflict-targeted requirements reject competing ordinary candidates and generic suggestions."""
+    reqs = [
+        RequirementItem(
+            id="req-free",
+            title="Free Shipping",
+            description="Contradicts ₹50 shipping fee.",
+            status=RequirementStatus.UNCLEAR,
+            evidence_quote="Shipping is free for all orders.",
+            evidence_status=EvidenceStatus.VERIFIED,
+            evidence_note="Downgraded from CONFIRMED due to unresolved conflict (conf-ship).",
+        ),
+        RequirementItem(
+            id="req-colors",
+            title="Brand Colors",
+            description="Color palette is missing.",
+            status=RequirementStatus.MISSING,
+            evidence_status=EvidenceStatus.NOT_APPLICABLE,
+        ),
+    ]
+    conflict = ConflictItem(
+        conflict_id="conf-ship",
+        title="Free Shipping vs. Order Fee",
+        involved_requirement_ids=["req-free"],
+        relationship=ConflictRelationship.CONTRADICTION,
+        explanation="Free shipping contradicts charging ₹50 under ₹2,000.",
+        evidence_items=[
+            EvidenceItem(
+                source_id=EvidenceSourceId.ORIGINAL_REQUEST,
+                quote="Shipping is free for all orders.",
+                start_offset=0,
+                end_offset=32,
+                verification_status=EvidenceStatus.VERIFIED,
+            ),
+            EvidenceItem(
+                source_id=EvidenceSourceId.ORIGINAL_REQUEST,
+                quote="Shipping costs ₹50 for orders below ₹2,000.",
+                start_offset=33,
+                end_offset=76,
+                verification_status=EvidenceStatus.VERIFIED,
+            ),
+        ],
+        resolution_status=ConflictResolutionStatus.UNRESOLVED,
+    )
+    candidates = [
+        ExtractedClarificationCandidate(
+            id="cq-ordinary-free",
+            question="Which destinations qualify for free shipping?",
+            target_item_id="req-free",
+            rationale="Ordinary non-conflict candidate.",
+        ),
+        ExtractedClarificationCandidate(
+            id="cq-colors",
+            question="Which brand colors do you prefer?",
+            target_item_id="req-colors",
+        ),
+    ]
+
+    qs_explicit, warnings = build_clarification_questions(
+        reqs,
+        candidates=candidates,
+        conflicts=[conflict],
+        conflict_target_by_id={"conf-ship": "req-free"},
+        conflict_questions={
+            "req-free": (
+                "Should shipping be free on all orders, or ₹50 below ₹2,000?",
+                conflict.explanation,
+            )
+        },
+        suggested_questions={
+            "req-free": (
+                "Generic delivery zones suggestion?",
+                "Non-conflict fallback should lose to conflict prompt.",
+            )
+        },
+    )
+    assert warnings == []
+    by_target = {q.target_item_id: q for q in qs_explicit}
+    assert set(by_target.keys()) == {"req-free", "req-colors"}
+    assert (
+        by_target["req-free"].question
+        == "Should shipping be free on all orders, or ₹50 below ₹2,000?"
+    )
+    assert by_target["req-free"].linked_conflict_id == "conf-ship"
+    assert by_target["req-colors"].question == "Which brand colors do you prefer?"
+    assert by_target["req-colors"].linked_conflict_id is None
+
+    # Direct caller subcase: conflict_questions=None still beats generic suggested_questions on a conflict target
+    qs_fallback, fallback_warnings = build_clarification_questions(
+        reqs,
+        candidates=candidates,
+        conflicts=[conflict],
+        conflict_target_by_id={"conf-ship": "req-free"},
+        conflict_questions=None,
+        suggested_questions={
+            "req-free": (
+                "Generic delivery zones suggestion?",
+                "Should never override deterministic conflict prompt.",
+            )
+        },
+    )
+    assert fallback_warnings == []
+    by_target_fb = {q.target_item_id: q for q in qs_fallback}
+    assert (
+        by_target_fb["req-free"].question
+        == "How should conflicting requirements for 'Free Shipping vs. Order Fee' be resolved?"
+    )
+    assert by_target_fb["req-free"].linked_conflict_id == "conf-ship"
+    assert by_target_fb["req-colors"].linked_conflict_id is None
+
+
+def test_confirmed_subfacet_keeps_distinct_missing_and_unsupported_subdecisions() -> None:
+    """Major #2 & Wave B handoff: confirmed subfacets keep unconfirmed sub-decisions/providers while suppressing duplicates."""
+    reqs = [
+        RequirementItem(
+            id="req-pay-upi",
+            title="UPI Checkout",
+            description="Accept UPI.",
+            status=RequirementStatus.CONFIRMED,
+            evidence_quote="accept UPI",
+            evidence_status=EvidenceStatus.VERIFIED,
+        ),
+        RequirementItem(
+            id="req-pay-refund-unsup",
+            title="30-Day Refund Window",
+            description="Refund window claim.",
+            status=RequirementStatus.UNCLEAR,
+            evidence_quote=None,
+            evidence_status=EvidenceStatus.UNSUPPORTED,
+        ),
+        RequirementItem(
+            id="req-pay-stripe-unsup",
+            title="Stripe Integration",
+            description="Integrate Stripe checkout.",
+            status=RequirementStatus.UNCLEAR,
+            evidence_quote=None,
+            evidence_status=EvidenceStatus.UNSUPPORTED,
+        ),
+        RequirementItem(
+            id="req-pay-tax-miss",
+            title="Tax & GST Rules",
+            description="Tax and GST invoicing rules unspecified.",
+            status=RequirementStatus.MISSING,
+            evidence_status=EvidenceStatus.NOT_APPLICABLE,
+        ),
+        RequirementItem(
+            id="req-pay-methods-dup",
+            title="Payment Methods",
+            description="Select payment methods.",
+            status=RequirementStatus.MISSING,
+            evidence_status=EvidenceStatus.NOT_APPLICABLE,
+        ),
+        RequirementItem(
+            id="req-pay-upi-dup",
+            title="UPI Support",
+            description="Clarify UPI support.",
+            status=RequirementStatus.UNCLEAR,
+            evidence_quote=None,
+            evidence_status=EvidenceStatus.UNSUPPORTED,
+        ),
+        RequirementItem(
+            id="req-host-railway",
+            title="Railway Hosting",
+            description="Deploy on Railway.",
+            status=RequirementStatus.CONFIRMED,
+            evidence_quote="Deploy on Railway",
+            evidence_status=EvidenceStatus.VERIFIED,
+        ),
+        RequirementItem(
+            id="req-host-ops-miss",
+            title="CI/CD & Deployment Ownership",
+            description="Clarify CI/CD and deployment ownership.",
+            status=RequirementStatus.MISSING,
+            evidence_status=EvidenceStatus.NOT_APPLICABLE,
+        ),
+        RequirementItem(
+            id="req-host-dup",
+            title="Hosting Provider",
+            description="Where to host the application.",
+            status=RequirementStatus.MISSING,
+            evidence_status=EvidenceStatus.NOT_APPLICABLE,
+        ),
+        RequirementItem(
+            id="req-del-conf",
+            title="Nationwide Shipping Rate",
+            description="Nationwide shipping costs ₹50.",
+            status=RequirementStatus.CONFIRMED,
+            evidence_quote="Nationwide shipping costs ₹50",
+            evidence_status=EvidenceStatus.VERIFIED,
+        ),
+        RequirementItem(
+            id="req-del-courier-miss",
+            title="Courier Partners",
+            description="Which courier partners to integrate.",
+            status=RequirementStatus.MISSING,
+            evidence_status=EvidenceStatus.NOT_APPLICABLE,
+        ),
+        RequirementItem(
+            id="req-del-fee-dup",
+            title="Shipping Fee",
+            description="Shipping fee amount.",
+            status=RequirementStatus.MISSING,
+            evidence_status=EvidenceStatus.NOT_APPLICABLE,
+        ),
+        RequirementItem(
+            id="req-bud-conf",
+            title="Project Budget",
+            description="Total budget is ₹75,000.",
+            status=RequirementStatus.CONFIRMED,
+            evidence_quote="Total budget is ₹75,000",
+            evidence_status=EvidenceStatus.VERIFIED,
+        ),
+        RequirementItem(
+            id="req-bud-struct-miss",
+            title="Pricing Structure & Milestone Retainer",
+            description="Clarify pricing structure and retainer installments.",
+            status=RequirementStatus.MISSING,
+            evidence_status=EvidenceStatus.NOT_APPLICABLE,
+        ),
+        RequirementItem(
+            id="req-bud-dup",
+            title="Total Budget",
+            description="Budget is missing.",
+            status=RequirementStatus.MISSING,
+            evidence_status=EvidenceStatus.NOT_APPLICABLE,
+        ),
+        RequirementItem(
+            id="req-time-conf",
+            title="Launch Timeline",
+            description="Launch within 6 weeks.",
+            status=RequirementStatus.CONFIRMED,
+            evidence_quote="Launch within 6 weeks",
+            evidence_status=EvidenceStatus.VERIFIED,
+        ),
+        RequirementItem(
+            id="req-time-ms-miss",
+            title="Release Milestones & Cadence",
+            description="Define interim milestones and release cadence.",
+            status=RequirementStatus.MISSING,
+            evidence_status=EvidenceStatus.NOT_APPLICABLE,
+        ),
+        RequirementItem(
+            id="req-time-dup",
+            title="Target Launch Date",
+            description="Target launch date.",
+            status=RequirementStatus.MISSING,
+            evidence_status=EvidenceStatus.NOT_APPLICABLE,
+        ),
+        RequirementItem(
+            id="req-roles-conf",
+            title="Admin & Customer Accounts",
+            description="Admin dashboard and customer accounts.",
+            status=RequirementStatus.CONFIRMED,
+            evidence_quote="admin dashboard and customer accounts",
+            evidence_status=EvidenceStatus.VERIFIED,
+        ),
+        RequirementItem(
+            id="req-roles-rbac-miss",
+            title="Granular Permissions & RBAC",
+            description="Clarify granular permissions and approval hierarchy.",
+            status=RequirementStatus.MISSING,
+            evidence_status=EvidenceStatus.NOT_APPLICABLE,
+        ),
+    ]
+    cats = {
+        "req-pay-upi": "payments",
+        "req-pay-refund-unsup": "payments",
+        "req-pay-stripe-unsup": "payments",
+        "req-pay-tax-miss": "payments",
+        "req-pay-methods-dup": "payments",
+        "req-pay-upi-dup": "payments",
+        "req-host-railway": "infrastructure_hosting",
+        "req-host-ops-miss": "infrastructure_hosting",
+        "req-host-dup": "infrastructure_hosting",
+        "req-del-conf": "delivery_fulfillment",
+        "req-del-courier-miss": "delivery_fulfillment",
+        "req-del-fee-dup": "delivery_fulfillment",
+        "req-bud-conf": "budget",
+        "req-bud-struct-miss": "budget",
+        "req-bud-dup": "budget",
+        "req-time-conf": "timeline_constraints",
+        "req-time-ms-miss": "timeline_constraints",
+        "req-time-dup": "timeline_constraints",
+        "req-roles-conf": "users_roles",
+        "req-roles-rbac-miss": "users_roles",
+    }
+
+    qs, warnings = build_clarification_questions(reqs, category_by_id=cats)
+    assert warnings == []
+    assert [q.target_item_id for q in qs] == [
+        "req-pay-refund-unsup",
+        "req-pay-stripe-unsup",
+        "req-pay-tax-miss",
+        "req-host-ops-miss",
+        "req-del-courier-miss",
+        "req-bud-struct-miss",
+        "req-time-ms-miss",
+        "req-roles-rbac-miss",
+    ]
+
+    # Confirmed Cash on Delivery canonicalizes cleanly with duplicate UNSUPPORTED COD Support;
+    # budget-tagged milestone payment terms stay protected even alongside confirmed UPI + confirmed budget
+    cod_reqs = [
+        RequirementItem(
+            id="req-cod-ok",
+            title="Cash on Delivery",
+            description="Accept Cash on Delivery.",
+            status=RequirementStatus.CONFIRMED,
+            evidence_quote="accept cash on delivery",
+            evidence_status=EvidenceStatus.VERIFIED,
+        ),
+        RequirementItem(
+            id="req-cod-dup",
+            title="COD Support",
+            description="Support COD payments.",
+            status=RequirementStatus.UNCLEAR,
+            evidence_quote=None,
+            evidence_status=EvidenceStatus.UNSUPPORTED,
+        ),
+        RequirementItem(
+            id="req-bud-ok-2",
+            title="Project Budget",
+            description="Total budget is ₹75,000.",
+            status=RequirementStatus.CONFIRMED,
+            evidence_quote="Total budget is ₹75,000",
+            evidence_status=EvidenceStatus.VERIFIED,
+        ),
+        RequirementItem(
+            id="req-bud-terms-miss",
+            title="Commercial Payment Terms",
+            description="Clarify pricing structure and milestone payment schedule.",
+            status=RequirementStatus.MISSING,
+            evidence_status=EvidenceStatus.NOT_APPLICABLE,
+        ),
+    ]
+    cod_qs, _ = build_clarification_questions(
+        cod_reqs,
+        category_by_id={
+            "req-cod-ok": "payments",
+            "req-cod-dup": "payments",
+            "req-bud-ok-2": "budget",
+            "req-bud-terms-miss": "budget",
+        },
+    )
+    assert [q.target_item_id for q in cod_qs] == ["req-bud-terms-miss"]
+
+
+def test_capability_scoped_exclusion_retains_unrelated_deliverable_while_blocking_excluded_capability() -> None:
+    """Major #4: OUT_OF_CURRENT_SCOPE_RE removes named/anaphoric excluded capabilities without dropping unrelated deliverables."""
+
+    def _ev(quote: str, offset: int = 0) -> EvidenceItem:
+        return EvidenceItem(
+            source_id=EvidenceSourceId.ORIGINAL_REQUEST,
+            quote=quote,
+            start_offset=offset,
+            end_offset=offset + len(quote),
+            verification_status=EvidenceStatus.VERIFIED,
+        )
+
+    req_sheet = RequirementItem(
+        id="req-sheet",
+        title="Spreadsheet Export",
+        description="Include spreadsheet export.",
+        status=RequirementStatus.CONFIRMED,
+        evidence_quote="Include spreadsheet export",
+        evidence_status=EvidenceStatus.VERIFIED,
+        evidence_items=[
+            _ev("Include spreadsheet export", 0),
+            _ev("PDF export is not part of the current scope.", 40),
+        ],
+    )
+    req_sheet_unclear = RequirementItem(
+        id="req-sheet-unclear",
+        title="Spreadsheet Columns",
+        description="Clarify columns to export in spreadsheet.",
+        status=RequirementStatus.UNCLEAR,
+        evidence_quote="spreadsheet columns",
+        evidence_status=EvidenceStatus.VERIFIED,
+        evidence_items=[
+            _ev("spreadsheet columns", 0),
+            _ev("PDF export is not part of the current scope.", 30),
+        ],
+    )
+    req_sheet_multiclause = RequirementItem(
+        id="req-sheet-multiclause",
+        title="Spreadsheet Export",
+        description="Include spreadsheet export.",
+        status=RequirementStatus.CONFIRMED,
+        evidence_quote="Include spreadsheet export",
+        evidence_status=EvidenceStatus.VERIFIED,
+        evidence_items=[
+            _ev("Include spreadsheet export", 0),
+            _ev("We consider PDF export. This feature is not part of the current scope.", 40),
+        ],
+    )
+    req_pdf_orders = RequirementItem(
+        id="req-pdf-orders",
+        title="PDF Export",
+        description="Generate PDF export.",
+        status=RequirementStatus.CONFIRMED,
+        evidence_quote="PDF export for orders is not part of the current scope.",
+        evidence_status=EvidenceStatus.VERIFIED,
+    )
+    req_csv = RequirementItem(
+        id="req-csv",
+        title="CSV File Download",
+        description="Download CSV.",
+        status=RequirementStatus.CONFIRMED,
+        evidence_quote="PDF and CSV export are not part of the current scope.",
+        evidence_status=EvidenceStatus.VERIFIED,
+    )
+    req_and_anaphora = RequirementItem(
+        id="req-and-anaphora",
+        title="Google Analytics",
+        description="Track analytics.",
+        status=RequirementStatus.CONFIRMED,
+        evidence_quote="We may consider Google Analytics later, and it is not part of the current scope.",
+        evidence_status=EvidenceStatus.VERIFIED,
+    )
+    req_this_feature = RequirementItem(
+        id="req-this-feature",
+        title="Google Analytics",
+        description="Track analytics.",
+        status=RequirementStatus.CONFIRMED,
+        evidence_quote="We may consider Google Analytics. This feature is not part of the current scope.",
+        evidence_status=EvidenceStatus.VERIFIED,
+    )
+    req_export_func = RequirementItem(
+        id="req-export-func",
+        title="Spreadsheet Export",
+        description="Include export.",
+        status=RequirementStatus.CONFIRMED,
+        evidence_quote="Export functionality is not part of the current scope.",
+        evidence_status=EvidenceStatus.VERIFIED,
+    )
+    req_pron = RequirementItem(
+        id="req-pron",
+        title="Google Analytics",
+        description="Analytics.",
+        status=RequirementStatus.CONFIRMED,
+        evidence_quote="We may consider Google Analytics later, but it is not part of the current scope.",
+        evidence_status=EvidenceStatus.VERIFIED,
+    )
+    req_ambiguous_foreign = RequirementItem(
+        id="req-ambig-foreign",
+        title="Spreadsheet Export",
+        description="Include spreadsheet export.",
+        status=RequirementStatus.CONFIRMED,
+        evidence_quote="Include spreadsheet export",
+        evidence_status=EvidenceStatus.VERIFIED,
+        evidence_items=[
+            _ev("Include spreadsheet export", 0),
+            _ev("Legacy accounting ledger exports are not part of the current scope.", 40),
+        ],
+    )
+
+    assert is_deliverable_eligible(req_sheet) is True
+    assert is_deliverable_eligible(req_sheet_multiclause) is True
+    assert is_deliverable_eligible(req_ambiguous_foreign) is True
+    assert is_deliverable_eligible(req_pdf_orders) is False
+    assert is_deliverable_eligible(req_csv) is False
+    assert is_deliverable_eligible(req_and_anaphora) is False
+    assert is_deliverable_eligible(req_this_feature) is False
+    assert is_deliverable_eligible(req_export_func) is False
+    assert is_deliverable_eligible(req_pron) is False
+
+    brief = build_project_brief(
+        [req_sheet, req_pdf_orders, req_csv, req_and_anaphora, req_this_feature, req_export_func, req_pron]
+    )
+    assert [d.source_requirement_id for d in brief.deliverables] == ["req-sheet"]
+
+    qs_sheet, _ = build_clarification_questions([req_sheet_unclear])
+    assert [q.target_item_id for q in qs_sheet] == ["req-sheet-unclear"]
