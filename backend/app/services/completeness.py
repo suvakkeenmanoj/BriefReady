@@ -469,6 +469,7 @@ _DELIVERY_ZONES_RE = re.compile(
 _DELIVERY_CHARGES_RE = re.compile(
     r"\b("
     r"delivery\s+(?:fee|fees|charge|charges)|shipping\s+(?:fee|fees|cost|rates?|charges?)"
+    r"|no\s+(?:shipping|delivery)\s+(?:fee|fees|charge|charges|cost|costs|surcharge|surcharges)\b"
     r"|free\s+(?:shipping|delivery)(?:\s+above\s+\S+)?|flat[- ]rate\s+(?:shipping|delivery)"
     r")\b",
     re.IGNORECASE,
@@ -485,7 +486,10 @@ _DELIVERY_FULFILLMENT_METHOD_RE = re.compile(
 )
 
 _DELIVERY_PICKUP_ONLY_RE = re.compile(
-    r"\b(local\s+pickup\s+only|pickup\s+only|no\s+(?:shipping|delivery))\b",
+    r"\b("
+    r"local\s+pickup\s+only|pickup\s+only"
+    r"|no\s+(?:shipping|delivery)(?!\s+(?:fee|fees|charge|charges|cost|costs|surcharge|surcharges|rate|rates|minimum|threshold|limit)s?\b)\b"
+    r")\b",
     re.IGNORECASE,
 )
 
@@ -1122,7 +1126,9 @@ _PAYMENT_DEFERRAL_CLAUSE_SPLIT_RE = re.compile(
     r"|(?:\s*,\s*|\s+)(?:but|however|though|although|while)\s+"
     r"|,\s*yet\s+"
     r"|,\s*(?=(?:(?:maybe|might|could)|(?:we|they|i)\s+(?:may|might|could))\s+(?:add|integrate|include|defer|enable|support|connect)\b)"
-    r"|\s+\band\s+(?=(?:maybe|might|could|later|(?:we|they|i)\s+(?:may|might|could)|add|integrate|defer|phase\s*2)\b))",
+    r"|\s+\band\s+(?=(?:maybe|might|could|later|(?:we|they|i)\s+(?:may|might|could)|add|integrate|defer|phase\s*2)\b)"
+    r"|\s*,\s*(?=(?:do|does|did|will|would|can|could|should)\s+not\b|(?:don'?t|doesn'?t|didn'?t|won'?t|never|no|without|exclud(?:e|ing)|avoid(?:ing)?|skip(?:ping)?)\b|not\s+(?:using|use|accepting|including|supporting|via|for\s+now|upi|stripe|razorpay|paypal|payu|cashfree|phonepe|paytm|square|adyen|braintree|apple\s+pay|google\s+pay|cod|cards?|wallets?|net\s*banking)\b)"
+    r"|\s+\band\s+(?=(?:do|does|did|will|would|can|could|should)\s+not\b|(?:don'?t|doesn'?t|didn'?t|won'?t|never|no|without|exclud(?:e|ing)|avoid(?:ing)?|skip(?:ping)?)\b|not\s+(?:using|use|accepting|including|supporting|via|for\s+now|upi|stripe|razorpay|paypal|payu|cashfree|phonepe|paytm|square|adyen|braintree|apple\s+pay|google\s+pay|cod|cards?|wallets?|net\s*banking)\b))",
     re.IGNORECASE,
 )
 
@@ -1134,7 +1140,10 @@ def _split_payment_clauses(text: str) -> list[str]:
 def _has_non_deferred_concrete_payment(text: str) -> bool:
     for clause in _split_payment_clauses(text):
         if _CONCRETE_PAYMENT_METHOD_RE.search(clause) and not (
-            _INDECISION_OR_DEFERRAL_RE.search(clause) or _TENTATIVE_INTEGRATION_RE.search(clause)
+            _INDECISION_OR_DEFERRAL_RE.search(clause)
+            or _TENTATIVE_INTEGRATION_RE.search(clause)
+            or _PAYMENT_CLAUSE_NEGATION_RE.search(clause)
+            or OUT_OF_CURRENT_SCOPE_RE.search(clause)
         ):
             return True
     return False
@@ -1165,7 +1174,7 @@ def _payments_covered(
                 return True
         return _has_non_deferred_concrete_payment(original_request)
 
-    return bool(_CONCRETE_PAYMENT_METHOD_RE.search(original_request))
+    return _has_non_deferred_concrete_payment(original_request)
 
 
 def _delivery_covered(
@@ -1463,7 +1472,7 @@ _EXPLICIT_DELIVERY_EXCLUSION_RE = re.compile(
     r"(?:"
     r"\b(?:do(?:es)?\s+not|don'?t|doesn'?t|will\s+not|won'?t)\s+"
     r"(?:require|need|include|have|support|offer)\b[^.;\n]{0,75}\b(?:physical\s+(?:product\s+)?delivery|delivery|shipping|fulfil?lment)\b"
-    r"|\bno\s+(?:(?:customer|public|physical|product|international|express)\s+){0,3}(?:delivery|shipping)\b"
+    r"|\bno\s+(?:(?:customer|public|physical|product|international|express)\s+){0,3}(?:delivery|shipping)(?!\s+(?:fee|fees|charge|charges|cost|costs|surcharge|surcharges|rate|rates|minimum|threshold|limit)s?\b)\b"
     r"|\b(?:without|excluding|exclude[sd]?)\b[^.;\n]{0,40}\b(?:physical\s+(?:product\s+)?delivery|shipping|fulfil?lment)\b"
     r"|\b(?:physical\s+(?:product\s+)?delivery|shipping|fulfil?lment)\b[^.;\n]{0,30}\b(?:not\s+(?:required|needed|included)|excluded)\b"
     r")",
@@ -1799,18 +1808,92 @@ _BUDGET_PRICING_SUBTOPIC_RE = re.compile(
     r"\b("
     r"pricing\s+(?:structure|model|tiers?)"
     r"|commercial\s+payment\s+terms?"
-    r"|milestone\s+(?:retainer|payments?|payment\s+terms?)"
+    r"|milestone\s+(?:retainer|payments?|payment\s+schedule|payment\s+terms?|schedule)"
     r"|retainer"
     r"|invoicing\s+schedule"
+    r"|invoice\s+(?:schedule|cycle|terms?)"
+    r"|fixed[- ]price"
+    r"|time\s+and\s+materials"
+    r"|hourly\s+rate"
     r"|fee\s+structure"
     r"|deposit"
-    r"|advance"
+    r"|upfront(?:\s+payment)?"
+    r"|advance(?:\s+(?:payment|split))?"
     r"|on\s+delivery"
+    r"|upon\s+delivery"
+    r"|installments?"
     r"|payment\s+(?:split|schedule|terms?)"
-    r"|billing\s+schedule"
+    r"|billing\s+(?:schedule|cycle)"
     r")\b",
     re.IGNORECASE,
 )
+
+_BUDGET_COMMERCIAL_SUBTOPIC_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "deposit_advance",
+        re.compile(r"\b(?:deposit|upfront(?:\s+payment)?|advance(?:\s+(?:payment|fee|split))?)\b", re.IGNORECASE),
+    ),
+    (
+        "milestone_schedule",
+        re.compile(
+            r"\b(?:milestone\s+(?:payments?|payment\s+schedule|payment\s+terms?|schedule)|payment\s+(?:split|schedule)|installments?|on\s+delivery|upon\s+delivery)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "milestone_retainer",
+        re.compile(r"\bmilestone\s+retainer\b", re.IGNORECASE),
+    ),
+    (
+        "retainer",
+        re.compile(r"\b(?:monthly\s+retainer|ongoing\s+retainer|(?<!milestone\s)retainer)\b", re.IGNORECASE),
+    ),
+    (
+        "pricing_model",
+        re.compile(r"\b(?:pricing\s+(?:model|tiers?)|fixed[- ]price|time\s+and\s+materials|hourly\s+rate)\b", re.IGNORECASE),
+    ),
+    (
+        "pricing_structure",
+        re.compile(r"\b(?:pricing\s+structure|fee\s+structure)\b", re.IGNORECASE),
+    ),
+    (
+        "invoicing_schedule",
+        re.compile(r"\b(?:invoicing\s+schedule|invoice\s+(?:schedule|cycle|terms?)|billing\s+(?:schedule|cycle))\b", re.IGNORECASE),
+    ),
+    (
+        "payment_terms",
+        re.compile(r"\b(?:commercial\s+payment\s+terms?|payment\s+terms?)\b", re.IGNORECASE),
+    ),
+)
+
+
+def _budget_commercial_subtopics(text: str) -> set[str]:
+    """Return specific budget commercial sub-decisions mentioned in `text`."""
+    return {
+        topic
+        for topic, pattern in _BUDGET_COMMERCIAL_SUBTOPIC_PATTERNS
+        if pattern.search(text)
+    }
+
+
+def _budget_commercial_subtopics_answered(item_text: str, confirmed_budget_text: str) -> bool:
+    """Return True only when confirmed budget evidence answers the specific missing budget sub-decisions."""
+    missing_topics = _budget_commercial_subtopics(item_text)
+    if not missing_topics:
+        return True
+    confirmed_topics = _budget_commercial_subtopics(confirmed_budget_text)
+    if not confirmed_topics:
+        return False
+
+    expanded_confirmed = set(confirmed_topics)
+    # A complete advance + on-delivery schedule (e.g. "50% advance and 50% on delivery")
+    # satisfies milestone schedule, payment-split structure, and commercial payment terms,
+    # whereas a deposit/advance alone never answers milestone schedule, retainer, pricing model,
+    # or invoicing cadence.
+    if {"deposit_advance", "milestone_schedule"} <= confirmed_topics:
+        expanded_confirmed.update({"milestone_retainer", "pricing_structure", "payment_terms"})
+
+    return missing_topics.issubset(expanded_confirmed)
 
 _CHECKOUT_PAYMENT_PROVIDER_RE = re.compile(
     r"\b("
@@ -1868,6 +1951,21 @@ _NEGATED_OR_UNDECIDED_CLAUSE_RE = re.compile(
     re.IGNORECASE,
 )
 
+_PAYMENT_CLAUSE_NEGATION_RE = re.compile(
+    r"(?:"
+    r"\b(?:do|does|did|will|would|should|can|could)\s+not\s+"
+    r"(?:use|support|accept|integrate|include|enable|need|require|allow|offer|process|add)\b"
+    r"|\b(?:don'?t|doesn'?t|didn'?t|won'?t|wouldn'?t|shouldn'?t|can'?t|cannot)\s+"
+    r"(?:use|support|accept|integrate|include|enable|need|require|allow|offer|process|add)\b"
+    r"|\b(?:never\s+(?:use|support|accept|integrate|include)|avoid\s+(?:using\s+)?|skip(?:ping)?\s+|drop(?:ping)?\s+)"
+    r"|\b(?:without|excluding|excluded?\s+from)\b"
+    r"|\b(?:is|are)\s+(?:not\s+(?:used|supported|accepted|needed|required|included|allowed)|excluded)\b"
+    r"|\bno\s+(?:online\s+|digital\s+|cash\s+on\s+delivery|cod|upi|stripe|razorpay|paypal|payu|cashfree|phonepe|paytm|square|adyen|braintree|apple\s+pay|google\s+pay|cards?|wallets?|net\s*banking)\b"
+    r"(?!\s+(?:extra\s+|hidden\s+|additional\s+|processing\s+|transaction\s+|gateway\s+)?(?:fee|fees|charge|charges|surcharge|surcharges|limit|cap|minimum))"
+    r")",
+    re.IGNORECASE,
+)
+
 _PAYMENT_POLICY_EXTRA_SUBTOPIC_RE = re.compile(
     r"\b(?:refund\s+window|cancellation\s+policy|chargeback|payout|settlement)\b",
     re.IGNORECASE,
@@ -1884,6 +1982,11 @@ _PAYMENT_PROVIDER_ALIAS_MAP: dict[str, str] = {
     "cashfree": "cashfree",
     "phonepe": "phonepe",
     "paytm": "paytm",
+    "square": "square",
+    "adyen": "adyen",
+    "braintree": "braintree",
+    "apple pay": "apple pay",
+    "google pay": "google pay",
     "credit card": "card",
     "debit card": "card",
     "cards": "card",
@@ -1897,8 +2000,8 @@ _PAYMENT_PROVIDER_ALIAS_MAP: dict[str, str] = {
 
 _CANONICAL_PAYMENT_PROVIDER_RE = re.compile(
     r"\b("
-    r"cash\s+on\s+delivery|credit\s+card|debit\s+card|net\s*banking|net-banking|"
-    r"cod|upi|stripe|razorpay|paypal|payu|cashfree|phonepe|paytm|cards?|wallets?"
+    r"cash\s+on\s+delivery|credit\s+cards?|debit\s+cards?|net\s*banking|net-banking|apple\s+pay|google\s+pay|"
+    r"cod|upi|stripe|razorpay|paypal|payu|cashfree|phonepe|paytm|square|adyen|braintree|cards?|wallets?"
     r")\b",
     re.IGNORECASE,
 )
@@ -1909,6 +2012,10 @@ def _canonical_payment_providers(text: str) -> set[str]:
     providers: set[str] = set()
     for match in _CANONICAL_PAYMENT_PROVIDER_RE.finditer(text):
         norm = re.sub(r"\s+", " ", match.group(1).casefold()).strip()
+        if norm in {"credit cards", "credit card"}:
+            norm = "credit card"
+        elif norm in {"debit cards", "debit card"}:
+            norm = "debit card"
         providers.add(_PAYMENT_PROVIDER_ALIAS_MAP.get(norm, norm))
     return providers
 
@@ -1921,6 +2028,7 @@ def _strip_non_deferred_confirmed_clauses(text: str) -> str:
             _INDECISION_OR_DEFERRAL_RE.search(clause)
             or _TENTATIVE_INTEGRATION_RE.search(clause)
             or _NEGATED_OR_UNDECIDED_CLAUSE_RE.search(clause)
+            or _PAYMENT_CLAUSE_NEGATION_RE.search(clause)
             or OUT_OF_CURRENT_SCOPE_RE.search(clause)
         ):
             continue
@@ -2042,9 +2150,9 @@ def _confirmed_evidence_answers_missing_decision(
         budget_confirmed_text = _dimension_confirmed_evidence_text(
             "budget", original_request, requirements, resolved_categories, uncontested
         )
-        if _BUDGET_PRICING_SUBTOPIC_RE.search(item_text):
+        if _budget_commercial_subtopics(item_text):
             return bool(
-                uncontested and _BUDGET_PRICING_SUBTOPIC_RE.search(budget_confirmed_text)
+                uncontested and _budget_commercial_subtopics_answered(item_text, budget_confirmed_text)
             )
         has_confirmed_budget = any(
             _CONCRETE_BUDGET_RE.search(_combined_req_text(r))
@@ -2321,12 +2429,31 @@ def evaluate_completeness(
             if dimension.question_builder is not None
             else (dimension.default_question, dimension.rationale)
         )
+        primary_assigned = False
         for existing in base_requirements:
             if (
                 existing.status == RequirementStatus.MISSING
                 and infer_requirement_subfacet(existing, resolved_categories) == dimension.id
             ):
-                suggested_questions.setdefault(existing.id, dimension_question)
+                if dimension.id == "infrastructure_hosting":
+                    existing_text = f"{existing.title} {existing.description}"
+                    if _MISSING_HOSTING_OPS_TOPIC_RE.search(existing_text):
+                        if re.search(
+                            r"\b(?:deployment\s+ownership|owns?\s+deployment|manage(?:s|ment)?\s+(?:the\s+)?deployment)\b",
+                            existing_text,
+                            re.IGNORECASE,
+                        ):
+                            suggested_questions.setdefault(
+                                existing.id,
+                                (
+                                    "Who will own deployment setup, environment configuration, and ongoing infrastructure management?",
+                                    existing.description or dimension.rationale,
+                                ),
+                            )
+                        continue
+                if not primary_assigned:
+                    suggested_questions.setdefault(existing.id, dimension_question)
+                    primary_assigned = True
 
         if dimension.is_covered(original_request, base_requirements, resolved_categories):
             continue

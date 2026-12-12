@@ -241,7 +241,7 @@ After Wave D implementation:
 4. Async + Completeness + Full backend regression suite (`BypassSandbox: true` for Windows `asyncio.run()` / `TestClient` `socketpair()`):
    `backend\.venv\Scripts\python.exe -m pytest backend/tests/test_completeness.py backend/tests/test_gemini_client.py backend/tests/test_analyze_api.py -v`
    `backend\.venv\Scripts\python.exe -m pytest backend/tests -v`
-5. Post-PR-#1 Frontend regression verification (optional final M1 hygiene check since frontend stays untouched in Wave D): `cd frontend; npm run lint`, `npx tsc --noEmit`, `npm test`, `npm run build` (all expected 0 errors; re-confirm `git status --short` shows only intended files).
+5. Post-PR-#1 Frontend regression verification (optional final M1 hygiene check since frontend stays untouched in Wave D): `cd frontend; npm run lint`, `npx tsc --noEmit`, `node --test src/lib/api.test.mjs src/lib/export.test.mjs`, `npm run build` (all expected 0 errors; re-confirm `git status --short` shows only intended files).
 </verification>
 
 <success_criteria>

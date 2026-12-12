@@ -1055,7 +1055,7 @@ def test_compatible_budget_constraints_with_only_never_exclusively_produce_no_co
                 involved_requirement_ids=["req-cap", "req-p1"],
                 proposed_relationship=proposed,
                 explanation="Potential budget limit mismatch.",
-                evidence_quotes=[
+                evidence_passages=[
                     ExtractedConflictEvidenceCandidate(
                         source_id=EvidenceSourceId.ORIGINAL_REQUEST,
                         quote=q_cap,
@@ -1098,7 +1098,7 @@ def test_mixed_compatible_and_incompatible_budget_constraints_keep_real_conflict
         involved_requirement_ids=["req-cap", "req-p1"],
         proposed_relationship=ConflictRelationship.POSSIBLE_CONFLICT,
         explanation="Phase 1 mentions $8,000 only.",
-        evidence_quotes=[
+        evidence_passages=[
             ExtractedConflictEvidenceCandidate(source_id=EvidenceSourceId.ORIGINAL_REQUEST, quote=q_cap),
             ExtractedConflictEvidenceCandidate(source_id=EvidenceSourceId.ORIGINAL_REQUEST, quote=q_p1),
         ],
@@ -1126,7 +1126,7 @@ def test_mixed_compatible_and_incompatible_budget_constraints_keep_real_conflict
         involved_requirement_ids=["req-cap", "req-p1", "req-p2"],
         proposed_relationship=ConflictRelationship.POSSIBLE_CONFLICT,
         explanation="Combined budget constraints exceed the $10,000 cap.",
-        evidence_quotes=[
+        evidence_passages=[
             ExtractedConflictEvidenceCandidate(source_id=EvidenceSourceId.ORIGINAL_REQUEST, quote=q_cap),
             ExtractedConflictEvidenceCandidate(source_id=EvidenceSourceId.ORIGINAL_REQUEST, quote=q_p1),
             ExtractedConflictEvidenceCandidate(source_id=EvidenceSourceId.ORIGINAL_REQUEST, quote=q_p2),
@@ -1162,7 +1162,9 @@ def test_mixed_compatible_and_incompatible_budget_constraints_keep_real_conflict
         for c in outcome_reordered.conflicts
     )
     reordered_statuses = {r.id: r.status for r in outcome_reordered.requirements}
+    assert reordered_statuses["req-cap"] == RequirementStatus.UNCLEAR
     assert reordered_statuses["req-p2"] == RequirementStatus.UNCLEAR
+    assert reordered_statuses["req-p1"] == RequirementStatus.CONFIRMED
 
 
 def test_is_mutually_exclusive_possible_conflict_false_for_compatible_budgets_with_cue_words() -> None:
@@ -1279,4 +1281,319 @@ def test_incompatible_budget_positive_controls_still_detect_contradiction() -> N
     assert {r.id: r.status for r in outcome.requirements} == {
         "req-max": RequirementStatus.UNCLEAR,
         "req-min": RequirementStatus.UNCLEAR,
+    }
+
+
+def test_decimal_shipping_thresholds_preserve_fractional_overlap() -> None:
+    """Wave 3 (#1): Decimal thresholds like $10.10 vs $10.90 retain overlapping interval instead of int truncation."""
+    from app.services.conflict_analyzer import _is_cleanly_disjoint_rules
+
+    assert (
+        _is_cleanly_disjoint_rules(
+            ["Free shipping above $10.10.", "Shipping costs $5 below $10.90."]
+        )
+        is False
+    )
+    assert (
+        _is_cleanly_disjoint_rules(
+            ["Free shipping above $50.25.", "Shipping costs $5 below $50.25."]
+        )
+        is True
+    )
+
+    overlap_text = "Free shipping above $10.10. Shipping costs $5 below $10.90."
+    outcome = analyze_conflicts({EvidenceSourceId.ORIGINAL_REQUEST.value: overlap_text}, [])
+    assert len(outcome.conflicts) == 1
+    assert outcome.conflicts[0].relationship == ConflictRelationship.CONDITIONAL_OVERLAP
+
+
+def test_zero_dollar_shipping_treated_as_free_not_contradiction() -> None:
+    """Wave 3 (#2): $0 shipping charge agrees with universal free shipping while positive charges still conflict."""
+    free_zero = "Shipping is free for all orders. Shipping costs $0 for all orders."
+    req_free = _req_with_span("r-free", "Free Shipping", free_zero, "Shipping is free for all orders.")
+    req_zero = _req_with_span("r-zero", "Zero Shipping Fee", free_zero, "Shipping costs $0 for all orders.")
+    zero_out = analyze_conflicts(
+        {EvidenceSourceId.ORIGINAL_REQUEST.value: free_zero},
+        [req_free, req_zero],
+        category_by_id={"r-free": "delivery_fulfillment", "r-zero": "delivery_fulfillment"},
+    )
+    assert zero_out.conflicts == []
+    assert {r.id: r.status for r in zero_out.requirements} == {
+        "r-free": RequirementStatus.CONFIRMED,
+        "r-zero": RequirementStatus.CONFIRMED,
+    }
+
+    pos_text = "Shipping is free for all orders. Shipping costs $5 for all orders."
+    pos_out = analyze_conflicts({EvidenceSourceId.ORIGINAL_REQUEST.value: pos_text}, [])
+    assert len(pos_out.conflicts) == 1
+    assert pos_out.conflicts[0].relationship == ConflictRelationship.CONTRADICTION
+
+
+def test_compatible_budgets_do_not_hide_bundled_non_budget_contradiction() -> None:
+    """Wave 3 (#3): Identical/compatible budgets in the same passages never suppress Android vs no-Android conflict."""
+    p1 = "Budget is $10,000. The website must support Android."
+    p2 = "Budget is $10,000. The website must not support Android."
+    text = f"{p1} {p2}"
+    req_bud = _req_with_span("req-bud", "Project Budget", text, "Budget is $10,000.", category="budget")
+    req_and = _req_with_span("req-and", "Android Support", text, "The website must support Android.", category="functional_scope")
+    req_no_and = _req_with_span("req-no-and", "Exclude Android", text, "The website must not support Android.", category="functional_scope")
+
+    for proposed in (ConflictRelationship.POSSIBLE_CONFLICT, ConflictRelationship.CONTRADICTION):
+        candidate = ExtractedConflictCandidate(
+            id="c-android",
+            title="Android Support Conflict",
+            involved_requirement_ids=["req-and", "req-no-and"],
+            proposed_relationship=proposed,
+            explanation="Passages disagree on Android support.",
+            evidence_passages=[
+                ExtractedConflictEvidenceCandidate(quote=p1),
+                ExtractedConflictEvidenceCandidate(quote=p2),
+            ],
+        )
+        outcome = analyze_conflicts(
+            {EvidenceSourceId.ORIGINAL_REQUEST.value: text},
+            [req_bud, req_and, req_no_and],
+            candidate_conflicts=[candidate],
+            category_by_id={"req-bud": "budget"},
+        )
+        assert len(outcome.conflicts) == 1
+        statuses = {r.id: r.status for r in outcome.requirements}
+        assert statuses["req-and"] == RequirementStatus.UNCLEAR
+        assert statuses["req-no-and"] == RequirementStatus.UNCLEAR
+        assert statuses["req-bud"] == RequirementStatus.CONFIRMED
+
+
+def test_resolve_overlap_counts_distinct_existing_spans_before_superseding() -> None:
+    """Wave 3 (#4): Two sub-spans hitting only one passage never supersede a 2-passage existing conflict."""
+    from app.services.conflict_analyzer import _resolve_overlap_with_existing
+
+    p1 = "Free shipping above $50, and shipping costs $5 below $50."
+    p2 = "No physical delivery for gift cards."
+    text = f"{p1} {p2}"
+    ev_p1 = EvidenceItem(
+        source_id=EvidenceSourceId.ORIGINAL_REQUEST,
+        quote=p1,
+        start_offset=0,
+        end_offset=len(p1),
+        verification_status=EvidenceStatus.VERIFIED,
+    )
+    ev_p2 = EvidenceItem(
+        source_id=EvidenceSourceId.ORIGINAL_REQUEST,
+        quote=p2,
+        start_offset=text.index(p2),
+        end_offset=text.index(p2) + len(p2),
+        verification_status=EvidenceStatus.VERIFIED,
+    )
+    existing = ConflictItem(
+        conflict_id="c-existing",
+        title="Shipping & Gift Card Rule Tension",
+        involved_requirement_ids=[],
+        relationship=ConflictRelationship.POSSIBLE_CONFLICT,
+        explanation="Shipping thresholds plus gift card rule.",
+        evidence_items=[ev_p1, ev_p2],
+        resolution_status=ConflictResolutionStatus.NEEDS_REVIEW,
+    )
+    sub_a = EvidenceItem(
+        source_id=EvidenceSourceId.ORIGINAL_REQUEST,
+        quote="Free shipping above $50",
+        start_offset=0,
+        end_offset=len("Free shipping above $50"),
+        verification_status=EvidenceStatus.VERIFIED,
+    )
+    sub_b = EvidenceItem(
+        source_id=EvidenceSourceId.ORIGINAL_REQUEST,
+        quote="shipping costs $5 below $50",
+        start_offset=p1.index("shipping costs $5 below $50"),
+        end_offset=p1.index("shipping costs $5 below $50") + len("shipping costs $5 below $50"),
+        verification_status=EvidenceStatus.VERIFIED,
+    )
+
+    should_suppress, weaker = _resolve_overlap_with_existing(
+        [sub_a, sub_b],
+        [existing],
+        ConflictRelationship.CONTRADICTION,
+    )
+    assert (should_suppress, weaker) == (False, [])
+
+    # Genuine overlap matching both distinct existing spans STILL upgrades
+    should_suppress_2, weaker_2 = _resolve_overlap_with_existing(
+        [sub_a, ev_p2],
+        [existing],
+        ConflictRelationship.CONTRADICTION,
+    )
+    assert (should_suppress_2, weaker_2) == (False, ["c-existing"])
+
+
+def test_timeline_ranges_parse_bounds_and_stay_compatible_when_overlapping() -> None:
+    """Wave 3 (#5): 'Launch in 2 to 4 weeks.' [14, 28] is compatible with 'Launch in 2 weeks.' while 6w contradicts."""
+    compat_text = "Launch in 2 to 4 weeks. Target launch in 2 weeks."
+    req_range = _req_with_span("req-range", "2-4 Week Window", compat_text, "Launch in 2 to 4 weeks.", category="timeline_constraints")
+    req_fixed = _req_with_span("req-2w", "2-Week Launch", compat_text, "Target launch in 2 weeks.", category="timeline_constraints")
+
+    compat_out = analyze_conflicts(
+        {EvidenceSourceId.ORIGINAL_REQUEST.value: compat_text},
+        [req_range, req_fixed],
+        category_by_id={"req-range": "timeline_constraints", "req-2w": "timeline_constraints"},
+    )
+    assert compat_out.conflicts == []
+    assert {r.id: r.status for r in compat_out.requirements} == {
+        "req-range": RequirementStatus.CONFIRMED,
+        "req-2w": RequirementStatus.CONFIRMED,
+    }
+
+    incompat_text = "Launch in 2 to 4 weeks. Final launch in 6 weeks."
+    incompat_out = analyze_conflicts({EvidenceSourceId.ORIGINAL_REQUEST.value: incompat_text}, [])
+    assert len(incompat_out.conflicts) == 1
+    assert incompat_out.conflicts[0].relationship == ConflictRelationship.CONTRADICTION
+
+
+def test_proposition_aware_attribution_keeps_wishlist_confirmed_and_links_non_overlapping_card_payment() -> None:
+    """Wave 3 (#6, Arch #1): Bundled passage protects wishlist while attributing and downgrading disjoint card payments."""
+    text = (
+        "Accept credit cards and provide wishlist. "
+        "Support online payments via card. "
+        "No online payments allowed. "
+        "Customers may pay via Cash on Delivery."
+    )
+    req_wish = _req_with_span("req-wish", "Product Wishlist", text, "provide wishlist", category="functional_scope")
+    req_card = _req_with_span("req-card", "Online Card Payments", text, "Support online payments via card.", category="payments")
+    req_nopay = _req_with_span("req-nopay", "No Online Payments", text, "No online payments allowed.", category="payments")
+    req_cod = _req_with_span("req-cod", "Cash on Delivery", text, "Customers may pay via Cash on Delivery.", category="payments")
+
+    candidate = ExtractedConflictCandidate(
+        id="c-arch1",
+        title="Online Payment Contradiction",
+        involved_requirement_ids=["req-wish", "req-nopay"],
+        proposed_relationship=ConflictRelationship.CONTRADICTION,
+        explanation="Store forbids online payments despite card acceptance rules.",
+        evidence_passages=[
+            ExtractedConflictEvidenceCandidate(quote="Accept credit cards and provide wishlist."),
+            ExtractedConflictEvidenceCandidate(quote="No online payments allowed."),
+        ],
+    )
+    outcome = analyze_conflicts(
+        {EvidenceSourceId.ORIGINAL_REQUEST.value: text},
+        [req_wish, req_card, req_nopay, req_cod],
+        candidate_conflicts=[candidate],
+        category_by_id={
+            "req-wish": "functional_scope",
+            "req-card": "payments",
+            "req-nopay": "payments",
+            "req-cod": "payments",
+        },
+    )
+    assert len(outcome.conflicts) == 1
+    involved = set(outcome.conflicts[0].involved_requirement_ids)
+    assert {"req-card", "req-nopay"} <= involved
+    assert "req-wish" not in involved
+    assert "req-cod" not in involved
+    assert any("Ignored unverified requirement association 'req-wish'" in w for w in outcome.warnings)
+
+    statuses = {r.id: r.status for r in outcome.requirements}
+    assert statuses["req-wish"] == RequirementStatus.CONFIRMED
+    assert statuses["req-cod"] == RequirementStatus.CONFIRMED
+    assert statuses["req-card"] == RequirementStatus.UNCLEAR
+    assert statuses["req-nopay"] == RequirementStatus.UNCLEAR
+
+
+def test_negated_and_nested_payment_quotations_never_create_false_contradiction() -> None:
+    """Wave 3 (#7, Arch #2): Nested or negated payment quotes never turn a single policy into a contradiction."""
+    text = "The store will not support online payments or accept UPI. Build a brochure site."
+    req_nopay = _req_with_span(
+        "req-nopay",
+        "No Online Payments",
+        text,
+        "The store will not support online payments or accept UPI.",
+        category="payments",
+    )
+    req_brochure = _req_with_span(
+        "req-brochure",
+        "Brochure Site",
+        text,
+        "Build a brochure site.",
+        category="functional_scope",
+    )
+
+    bad_candidates = [
+        ExtractedConflictCandidate(
+            id="c-nested-only",
+            title="Nested Self Contradiction",
+            involved_requirement_ids=["req-nopay"],
+            proposed_relationship=ConflictRelationship.CONTRADICTION,
+            explanation="Nested UPI phrase vs outer negation.",
+            evidence_passages=[
+                ExtractedConflictEvidenceCandidate(quote="The store will not support online payments or accept UPI."),
+                ExtractedConflictEvidenceCandidate(quote="accept UPI"),
+            ],
+        ),
+        ExtractedConflictCandidate(
+            id="c-nested-plus-unrelated",
+            title="Nested Plus Brochure",
+            involved_requirement_ids=["req-nopay", "req-brochure"],
+            proposed_relationship=ConflictRelationship.CONTRADICTION,
+            explanation="Negated UPI combined with brochure quote.",
+            evidence_passages=[
+                ExtractedConflictEvidenceCandidate(quote="The store will not support online payments or accept UPI."),
+                ExtractedConflictEvidenceCandidate(quote="accept UPI"),
+                ExtractedConflictEvidenceCandidate(quote="Build a brochure site."),
+            ],
+        ),
+        ExtractedConflictCandidate(
+            id="c-negated-plus-brochure",
+            title="Negated Plus Brochure",
+            involved_requirement_ids=["req-nopay", "req-brochure"],
+            proposed_relationship=ConflictRelationship.CONTRADICTION,
+            explanation="Joined polarity check on single negated rule.",
+            evidence_passages=[
+                ExtractedConflictEvidenceCandidate(quote="The store will not support online payments or accept UPI."),
+                ExtractedConflictEvidenceCandidate(quote="Build a brochure site."),
+            ],
+        ),
+    ]
+
+    for cand in bad_candidates:
+        outcome = analyze_conflicts(
+            {EvidenceSourceId.ORIGINAL_REQUEST.value: text},
+            [req_nopay, req_brochure],
+            candidate_conflicts=[cand],
+            category_by_id={"req-nopay": "payments", "req-brochure": "functional_scope"},
+        )
+        assert outcome.conflicts == []
+        assert {r.id: r.status for r in outcome.requirements} == {
+            "req-nopay": RequirementStatus.CONFIRMED,
+            "req-brochure": RequirementStatus.CONFIRMED,
+        }
+
+    # Positive control: genuinely opposing separate affirmative UPI vs online-payment exclusion
+    pos_text = "The store will not support online payments. Checkout must accept UPI."
+    pos_out = analyze_conflicts({EvidenceSourceId.ORIGINAL_REQUEST.value: pos_text}, [])
+    assert len(pos_out.conflicts) == 1
+    assert pos_out.conflicts[0].relationship == ConflictRelationship.CONTRADICTION
+
+
+def test_three_same_scope_incompatible_budgets_all_attributed_without_early_break() -> None:
+    """Wave 3 (#8): All incompatible project budget figures are attributed rather than stopping at the first pair."""
+    q1 = "Project budget is $3,000."
+    q2 = "Allocated budget is $8,000."
+    q3 = "Minimum project budget is $15,000."
+    text = f"{q1} {q2} {q3}"
+    reqs = [
+        _req_with_span("req-b1", "Budget Option 1", text, q1),
+        _req_with_span("req-b2", "Budget Option 2", text, q2),
+        _req_with_span("req-b3", "Budget Option 3", text, q3),
+    ]
+
+    outcome = analyze_conflicts(
+        {EvidenceSourceId.ORIGINAL_REQUEST.value: text},
+        reqs,
+        category_by_id={r.id: "budget" for r in reqs},
+    )
+    assert len(outcome.conflicts) == 1
+    c = outcome.conflicts[0]
+    assert c.relationship == ConflictRelationship.CONTRADICTION
+    assert set(c.involved_requirement_ids) == {"req-b1", "req-b2", "req-b3"}
+    assert {r.id: r.status for r in outcome.requirements} == {
+        "req-b1": RequirementStatus.UNCLEAR,
+        "req-b2": RequirementStatus.UNCLEAR,
+        "req-b3": RequirementStatus.UNCLEAR,
     }

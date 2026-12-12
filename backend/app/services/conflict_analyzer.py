@@ -69,14 +69,14 @@ _STACKING_EXPLICIT_RE = re.compile(
 
 _UPPER_THRESHOLD_RE = re.compile(
     r"(?:"
-    r"(?P<op_prefix>\b(?:above|over|at\s+least|minimum(?:\s+of)?)|>=|>)\s*(?:₹|\$|€|£|rs\.?|inr|usd)?\s*(?P<num1>\d[\d,]*)"
-    r"|(?<!\w)(?:₹|\$|€|£|rs\.?|inr|usd)?\s*(?P<num2>\d[\d,]*)\s*(?P<op_suffix>\+|and\s+(?:above|over|more))"
+    r"(?P<op_prefix>\b(?:above|over|at\s+least|minimum(?:\s+of)?)|>=|>)\s*(?:₹|\$|€|£|rs\.?|inr|usd)?\s*(?P<num1>\d[\d,]*(?:\.\d+)?)"
+    r"|(?<!\w)(?:₹|\$|€|£|rs\.?|inr|usd)?\s*(?P<num2>\d[\d,]*(?:\.\d+)?)\s*(?P<op_suffix>\+|and\s+(?:above|over|more))"
     r")",
     re.IGNORECASE,
 )
 
 _LOWER_THRESHOLD_RE = re.compile(
-    r"(?P<op_prefix>\b(?:below|under|less\s+than|up\s+to|at\s+most|no\s+more\s+than|not\s+exceed)|<=|<)\s*(?:₹|\$|€|£|rs\.?|inr|usd)?\s*(?P<num1>\d[\d,]*)",
+    r"(?P<op_prefix>\b(?:below|under|less\s+than|up\s+to|at\s+most|no\s+more\s+than|not\s+exceed)|<=|<)\s*(?:₹|\$|€|£|rs\.?|inr|usd)?\s*(?P<num1>\d[\d,]*(?:\.\d+)?)",
     re.IGNORECASE,
 )
 
@@ -116,6 +116,17 @@ _ONLINE_PAY_INCL_RE = re.compile(
     r"|pay\s+online|online\s+payments?\s+(?:only|supported|enabled|required)"
     r"|must\s+pay\s+online"
     r")\b",
+    re.IGNORECASE,
+)
+
+_CLAUSE_PAYMENT_NEGATION_RE = re.compile(
+    r"(?:"
+    r"\b(?:do(?:es)?\s+not|don'?t|doesn'?t|will\s+not|won'?t|never|cannot|can'?t)\s+"
+    r"(?:support|accept|allow|require|need|include|have|use|offer|enable|process)\b"
+    r"|\b(?:without|excluding|excluded?\s+from)\b[^.;\n]{0,45}\b(?:online|digital|card|payments?|upi|stripe|razorpay|paypal|paytm|phonepe|cod|cash\s+on\s+delivery)\b"
+    r"|\bno\s+(?:(?:online|digital|electronic)\s+)?(?:payments?|upi|stripe|razorpay|paypal|paytm|phonepe|cashfree|payu|credit\s+cards?|debit\s+cards?|cash\s+on\s+delivery|\bcod\b)\b"
+    r"(?!\s+(?:fee|fees|charge|charges|surcharge|surcharges|limit|cap|minimum|page|step|for|above|below|under))"
+    r")",
     re.IGNORECASE,
 )
 
@@ -186,10 +197,19 @@ _HANDLING_SURCHARGE_RE = re.compile(
 
 _FEE_CLAUSE_RE = re.compile(
     r"(?:"
-    r"\b(?:costs?|fee|charge|charges|surcharge)\b[^.;\n]{0,30}(?:₹|\$|€|£|rs\.?|inr|usd)?\s*\d"
-    r"|\b(?:shipping|delivery|handling)\s+(?:is|will\s+be|at)\s+(?:₹|\$|€|£|rs\.?|inr|usd)\s*\d[\d,]*"
+    r"\b(?:costs?|fee|charge|charges|surcharge)\b[^.;\n]{0,30}(?:₹|\$|€|£|rs\.?|inr|usd)?\s*\d[\d,]*(?:\.\d+)?"
+    r"|\b(?:shipping|delivery|handling)\s+(?:is|will\s+be|at)\s+(?:₹|\$|€|£|rs\.?|inr|usd)\s*\d[\d,]*(?:\.\d+)?"
     r"|(?:₹|\$|€|£|rs\.?)\s*\d[\d,]*(?:\.\d+)?[^.;\n]{0,35}\b(?:shipping|delivery|handling|fee|charge|surcharge)\b"
-    r"|\badditional\s+(?:₹|\$|€|£|rs\.?)?\s*\d[\d,]*[^.;\n]{0,35}\b(?:charge|fee|surcharge)\b"
+    r"|\badditional\s+(?:₹|\$|€|£|rs\.?)?\s*\d[\d,]*(?:\.\d+)?[^.;\n]{0,35}\b(?:charge|fee|surcharge)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+_FEE_AMOUNT_RE = re.compile(
+    r"(?:"
+    r"(?:₹|\$|€|£|\b(?:rs\.?|inr|usd|eur|gbp)\b)\s*(?P<n1>\d[\d,]*(?:\.\d+)?)"
+    r"|(?P<n2>\d[\d,]*(?:\.\d+)?)\s*(?:₹|\$|€|£|\b(?:rs\.?|inr|usd|eur|gbp)\b)"
+    r"|\b(?:costs?|fee|charge|charges|surcharge|is|will\s+be|at)\s+(?P<n3>\d[\d,]*(?:\.\d+)?)"
     r")",
     re.IGNORECASE,
 )
@@ -278,6 +298,14 @@ _WRITTEN_NUMS: dict[str, int] = {
 }
 
 _WRITTEN_KEYS = "|".join(_WRITTEN_NUMS.keys())
+_DURATION_RANGE_RE = re.compile(
+    rf"(?:\b(?P<qualifier>around|approximately|approx|about|within|under|in|for|over)\s+)?"
+    rf"\b(?:(?P<lo_digits>\d+)|(?P<lo_word>{_WRITTEN_KEYS}))"
+    rf"(?:\s+(?P<lo_unit>days?|weeks?|months?|years?))?"
+    rf"\s*(?:to|-|\u2013|\u2014)\s*"
+    rf"(?:(?P<hi_digits>\d+)|(?P<hi_word>{_WRITTEN_KEYS}))\s+(?P<hi_unit>days?|weeks?|months?|years?)\b",
+    re.IGNORECASE,
+)
 _DURATION_RE = re.compile(
     rf"(?:\b(?P<qualifier>"
     rf"no\s+later\s+than|no\s+more\s+than|no\s+earlier\s+than|not\s+before|"
@@ -435,7 +463,7 @@ def _verify_candidate_conflict_passages(
     title: str,
     warnings: list[str],
 ) -> list[EvidenceItem]:
-    """Verify every conflict passage against its exact named source_id with repeated-span disambiguation."""
+    """Verify every conflict passage against its exact named source_id with repeated-span and nesting guards."""
     _validate_sources_contract(sources)
     verified: list[EvidenceItem] = []
     used_spans: set[tuple[str, int, int]] = set()
@@ -467,16 +495,33 @@ def _verify_candidate_conflict_passages(
             )
             continue
 
-        used_spans.add(span_key)
-        verified.append(
-            EvidenceItem(
-                source_id=EvidenceSourceId(resolved_source),
-                quote=res.matched_quote,
-                start_offset=res.start_offset,
-                end_offset=res.end_offset,
-                verification_status=EvidenceStatus.VERIFIED,
-            )
+        new_item = EvidenceItem(
+            source_id=EvidenceSourceId(resolved_source),
+            quote=res.matched_quote,
+            start_offset=res.start_offset,
+            end_offset=res.end_offset,
+            verification_status=EvidenceStatus.VERIFIED,
         )
+        # Reject nested sub-spans contained inside another passage for the same candidate
+        # (prevents carving a nested affirmative fragment out of a negated statement).
+        is_nested = any(
+            existing.source_id == new_item.source_id
+            and existing.start_offset is not None
+            and existing.end_offset is not None
+            and (
+                (existing.start_offset <= res.start_offset and res.end_offset <= existing.end_offset)
+                or (res.start_offset <= existing.start_offset and existing.end_offset <= res.end_offset)
+            )
+            for existing in verified
+        )
+        if is_nested:
+            warnings.append(
+                f"Ignored overlapping nested evidence span for conflict '{title}' in source '{resolved_source}'."
+            )
+            continue
+
+        used_spans.add(span_key)
+        verified.append(new_item)
 
     return verified
 
@@ -561,7 +606,7 @@ def _verify_clause_pairs(
     return _verify_selected_spans(sources, candidates)
 
 
-def _extract_threshold_bounds(match: re.Match[str], *, is_high_tier_min: bool) -> tuple[int, bool] | None:
+def _extract_threshold_bounds(match: re.Match[str], *, is_high_tier_min: bool) -> tuple[float, bool] | None:
     groups = match.groupdict()
     raw = groups.get("num1") or groups.get("num2")
     if not raw:
@@ -570,8 +615,10 @@ def _extract_threshold_bounds(match: re.Match[str], *, is_high_tier_min: bool) -
     if len(digits) > 18:
         return None
     try:
-        val = int(digits)
+        val = float(digits)
     except ValueError:
+        return None
+    if not math.isfinite(val):
         return None
 
     op_prefix = (groups.get("op_prefix") or "").strip().lower()
@@ -596,7 +643,7 @@ def _is_cleanly_disjoint_rules(quotes: Sequence[str]) -> bool:
     if _UNIVERSAL_QUANTIFIER_RE.search(combined) or _ORTHOGONAL_CONDITION_RE.search(combined):
         return False
 
-    thresholds: list[tuple[str, int, bool]] = []
+    thresholds: list[tuple[str, float, bool]] = []
     for text in quotes:
         high_mins = [
             bound
@@ -627,28 +674,103 @@ def _is_cleanly_disjoint_rules(quotes: Sequence[str]) -> bool:
     return not (high_min_incl and low_max_incl)
 
 
+def _has_independent_exclusion_inclusion(
+    quotes: Sequence[str],
+    excl_patterns: tuple[re.Pattern[str], ...],
+    incl_patterns: tuple[re.Pattern[str], ...],
+    *,
+    block_incl_if: tuple[re.Pattern[str], ...] = (),
+) -> bool:
+    """Require distinct, unnegated opposing quotes rather than substring matches within one negated rule."""
+    excl_indices = [
+        idx
+        for idx, q in enumerate(quotes)
+        if not _PHASE_FUTURE_RE.search(q) and any(p.search(q) for p in excl_patterns)
+    ]
+    if not excl_indices:
+        return False
+    blocked_patterns = (*excl_patterns, *block_incl_if)
+    incl_indices = [
+        idx
+        for idx, q in enumerate(quotes)
+        if not _PHASE_FUTURE_RE.search(q)
+        and any(p.search(q) for p in incl_patterns)
+        and not any(bp.search(q) for bp in blocked_patterns)
+    ]
+    return any(i != j for i in excl_indices for j in incl_indices)
+
+
 def _is_explicit_exclusion_inclusion_pair(quotes: Sequence[str]) -> bool:
-    combined = " ".join(quotes)
-    if _EXPLICIT_ONLINE_PAY_EXCL_RE.search(combined) and _ONLINE_PAY_INCL_RE.search(combined):
-        return True
-    if _EXPLICIT_ALL_PAY_EXCL_RE.search(combined) and (
-        _ONLINE_PAY_INCL_RE.search(combined) or _COD_INCL_RE.search(combined)
+    if len(quotes) < 2:
+        return False
+    if _has_independent_exclusion_inclusion(
+        quotes,
+        (_EXPLICIT_ONLINE_PAY_EXCL_RE,),
+        (_ONLINE_PAY_INCL_RE,),
+        block_incl_if=(_EXPLICIT_ALL_PAY_EXCL_RE, _CLAUSE_PAYMENT_NEGATION_RE),
     ):
         return True
-    if _COD_EXCL_RE.search(combined) and _COD_INCL_RE.search(combined):
+    if _has_independent_exclusion_inclusion(
+        quotes,
+        (_EXPLICIT_ALL_PAY_EXCL_RE,),
+        (_ONLINE_PAY_INCL_RE, _COD_INCL_RE),
+        block_incl_if=(_EXPLICIT_ONLINE_PAY_EXCL_RE, _COD_EXCL_RE, _CLAUSE_PAYMENT_NEGATION_RE),
+    ):
         return True
-    if _SHIPPING_EXCL_RE.search(combined) and _SHIPPING_INCL_RE.search(combined):
+    if _has_independent_exclusion_inclusion(
+        quotes,
+        (_COD_EXCL_RE,),
+        (_COD_INCL_RE,),
+        block_incl_if=(_CLAUSE_PAYMENT_NEGATION_RE,),
+    ):
         return True
-    if _ONPREM_ONLY_RE.search(combined) and _CLOUD_HOSTING_RE.search(combined):
+    if _has_independent_exclusion_inclusion(
+        quotes,
+        (_SHIPPING_EXCL_RE,),
+        (_SHIPPING_INCL_RE,),
+    ):
         return True
-    if _ANALYTICS_EXCL_RE.search(combined) and _ANALYTICS_INCL_RE.search(combined):
+    if _has_independent_exclusion_inclusion(
+        quotes,
+        (_ONPREM_ONLY_RE,),
+        (_CLOUD_HOSTING_RE,),
+    ):
+        return True
+    if _has_independent_exclusion_inclusion(
+        quotes,
+        (_ANALYTICS_EXCL_RE,),
+        (_ANALYTICS_INCL_RE,),
+    ):
         return True
     return False
 
 
+def _clause_has_positive_fee_amount(text: str) -> bool:
+    """Return True only when fee/cost wording specifies a strictly positive charge rather than $0."""
+    amounts: list[float] = []
+    for match in _FEE_AMOUNT_RE.finditer(text):
+        raw = match.group("n1") or match.group("n2") or match.group("n3")
+        if not raw:
+            continue
+        cleaned = raw.replace(",", "")
+        if len(cleaned) > 18:
+            continue
+        try:
+            val = float(cleaned)
+        except ValueError:
+            continue
+        if math.isfinite(val):
+            amounts.append(val)
+    if not amounts:
+        return False
+    return any(val > 0.0 for val in amounts)
+
+
 def _is_base_shipping_fee_quote(text: str) -> bool:
-    """Return True when a fee clause charges base shipping/delivery rather than special-item handling."""
+    """Return True when a fee clause charges a positive base shipping/delivery fee rather than $0 or special-item handling."""
     if not (_SHIPPING_BASE_FEE_CONTEXT_RE.search(text) and _FEE_CLAUSE_RE.search(text)):
+        return False
+    if not _clause_has_positive_fee_amount(text):
         return False
     if not _HANDLING_SURCHARGE_RE.search(text):
         return True
@@ -656,7 +778,11 @@ def _is_base_shipping_fee_quote(text: str) -> bool:
 
 
 def _is_handling_surcharge_quote(text: str) -> bool:
-    return bool(_HANDLING_SURCHARGE_RE.search(text) and _FEE_CLAUSE_RE.search(text))
+    return bool(
+        _HANDLING_SURCHARGE_RE.search(text)
+        and _FEE_CLAUSE_RE.search(text)
+        and _clause_has_positive_fee_amount(text)
+    )
 
 
 def _is_free_shipping_vs_handling_only(quotes: Sequence[str]) -> bool:
@@ -701,7 +827,8 @@ _CANDIDATE_NEG_OR_EXCL_RE = re.compile(
     r"\bno\s+(?:online|digital|electronic|physical|public|cloud|google|cash\s+on\s+delivery|\bcod\b|shipping|delivery|payments?)\b"
     r"|\b(?:never|without|excluded?|disable[sd]?|discontinue[sd]?|offline[- ]only|only|exclusively|single[- ](?:user|tenant|language))\b"
     r"|\bnot\s+(?:required|needed|allowed|offered|supported|enabled|available|permitted)\b"
-    r"|\b(?:do(?:es)?|will)\s+not\s+(?:require|need|include|have|support|accept|process|allow|offer)\b"
+    r"|\b(?:do(?:es)?|will|must|should|can|could|would)\s+not\s+(?:require|need|include|have|support|accept|process|allow|offer|use|enable)\b"
+    r"|\b(?:cannot|can'?t|won'?t|don'?t|doesn'?t|mustn'?t|shouldn'?t)\s+(?:require|need|include|have|support|accept|process|allow|offer|use|enable)\b"
     r")",
     re.IGNORECASE,
 )
@@ -714,7 +841,7 @@ _WEAK_TENSION_CUE_RE = re.compile(
 _CONTENT_STOPWORDS = frozenset({
     "the", "and", "for", "with", "that", "this", "from", "into", "only", "never",
     "not", "are", "was", "were", "will", "would", "can", "could", "should", "must",
-    "have", "has", "had", "does", "did", "all", "any", "per", "for", "orders",
+    "have", "has", "had", "does", "did", "all", "any", "per", "orders",
     "order", "project", "app", "application", "website", "site", "system", "portal",
     "store", "storefront", "platform", "need", "needs", "require", "requires",
     "support", "supports", "allow", "allows", "offer", "offers", "include", "includes",
@@ -827,6 +954,27 @@ def _has_disjoint_candidate_budgets(quotes: Sequence[str]) -> tuple[bool, bool]:
     return has_comparable_pair, False
 
 
+def _extract_non_budget_clauses(quotes: Sequence[str]) -> list[str]:
+    """Extract sub-clauses from `quotes` that do not express a concrete project budget figure."""
+    non_budget: list[str] = []
+    for quote in quotes:
+        if not quote or not quote.strip():
+            continue
+        for sent in _SENTENCE_BREAK_RE.split(quote):
+            sent_clean = sent.strip()
+            if not sent_clean:
+                continue
+            subparts = _SUBCLAUSE_SPLIT_RE.split(sent_clean)
+            if len(subparts) > 1:
+                for sub in subparts:
+                    sub_clean = sub.strip(" ,;")
+                    if sub_clean and _extract_budget_interval(sub_clean) is None:
+                        non_budget.append(sub_clean)
+            elif _extract_budget_interval(sent_clean) is None:
+                non_budget.append(sent_clean)
+    return non_budget
+
+
 def _are_compatible_non_conflicting_budgets(quotes: Sequence[str]) -> bool:
     """Return True only when comparable budget intervals all overlap with no mixed incompatible pair."""
     if (
@@ -843,12 +991,12 @@ def _are_compatible_non_conflicting_budgets(quotes: Sequence[str]) -> bool:
     if len(parsed) < 2:
         return False
 
-    budget_indices = {idx for idx, _, _, _ in parsed}
-    non_budget_quotes = [q for idx, q in enumerate(non_empty) if idx not in budget_indices]
-    for q_nb in non_budget_quotes:
-        for q_other in non_empty:
-            if q_nb is not q_other and _has_asymmetric_polarity_opposition([q_nb, q_other]):
-                return False
+    non_budget_clauses = _extract_non_budget_clauses(non_empty)
+    if non_budget_clauses and (
+        _is_explicit_exclusion_inclusion_pair(non_budget_clauses)
+        or _has_asymmetric_polarity_opposition(non_budget_clauses)
+    ):
+        return False
 
     has_comparable_pair = False
     for i in range(len(parsed)):
@@ -887,6 +1035,13 @@ def _has_verifiable_opposing_evidence(quotes: Sequence[str]) -> bool:
         return True
 
     if _is_universal_free_shipping_vs_base_fee(quotes):
+        return True
+
+    non_budget_clauses = _extract_non_budget_clauses(quotes)
+    if non_budget_clauses and (
+        _is_explicit_exclusion_inclusion_pair(non_budget_clauses)
+        or _has_asymmetric_polarity_opposition(non_budget_clauses)
+    ):
         return True
 
     has_budgets, disjoint_budgets = _has_disjoint_candidate_budgets(quotes)
@@ -964,35 +1119,319 @@ def _spans_overlap(a: EvidenceItem, b: EvidenceItem) -> bool:
     return max(a.start_offset, b.start_offset) < min(a.end_offset, b.end_offset)
 
 
+_CONFLICT_META_STOPWORDS = frozenset({
+    "conflict", "conflicting", "contradiction", "contradicts", "statement", "statements",
+    "requirement", "requirements", "overlap", "overlapping", "possible", "mismatch",
+    "tension", "policy", "policies", "rule", "rules", "scope", "same", "appear",
+    "between", "one", "another", "unresolved", "conditional", "interaction",
+})
+
+_PROPOSITION_SPLIT_RE = re.compile(
+    r"(?:\n+|[.;!?]+|,\s*(?:and|but|however|though|although|while|except|unless)\b|\s+(?:and|but|however|though|although|while|whereas)\s+|,\s+)",
+    re.IGNORECASE,
+)
+
+
+def _split_proposition_segments(quote: str) -> list[tuple[int, int, str]]:
+    """Split a passage into local (rel_start, rel_end, text) proposition segments."""
+    segments: list[tuple[int, int, str]] = []
+    cursor = 0
+    for part in _PROPOSITION_SPLIT_RE.split(quote):
+        stripped = part.strip(" ,;.")
+        if not stripped:
+            cursor += len(part)
+            continue
+        pos = quote.find(stripped, cursor)
+        if pos == -1:
+            pos = quote.find(stripped)
+        if pos == -1:
+            continue
+        cursor = pos + len(stripped)
+        segments.append((pos, pos + len(stripped), stripped))
+    if not segments and quote.strip():
+        s = quote.strip()
+        start = quote.find(s)
+        return [(start, start + len(s), s)]
+    return segments
+
+
+def _detect_conflict_domain_kind(quotes: Sequence[str], title: str) -> str:
+    """Classify the conflict's specific domain kind when recognizable from verified passages."""
+    if _has_independent_exclusion_inclusion(
+        quotes,
+        (_EXPLICIT_ONLINE_PAY_EXCL_RE, _EXPLICIT_ALL_PAY_EXCL_RE),
+        (_ONLINE_PAY_INCL_RE,),
+        block_incl_if=(_CLAUSE_PAYMENT_NEGATION_RE,),
+    ):
+        return "online_payments"
+    if _has_independent_exclusion_inclusion(
+        quotes,
+        (_COD_EXCL_RE, _EXPLICIT_ALL_PAY_EXCL_RE),
+        (_COD_INCL_RE,),
+        block_incl_if=(_CLAUSE_PAYMENT_NEGATION_RE,),
+    ):
+        return "cod"
+    if _has_independent_exclusion_inclusion(quotes, (_SHIPPING_EXCL_RE,), (_SHIPPING_INCL_RE,)):
+        return "shipping_scope"
+    if _is_universal_free_shipping_vs_base_fee(quotes):
+        return "shipping_fee_universal"
+    if _has_independent_exclusion_inclusion(quotes, (_ONPREM_ONLY_RE,), (_CLOUD_HOSTING_RE,)):
+        return "hosting"
+    if _has_independent_exclusion_inclusion(quotes, (_ANALYTICS_EXCL_RE,), (_ANALYTICS_INCL_RE,)):
+        return "analytics"
+    _, disjoint_budgets = _has_disjoint_candidate_budgets(quotes)
+    if disjoint_budgets:
+        return "budget"
+    timeline_eval = _evaluate_candidate_timelines(quotes)
+    if timeline_eval is not None and timeline_eval.is_incompatible:
+        return "timeline"
+    title_low = title.casefold()
+    if "online payment" in title_low:
+        return "online_payments"
+    if "cash on delivery" in title_low or "cod" in title_low:
+        return "cod"
+    if "shipping scope" in title_low:
+        return "shipping_scope"
+    if "free shipping" in title_low:
+        return "shipping_fee_universal"
+    return "general"
+
+
+def _conflict_disputed_tokens(
+    evidence_items: Sequence[EvidenceItem],
+    title: str,
+    conflict_kind: str,
+) -> set[str]:
+    """Compute subject and domain tokens actually in dispute across the conflict passages."""
+    quotes = [ev.quote for ev in evidence_items]
+    per_quote_tokens: list[set[str]] = []
+    for q in quotes:
+        # Exclude compatible budget filler clauses when the conflict itself is non-budget.
+        tok_source = (
+            " ".join(_extract_non_budget_clauses([q]))
+            if conflict_kind != "budget" and _extract_non_budget_clauses([q])
+            else q
+        )
+        per_quote_tokens.append(_subject_tokens(tok_source))
+
+    disputed: set[str] = set()
+    for i in range(len(per_quote_tokens)):
+        for j in range(i + 1, len(per_quote_tokens)):
+            disputed.update(per_quote_tokens[i] & per_quote_tokens[j])
+
+    title_tokens = _subject_tokens(title) - _CONFLICT_META_STOPWORDS
+    disputed.update(title_tokens)
+
+    if conflict_kind in {"online_payments", "cod"}:
+        disputed.add("__domain_payments__")
+        if conflict_kind == "online_payments":
+            disputed.update({"online", "payment", "payments", "card", "credit", "debit", "upi", "stripe", "razorpay", "paypal", "paytm", "phonepe", "netbanking", "wallet"})
+        else:
+            disputed.update({"cod", "cash", "delivery"})
+    elif conflict_kind in {"shipping_scope", "shipping_fee_universal"}:
+        disputed.update({"__domain_shipping__", "shipping", "delivery", "courier", "pickup", "fee", "free"})
+    elif conflict_kind == "hosting":
+        disputed.update({"__domain_hosting__", "cloud", "aws", "gcp", "azure", "premise", "servers", "hosting"})
+    elif conflict_kind == "analytics":
+        disputed.update({"analytics", "google"})
+    elif conflict_kind == "budget":
+        disputed.add("budget")
+    elif conflict_kind == "timeline":
+        disputed.update({"launch", "timeline", "deadline", "release", "completion"})
+    return disputed
+
+
+def _req_matches_domain_conflict(
+    req_text: str,
+    conflict_kind: str,
+) -> bool:
+    """Return True when a verified requirement directly asserts a proposition targeted by `conflict_kind`."""
+    if _PHASE_FUTURE_RE.search(req_text) or _SCOPED_CONDITION_RE.search(req_text):
+        return False
+    if conflict_kind == "online_payments":
+        is_excl = bool(_EXPLICIT_ONLINE_PAY_EXCL_RE.search(req_text) or _EXPLICIT_ALL_PAY_EXCL_RE.search(req_text))
+        is_incl = bool(_ONLINE_PAY_INCL_RE.search(req_text) and not _CLAUSE_PAYMENT_NEGATION_RE.search(req_text))
+        return is_excl or is_incl
+    if conflict_kind == "cod":
+        is_excl = bool(_COD_EXCL_RE.search(req_text))
+        is_incl = bool(_COD_INCL_RE.search(req_text) and not _CLAUSE_PAYMENT_NEGATION_RE.search(req_text) and not _COD_EXCL_RE.search(req_text))
+        return is_excl or is_incl
+    if conflict_kind == "shipping_scope":
+        if _NON_PHYSICAL_DELIVERY_RE.search(req_text):
+            return False
+        return bool(_SHIPPING_EXCL_RE.search(req_text) or _SHIPPING_INCL_RE.search(req_text))
+    if conflict_kind == "shipping_fee_universal":
+        return bool(
+            (_FREE_SHIPPING_RE.search(req_text) and _UNIVERSAL_QUANTIFIER_RE.search(req_text))
+            or _is_base_shipping_fee_quote(req_text)
+        )
+    if conflict_kind == "hosting":
+        return bool(_ONPREM_ONLY_RE.search(req_text) or _CLOUD_HOSTING_RE.search(req_text))
+    if conflict_kind == "analytics":
+        return bool(_ANALYTICS_EXCL_RE.search(req_text) or _ANALYTICS_INCL_RE.search(req_text))
+    return False
+
+
+def _overlapping_subclause_is_relevant(
+    req: RequirementItem,
+    req_quote: str,
+    req_start: int | None,
+    req_end: int | None,
+    conflict_ev: EvidenceItem,
+    other_quote_tokens: set[str],
+    disputed_tokens: set[str],
+    conflict_kind: str,
+) -> bool:
+    """Prevent co-occurring unrelated features inside a bundled passage from being attributed to the conflict."""
+    segments = _split_proposition_segments(conflict_ev.quote)
+    if len(segments) <= 1 and conflict_kind not in {"budget", "general"}:
+        return True
+
+    overlapping_segments: list[str] = []
+    if (
+        conflict_ev.start_offset is not None
+        and conflict_ev.end_offset is not None
+        and req_start is not None
+        and req_end is not None
+    ):
+        for rel_s, rel_e, seg_text in segments:
+            abs_s = conflict_ev.start_offset + rel_s
+            abs_e = conflict_ev.start_offset + rel_e
+            if max(abs_s, req_start) < min(abs_e, req_end):
+                overlapping_segments.append(seg_text)
+    else:
+        for _, _, seg_text in segments:
+            if req_quote.casefold() in seg_text.casefold() or seg_text.casefold() in req_quote.casefold():
+                overlapping_segments.append(seg_text)
+
+    if not overlapping_segments:
+        overlapping_segments = [req_quote]
+
+    # If requirement covers only a subset of segments in a multi-clause passage (e.g.
+    # "provide wishlist" inside "Accept credit cards and provide wishlist."), verify that
+    # the covered segment actually intersects the disputed topic/domain rather than riding
+    # on a co-occurring clause.
+    is_partial_overlap = len(segments) >= 2 and len(overlapping_segments) < len(segments)
+    req_surface_text = f"{req.title} {req.description} {' '.join(overlapping_segments)} {req_quote}"
+    req_tokens = _subject_tokens(req_surface_text)
+
+    if conflict_kind != "budget" and all(_extract_budget_interval(seg) is not None for seg in overlapping_segments):
+        return False
+
+    if is_partial_overlap:
+        if conflict_kind in {"online_payments", "cod", "shipping_scope", "shipping_fee_universal", "hosting", "analytics"}:
+            return _req_matches_domain_conflict(req_surface_text, conflict_kind) or bool(
+                req_tokens & (other_quote_tokens | disputed_tokens)
+            )
+        return bool(req_tokens & (other_quote_tokens | disputed_tokens))
+
+    if conflict_kind != "budget" and disputed_tokens:
+        # Full passage match where an item specifically tracks an unrelated subtopic alongside a non-budget conflict.
+        req_only_budget = _extract_budget_interval(req_quote) is not None and not (_subject_tokens(req_quote) & disputed_tokens)
+        if req_only_budget:
+            return False
+
+    return True
+
+
 def _match_involved_requirements(
     evidence_items: Sequence[EvidenceItem],
     requirements: Sequence[RequirementItem],
+    *,
+    title: str = "",
+    explanation: str = "",
+    explicit_candidate_ids: Sequence[str] = (),
 ) -> list[str]:
+    """Associate requirements via proposition-aligned span overlap and domain contradiction scope."""
     matched_ids: list[str] = []
     seen: set[str] = set()
+    conflict_kind = _detect_conflict_domain_kind([ev.quote for ev in evidence_items], title)
+    disputed_tokens = _conflict_disputed_tokens(evidence_items, f"{title} {explanation}", conflict_kind)
+    explicit_set = set(explicit_candidate_ids)
+
+    per_ev_other_tokens: list[set[str]] = []
+    for idx in range(len(evidence_items)):
+        others: set[str] = set()
+        for j, other_ev in enumerate(evidence_items):
+            if j == idx:
+                continue
+            tok_source = (
+                " ".join(_extract_non_budget_clauses([other_ev.quote]))
+                if conflict_kind != "budget" and _extract_non_budget_clauses([other_ev.quote])
+                else other_ev.quote
+            )
+            others.update(_subject_tokens(tok_source))
+        per_ev_other_tokens.append(others)
+
     for req in requirements:
         if req.status == RequirementStatus.MISSING:
             continue
         req_evidence = list(req.evidence_items)
+        matched_here = False
+
         if not req_evidence and req.evidence_quote:
-            # Synthesize comparison-only spanless wrapper cleanly without mutating schema item
-            for ev in evidence_items:
+            for ev_idx, ev in enumerate(evidence_items):
                 if (
                     req.evidence_quote.casefold() in ev.quote.casefold()
                     or ev.quote.casefold() in req.evidence_quote.casefold()
                 ):
-                    if req.id not in seen:
-                        seen.add(req.id)
-                        matched_ids.append(req.id)
+                    if _overlapping_subclause_is_relevant(
+                        req,
+                        req.evidence_quote,
+                        None,
+                        None,
+                        ev,
+                        per_ev_other_tokens[ev_idx],
+                        disputed_tokens,
+                        conflict_kind,
+                    ):
+                        matched_here = True
+                        break
+        else:
+            for req_ev in req_evidence:
+                for ev_idx, ev in enumerate(evidence_items):
+                    if _spans_overlap(ev, req_ev) and _overlapping_subclause_is_relevant(
+                        req,
+                        req_ev.quote,
+                        req_ev.start_offset,
+                        req_ev.end_offset,
+                        ev,
+                        per_ev_other_tokens[ev_idx],
+                        disputed_tokens,
+                        conflict_kind,
+                    ):
+                        matched_here = True
+                        break
+                if matched_here:
                     break
-            continue
 
-        for req_ev in req_evidence:
-            if any(_spans_overlap(ev, req_ev) for ev in evidence_items):
-                if req.id not in seen:
-                    seen.add(req.id)
-                    matched_ids.append(req.id)
-                break
+        if not matched_here and conflict_kind not in {"budget", "timeline"}:
+            req_full_text = " ".join(
+                part
+                for part in (req.evidence_quote, *(ev.quote for ev in req_evidence))
+                if part and part.strip()
+            )
+            if conflict_kind != "general":
+                matched_here = _req_matches_domain_conflict(req_full_text, conflict_kind)
+            elif req.id in explicit_set and req_full_text:
+                # Non-overlapping model-nominated IDs in general conflicts are admitted only
+                # if their own evidence shares disputed subject tokens AND opposes polarity.
+                req_toks = _subject_tokens(req_full_text)
+                if req_toks & disputed_tokens:
+                    if not any(
+                        _normalize_conflict_statement(req_full_text) == _normalize_conflict_statement(ev.quote)
+                        for ev in evidence_items
+                    ):
+                        matched_here = any(
+                            bool(_CANDIDATE_NEG_OR_EXCL_RE.search(req_full_text))
+                            != bool(_CANDIDATE_NEG_OR_EXCL_RE.search(ev.quote))
+                            for ev in evidence_items
+                        )
+
+        if matched_here and req.id not in seen:
+            seen.add(req.id)
+            matched_ids.append(req.id)
+
     return matched_ids
 
 
@@ -1010,12 +1449,18 @@ def _resolve_overlap_with_existing(
             ConflictRelationship.CONDITIONAL_OVERLAP,
         }:
             continue
-        overlap_count = sum(
+        matched_candidate_count = sum(
             1
             for ev in candidate_evidence
             if any(_spans_overlap(ev, ex_ev) for ex_ev in existing.evidence_items)
         )
-        if overlap_count < 2:
+        matched_existing_indices = {
+            ex_idx
+            for ev in candidate_evidence
+            for ex_idx, ex_ev in enumerate(existing.evidence_items)
+            if _spans_overlap(ev, ex_ev)
+        }
+        if matched_candidate_count < 2 or len(matched_existing_indices) < 2:
             continue
         existing_priority = _RELATIONSHIP_PRIORITY[existing.relationship]
         if new_priority <= existing_priority:
@@ -1105,6 +1550,33 @@ def _extract_budget_interval(clause_text: str) -> tuple[str, float, float] | Non
     return (currency, amount, amount)
 
 
+def _parse_duration_count(digits: str | None, word: str | None) -> int | None:
+    val: int | None = None
+    if digits:
+        if len(digits) > 12:
+            return None
+        try:
+            val = int(digits)
+        except (ValueError, OverflowError):
+            return None
+    elif word:
+        val = _WRITTEN_NUMS.get(word.casefold())
+    if val is None or val <= 0 or val > 10_000_000:
+        return None
+    return val
+
+
+def _duration_unit_multiplier(unit: str) -> int:
+    u = unit.lower()
+    if u.startswith("day"):
+        return 1
+    if u.startswith("week"):
+        return 7
+    if u.startswith("month"):
+        return 30
+    return 365
+
+
 def _extract_timeline_interval(
     clause_text: str,
     *,
@@ -1115,34 +1587,44 @@ def _extract_timeline_interval(
     if require_project_context and not _TIMELINE_PROJECT_CONTEXT_RE.search(clause_text):
         return None
 
-    candidate_matches: list[re.Match[str]] = []
+    range_matches = list(_DURATION_RANGE_RE.finditer(clause_text))
+    range_spans = [(rm.start(), rm.end()) for rm in range_matches]
+
+    single_matches: list[re.Match[str]] = []
     for m in _DURATION_RE.finditer(clause_text):
+        if any(rs <= m.start() and m.end() <= re_ for rs, re_ in range_spans):
+            continue
         qualifier_norm = " ".join((m.group("qualifier") or "").lower().split())
         if qualifier_norm == "after" and _HISTORICAL_AFTER_RE.match(clause_text[m.end() :]):
             continue
-        candidate_matches.append(m)
+        single_matches.append(m)
 
-    if len(candidate_matches) != 1:
+    if len(range_matches) == 1 and not single_matches:
+        rm = range_matches[0]
+        lo_val = _parse_duration_count(rm.group("lo_digits"), rm.group("lo_word"))
+        hi_val = _parse_duration_count(rm.group("hi_digits"), rm.group("hi_word"))
+        if lo_val is None or hi_val is None:
+            return None
+        hi_unit = rm.group("hi_unit")
+        lo_unit = rm.group("lo_unit") or hi_unit
+        lo_days = float(lo_val * _duration_unit_multiplier(lo_unit))
+        hi_days = float(hi_val * _duration_unit_multiplier(hi_unit))
+        if not (math.isfinite(lo_days) and math.isfinite(hi_days)) or lo_days <= 0.0 or lo_days > hi_days:
+            return None
+        qualifier = " ".join((rm.group("qualifier") or "").lower().split())
+        if qualifier in {"around", "approx", "approximately", "about"}:
+            return (lo_days * 0.85, hi_days * 1.15)
+        return (lo_days, hi_days)
+
+    if range_matches or len(single_matches) != 1:
         return None
-    m = candidate_matches[0]
-    val: int | None = None
-    digits = m.group("digits")
-    if digits:
-        if len(digits) > 12:
-            return None
-        try:
-            val = int(digits)
-        except (ValueError, OverflowError):
-            return None
-    elif m.group("word"):
-        val = _WRITTEN_NUMS.get(m.group("word").casefold())
-    if val is None or val <= 0 or val > 10_000_000:
+    m = single_matches[0]
+    val = _parse_duration_count(m.group("digits"), m.group("word"))
+    if val is None:
         return None
 
-    unit = m.group("unit").lower()
-    multiplier = 1 if unit.startswith("day") else 7 if unit.startswith("week") else 30 if unit.startswith("month") else 365
     try:
-        days = float(val * multiplier)
+        days = float(val * _duration_unit_multiplier(m.group("unit")))
     except (ValueError, OverflowError):
         return None
     if not math.isfinite(days) or days <= 0.0:
@@ -1250,7 +1732,12 @@ def _detect_deterministic_conflicts(
             if superseded_ids_out is not None:
                 superseded_ids_out.update(weaker_ids)
             detected[:] = [c for c in detected if c.conflict_id not in local_superseded]
-        involved_ids = _match_involved_requirements(ev_items, requirements)
+        involved_ids = _match_involved_requirements(
+            ev_items,
+            requirements,
+            title=title,
+            explanation=explanation,
+        )
         conf_id = _resolve_conflict_id("", len(used_conflict_ids), used_conflict_ids)
         detected.append(
             ConflictItem(
@@ -1275,6 +1762,7 @@ def _detect_deterministic_conflicts(
         if _ONLINE_PAY_INCL_RE.search(c.text)
         and not _EXPLICIT_ONLINE_PAY_EXCL_RE.search(c.text)
         and not _EXPLICIT_ALL_PAY_EXCL_RE.search(c.text)
+        and not _CLAUSE_PAYMENT_NEGATION_RE.search(c.text)
         and not _PHASE_FUTURE_RE.search(c.text)
     ]
     if online_excl and online_incl:
@@ -1296,6 +1784,7 @@ def _detect_deterministic_conflicts(
         c for c in clauses
         if _COD_INCL_RE.search(c.text)
         and not _COD_EXCL_RE.search(c.text)
+        and not _CLAUSE_PAYMENT_NEGATION_RE.search(c.text)
         and not _PHASE_FUTURE_RE.search(c.text)
     ]
     if cod_excl and cod_incl:
@@ -1454,13 +1943,30 @@ def _detect_deterministic_conflicts(
             for item in collected
         )
 
-    # 3. Distant incompatible single-phase project budgets (all-pairs comparison)
-    budget_entries: list[tuple[_SelectedSpan, str, float, float]] = []
+    # 3. Distant incompatible single-phase / total project budgets (all-pairs, order-independent)
+    def _budget_scope_kind(text: str) -> str:
+        if re.search(r"\b(?:total|overall|combined|project|entire|full)\b", text, re.IGNORECASE):
+            return "total"
+        m_phase = re.search(r"\bphase\s*(\d+)\b", text, re.IGNORECASE)
+        if m_phase:
+            return f"phase:{m_phase.group(1)}"
+        if re.search(r"\banother\s+phase\b", text, re.IGNORECASE):
+            return "other_phase"
+        return "general"
+
+    def _is_distinct_subphase_pair(scope1: str, scope2: str) -> bool:
+        subphases = scope1.startswith("phase:") or scope1 == "other_phase"
+        subphases2 = scope2.startswith("phase:") or scope2 == "other_phase"
+        return bool(subphases and subphases2 and scope1 != scope2)
+
+    budget_entries: list[tuple[_SelectedSpan, str, float, float, str]] = []
     for c in clauses:
         if _BUDGET_CONTEXT_RE.search(c.text):
             interval = _extract_budget_interval(c.text)
             if interval is not None:
-                budget_entries.append((_SelectedSpan.from_clause(c), interval[0], interval[1], interval[2]))
+                budget_entries.append(
+                    (_SelectedSpan.from_clause(c), interval[0], interval[1], interval[2], _budget_scope_kind(c.text))
+                )
 
     collected_budget_spans = [entry[0] for entry in budget_entries]
     for req in requirements:
@@ -1474,17 +1980,20 @@ def _detect_deterministic_conflicts(
             interval = _extract_budget_interval(ev.quote)
             if interval is not None:
                 span = _SelectedSpan.from_evidence(ev)
-                budget_entries.append((span, interval[0], interval[1], interval[2]))
+                budget_entries.append(
+                    (span, interval[0], interval[1], interval[2], _budget_scope_kind(ev.quote))
+                )
                 collected_budget_spans.append(span)
 
     if len(budget_entries) >= 2:
-        emitted_budget = False
+        conflicting_spans: list[_SelectedSpan] = []
+        seen_budget_keys: set[tuple[str, int | None, int | None, str]] = set()
         for i in range(len(budget_entries)):
-            if emitted_budget:
-                break
-            span1, cur1, lo1, hi1 = budget_entries[i]
+            span1, cur1, lo1, hi1, scope1 = budget_entries[i]
             for j in range(i + 1, len(budget_entries)):
-                span2, cur2, lo2, hi2 = budget_entries[j]
+                span2, cur2, lo2, hi2, scope2 = budget_entries[j]
+                if _is_distinct_subphase_pair(scope1, scope2):
+                    continue
                 if cur1 != cur2 and "GENERIC" not in {cur1, cur2}:
                     continue
                 if not (hi1 < lo2 or hi2 < lo1):
@@ -1492,17 +2001,22 @@ def _detect_deterministic_conflicts(
                 lower_hi = min(hi1, hi2)
                 higher_lo = max(lo1, lo2)
                 if lower_hi > 0 and (higher_lo - lower_hi) / lower_hi > 0.10:
-                    _add_conflict(
-                        title="Conflicting Project Budget Amounts",
-                        relationship=ConflictRelationship.CONTRADICTION,
-                        resolution_status=ConflictResolutionStatus.UNRESOLVED,
-                        explanation=(
-                            "Multiple incompatible budget figures appear for the same project scope."
-                        ),
-                        evidence_spans=[span1, span2],
-                    )
-                    emitted_budget = True
-                    break
+                    for span in (span1, span2):
+                        key = (span.source_id, span.start_offset, span.end_offset, span.text)
+                        if key not in seen_budget_keys:
+                            seen_budget_keys.add(key)
+                            conflicting_spans.append(span)
+
+        if len(conflicting_spans) >= 2:
+            _add_conflict(
+                title="Conflicting Project Budget Amounts",
+                relationship=ConflictRelationship.CONTRADICTION,
+                resolution_status=ConflictResolutionStatus.UNRESOLVED,
+                explanation=(
+                    "Multiple incompatible budget figures appear for the same project scope."
+                ),
+                evidence_spans=conflicting_spans,
+            )
 
     # 4. Distant incompatible single-phase project timelines (all-pairs, separated disjointness vs material threshold)
     timeline_entries: list[tuple[_SelectedSpan, float, float]] = []
@@ -1573,6 +2087,12 @@ def _is_mutually_exclusive_possible_conflict(conflict: ConflictItem) -> bool:
     if _is_free_shipping_vs_handling_only(quotes) or _is_explicit_free_shipping_handling_stack(quotes):
         return False
     if _is_explicit_exclusion_inclusion_pair(quotes):
+        return True
+    non_budget_clauses = _extract_non_budget_clauses(quotes)
+    if non_budget_clauses and (
+        _is_explicit_exclusion_inclusion_pair(non_budget_clauses)
+        or _has_asymmetric_polarity_opposition(non_budget_clauses)
+    ):
         return True
     _, disjoint_budgets = _has_disjoint_candidate_budgets(quotes)
     if disjoint_budgets:
@@ -1690,7 +2210,13 @@ def analyze_conflicts(
             for sid in superseded_cand:
                 candidate_question_by_conflict_id.pop(sid, None)
 
-        evidence_matched_ids = _match_involved_requirements(verified_evidence, requirements)
+        evidence_matched_ids = _match_involved_requirements(
+            verified_evidence,
+            requirements,
+            title=candidate.title,
+            explanation=explanation,
+            explicit_candidate_ids=raw_involved,
+        )
         evidence_matched_set = set(evidence_matched_ids)
         filtered_involved: list[str] = []
         seen_involved: set[str] = set()

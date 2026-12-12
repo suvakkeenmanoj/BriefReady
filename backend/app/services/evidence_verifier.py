@@ -65,6 +65,17 @@ _DOMAIN_OWNED_CLAUSE_RE = re.compile(
     re.IGNORECASE,
 )
 
+_DOMAIN_NEGATED_CLAUSE_RE = re.compile(
+    r"(?:"
+    r"\b(?:do|does|did|have|has|will|would|could|should)\s+not\b[^.;,\n]{0,35}\bdomain(?:\s+name)?\b"
+    r"|\b(?:don'?t|doesn'?t|didn'?t|haven'?t|hasn'?t|won'?t)\b[^.;,\n]{0,35}\bdomain(?:\s+name)?\b"
+    r"|\b(?:no|without|neither|lack(?:s|ing)?|missing)\b[^.;,\n]{0,35}\bdomain(?:\s+name)?\b"
+    r"|\bneeds?\s+to\s+(?:buy|purchase|register|acquire|get)\b[^.;,\n]{0,25}\bdomain(?:\s+name)?\b"
+    r"|\bdomain(?:\s+name)?\b[^.;,\n]{0,30}\b(?:is|are)?\s*(?:not\s+(?:yet\s+)?(?:owned|purchased|registered)|undecided|tbd|missing|needed)\b"
+    r")",
+    re.IGNORECASE,
+)
+
 _HOSTING_UNDECIDED_CLAUSE_RE = re.compile(
     r"(?:"
     r"[^.;\n]*\b(?:have\s+not\s+(?:been\s+)?(?:decided|selected|chosen|picked|finalized)"
@@ -258,6 +269,8 @@ _GENERIC_CAPABILITY_ACTION_HEADS = frozenset(
     }
 )
 
+_SIBLING_MODALITY_HEADS = _GENERIC_CAPABILITY_ACTION_HEADS - {"support"}
+
 _SCOPE_PLURAL_NORMALIZE = {
     "spreadsheets": "spreadsheet",
     "exports": "export",
@@ -295,21 +308,27 @@ def _has_substantive_alnum_content(norm_quote: str) -> bool:
 
 
 def _is_raw_span_boundary_aligned(source_text: str, start_offset: int, end_offset: int, norm_quote: str) -> bool:
-    """Ensure a direct source slice respects word boundaries without splitting words across ignored characters."""
+    """Ensure a direct source slice respects word and Unicode combining-sequence boundaries."""
     if not norm_quote:
+        return False
+    if 0 <= start_offset < len(source_text) and unicodedata.combining(source_text[start_offset]) != 0:
         return False
     if norm_quote[0].isalnum():
         idx = start_offset - 1
-        while idx >= 0 and source_text[idx] in _IGNORED_CHARS:
+        while idx >= 0 and (
+            source_text[idx] in _IGNORED_CHARS or unicodedata.combining(source_text[idx]) != 0
+        ):
             idx -= 1
         if idx >= 0 and source_text[idx].isalnum():
             return False
-    if norm_quote[-1].isalnum():
-        idx = end_offset
-        while idx < len(source_text) and source_text[idx] in _IGNORED_CHARS:
-            idx += 1
-        if idx < len(source_text) and source_text[idx].isalnum():
-            return False
+
+    right_idx = end_offset
+    while right_idx < len(source_text) and source_text[right_idx] in _IGNORED_CHARS:
+        right_idx += 1
+    if right_idx < len(source_text) and unicodedata.combining(source_text[right_idx]) != 0:
+        return False
+    if norm_quote[-1].isalnum() and right_idx < len(source_text) and source_text[right_idx].isalnum():
+        return False
     return True
 
 
@@ -414,6 +433,21 @@ def _is_scope_exclusion_clause_applicable(
     return status
 
 
+def _extract_scope_probe(
+    clause: str,
+    pattern: re.Pattern[str],
+    *,
+    strip_pattern_from_full_clause: bool,
+) -> str | None:
+    """Extract the capability subject fragment targeted by a scope exclusion or future marker."""
+    if strip_pattern_from_full_clause:
+        return pattern.sub(" ", clause)
+    match = pattern.search(clause)
+    if match is None:
+        return None
+    return clause[: match.start()]
+
+
 def _has_applicable_scope_pattern(
     item_title: str,
     item_description: str,
@@ -427,49 +461,76 @@ def _has_applicable_scope_pattern(
     if pattern.search(item_title):
         return True
 
-    candidate_texts = [
+    base_sources = [
         text.strip()
-        for text in (item_description, confirmed_clause_text, *passages)
+        for text in (item_description, confirmed_clause_text)
         if text and text.strip()
     ]
-    unique_texts = list(dict.fromkeys(candidate_texts))
-    if not unique_texts:
+    unique_passages = list(
+        dict.fromkeys(text.strip() for text in passages if text and text.strip())
+    )
+    if not base_sources and not unique_passages:
         return False
 
-    exclusion_free_target_texts = [item_title]
+    base_target_texts = [item_title]
     matched_clauses: list[tuple[list[str], int, str]] = []
-    for text in unique_texts:
-        has_scope_marker = bool(
-            OUT_OF_CURRENT_SCOPE_RE.search(text) or _FUTURE_CONSIDERATION_RE.search(text)
-        )
-        if not has_scope_marker:
-            exclusion_free_target_texts.append(text)
-        if not pattern.search(text):
-            continue
-        clause_list = [
+
+    def _split_clauses(text: str) -> list[str]:
+        return [
             clause.strip()
             for clause in _SCOPE_CLAUSE_SPLIT_RE.split(text)
             if clause and clause.strip()
         ]
+
+    for text in dict.fromkeys(base_sources):
+        clause_list = _split_clauses(text)
         for idx, clause in enumerate(clause_list):
             if pattern.search(clause):
                 matched_clauses.append((clause_list, idx, clause))
+            if not (OUT_OF_CURRENT_SCOPE_RE.search(clause) or _FUTURE_CONSIDERATION_RE.search(clause)):
+                base_target_texts.append(clause)
+
+    base_tokens = _normalize_scope_capability_tokens(
+        " ".join(base_target_texts),
+        strip_wrapper_words=False,
+    )
+    specific_base = base_tokens - _GENERIC_CAPABILITY_ACTION_HEADS
+
+    attributable_passage_clauses: list[str] = []
+    passage_affirmative_clauses: list[tuple[str, frozenset[str]]] = []
+
+    for text in unique_passages:
+        clause_list = _split_clauses(text)
+        for idx, clause in enumerate(clause_list):
+            if pattern.search(clause):
+                matched_clauses.append((clause_list, idx, clause))
+            if OUT_OF_CURRENT_SCOPE_RE.search(clause) or _FUTURE_CONSIDERATION_RE.search(clause):
+                continue
+            clause_tokens = _normalize_scope_capability_tokens(clause, strip_wrapper_words=True)
+            clause_specific = clause_tokens - _GENERIC_CAPABILITY_ACTION_HEADS
+            if clause_tokens:
+                passage_affirmative_clauses.append((clause, clause_tokens))
+            if clause_specific & specific_base:
+                attributable_passage_clauses.append(clause)
 
     if not matched_clauses:
         return False
 
     positive_tokens = _normalize_scope_capability_tokens(
-        " ".join(exclusion_free_target_texts),
+        " ".join([*base_target_texts, *attributable_passage_clauses]),
         strip_wrapper_words=False,
     )
+
+    probes: list[str] = []
     for clause_list, idx, matched_clause in matched_clauses:
-        if strip_pattern_from_full_clause:
-            probe = pattern.sub(" ", matched_clause)
-        else:
-            match = pattern.search(matched_clause)
-            if match is None:
-                continue
-            probe = matched_clause[: match.start()]
+        probe = _extract_scope_probe(
+            matched_clause,
+            pattern,
+            strip_pattern_from_full_clause=strip_pattern_from_full_clause,
+        )
+        if probe is None:
+            continue
+        probes.append(probe)
         match_status = _clause_targets_positive_capability(probe, positive_tokens)
         if match_status is True:
             return True
@@ -479,6 +540,34 @@ def _has_applicable_scope_pattern(
             return True
         prev_status = _clause_targets_positive_capability(clause_list[idx - 1], positive_tokens)
         if prev_status is not False:
+            return True
+
+    # If the item uses an abstract label without literal passage token overlap (e.g.
+    # "Cross-device compatibility" backed solely by "Support desktop browsers. Desktop
+    # browser support is not part of the current scope."), check whether every
+    # affirmative passage clause is itself negated by an explicit exclusion probe
+    # without crossing distinct sibling modalities (e.g. Spreadsheet vs PDF Export).
+    if not attributable_passage_clauses and passage_affirmative_clauses and probes:
+        base_sibling_heads = base_tokens & _SIBLING_MODALITY_HEADS
+        eligible_probes: list[str] = []
+        for probe in probes:
+            probe_tokens = _normalize_scope_capability_tokens(probe, strip_wrapper_words=True)
+            probe_specific = probe_tokens - _GENERIC_CAPABILITY_ACTION_HEADS
+            sibling_mismatch = bool(
+                (probe_tokens & base_sibling_heads)
+                and specific_base
+                and not (probe_specific & specific_base)
+            )
+            if not sibling_mismatch:
+                eligible_probes.append(probe)
+
+        if eligible_probes and all(
+            any(
+                _clause_targets_positive_capability(probe, aff_tokens) is True
+                for probe in eligible_probes
+            )
+            for _, aff_tokens in passage_affirmative_clauses
+        ):
             return True
 
     return False
@@ -1063,7 +1152,9 @@ def _split_mixed_domain_hosting_item(
             if seg and seg.strip()
         ]
         for seg in segments:
-            has_domain = _DOMAIN_OWNED_CLAUSE_RE.search(seg)
+            has_domain = (
+                None if _DOMAIN_NEGATED_CLAUSE_RE.search(seg) else _DOMAIN_OWNED_CLAUSE_RE.search(seg)
+            )
             has_hosting = _HOSTING_UNDECIDED_CLAUSE_RE.search(seg)
             if has_domain and not has_hosting and domain_quote is None:
                 domain_quote = has_domain.group(0)
@@ -1265,6 +1356,33 @@ def verify_requirements(
                                 evidence_status=EvidenceStatus.VERIFIED,
                                 evidence_items=verified_evidence_items,
                                 evidence_note=note,
+                            )
+                        )
+                    elif any(_HOSTING_UNDECIDED_CLAUSE_RE.search(q) for q in verified_quotes) or (
+                        any(_DOMAIN_NEGATED_CLAUSE_RE.search(q) for q in verified_quotes)
+                        and not any(
+                            _DOMAIN_OWNED_CLAUSE_RE.search(q) and not _DOMAIN_NEGATED_CLAUSE_RE.search(q)
+                            for q in verified_quotes
+                        )
+                        and re.search(
+                            r"\b(?:domain\s+ownership|existing\s+domain|own(?:s|ed)?\s+(?:a\s+)?domain)\b",
+                            f"{candidate.title} {candidate.description}",
+                            re.IGNORECASE,
+                        )
+                    ):
+                        warnings.append(
+                            f"Downgraded '{candidate.title}' ({resolved_id}) from CONFIRMED to UNCLEAR: evidence indicates hosting is undecided or domain ownership is negated."
+                        )
+                        verified_items.append(
+                            RequirementItem(
+                                id=resolved_id,
+                                title=candidate.title,
+                                description=candidate.description,
+                                status=RequirementStatus.UNCLEAR,
+                                evidence_quote=primary_quote,
+                                evidence_status=EvidenceStatus.VERIFIED,
+                                evidence_items=verified_evidence_items,
+                                evidence_note="Downgraded from CONFIRMED: quote indicates undecided hosting or negated domain ownership.",
                             )
                         )
                     elif not _is_duplicate_domain_ownership_item(confirmed_item, verified_items):

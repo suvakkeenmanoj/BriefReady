@@ -1837,3 +1837,87 @@ def test_capability_scoped_exclusion_retains_unrelated_deliverable_while_blockin
 
     qs_sheet, _ = build_clarification_questions([req_sheet_unclear])
     assert [q.target_item_id for q in qs_sheet] == ["req-sheet-unclear"]
+
+
+def test_wave2_denied_provider_and_deposit_schedule_question_consistency() -> None:
+    """Wave 2 cross-component parity: brief_builder enforces same denied-provider and granular budget rules."""
+    pay_reqs = [
+        RequirementItem(
+            id="r-pay",
+            title="Checkout Payments",
+            description="Accept UPI.",
+            status=RequirementStatus.CONFIRMED,
+            evidence_quote="Accept UPI. Do not use Stripe in the prototype",
+            evidence_status=EvidenceStatus.VERIFIED,
+        ),
+        RequirementItem(
+            id="m-stripe",
+            title="Stripe Integration",
+            description="Clarify Stripe support for production checkout.",
+            status=RequirementStatus.MISSING,
+            evidence_status=EvidenceStatus.NOT_APPLICABLE,
+        ),
+        RequirementItem(
+            id="m-dup-upi",
+            title="UPI Payment Support",
+            description="Confirm UPI support.",
+            status=RequirementStatus.MISSING,
+            evidence_status=EvidenceStatus.NOT_APPLICABLE,
+        ),
+    ]
+    pay_qs, _ = build_clarification_questions(
+        pay_reqs,
+        category_by_id={r.id: "payments" for r in pay_reqs},
+    )
+    assert [q.target_item_id for q in pay_qs] == ["m-stripe"]
+
+    bud_reqs = [
+        RequirementItem(
+            id="r-bud",
+            title="Budget and Deposit",
+            description="Budget is $10,000 with a 50% deposit before work starts.",
+            status=RequirementStatus.CONFIRMED,
+            evidence_quote="Budget is $10,000 with a 50% deposit before work starts",
+            evidence_status=EvidenceStatus.VERIFIED,
+        ),
+        RequirementItem(
+            id="m-dep",
+            title="Upfront Deposit",
+            description="Confirm upfront deposit percentage.",
+            status=RequirementStatus.MISSING,
+            evidence_status=EvidenceStatus.NOT_APPLICABLE,
+        ),
+        RequirementItem(
+            id="m-ms",
+            title="Milestone Payment Schedule",
+            description="Define milestone payment schedule.",
+            status=RequirementStatus.MISSING,
+            evidence_status=EvidenceStatus.NOT_APPLICABLE,
+        ),
+        RequirementItem(
+            id="m-retainer",
+            title="Monthly Retainer",
+            description="Confirm monthly retainer.",
+            status=RequirementStatus.MISSING,
+            evidence_status=EvidenceStatus.NOT_APPLICABLE,
+        ),
+        RequirementItem(
+            id="m-model",
+            title="Pricing Model",
+            description="Fixed-price vs time and materials pricing model.",
+            status=RequirementStatus.MISSING,
+            evidence_status=EvidenceStatus.NOT_APPLICABLE,
+        ),
+        RequirementItem(
+            id="m-inv",
+            title="Invoicing Schedule",
+            description="Define invoicing schedule.",
+            status=RequirementStatus.MISSING,
+            evidence_status=EvidenceStatus.NOT_APPLICABLE,
+        ),
+    ]
+    bud_qs, _ = build_clarification_questions(
+        bud_reqs,
+        category_by_id={r.id: "budget" for r in bud_reqs},
+    )
+    assert [q.target_item_id for q in bud_qs] == ["m-ms", "m-retainer", "m-model", "m-inv"]

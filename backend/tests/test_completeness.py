@@ -3029,3 +3029,169 @@ def test_redundant_missing_decisions_still_pruned_positive_controls() -> None:
         category_by_id={"r-pricing": "budget", "m-dup-pricing": "budget"},
     )
     assert "m-dup-pricing" not in {r.id for r in pricing_outcome.requirements}
+
+
+def test_denied_payment_provider_not_treated_as_confirmed_and_upi_duplicate_still_pruned() -> None:
+    """Wave 2 (#1): 'Accept UPI. Do not use Stripe in the prototype.' keeps MISSING Stripe while pruning UPI duplicates."""
+    for separator in (". ", ", "):
+        request = f"Build an e-commerce store. Accept UPI{separator}Do not use Stripe in the prototype."
+        confirmed_pay = RequirementItem(
+            id="r-pay",
+            title="Checkout Payments",
+            description="Accept UPI.",
+            status=RequirementStatus.CONFIRMED,
+            evidence_quote=f"Accept UPI{separator}Do not use Stripe in the prototype",
+            evidence_status=EvidenceStatus.VERIFIED,
+        )
+        missing_stripe = RequirementItem(
+            id="m-stripe",
+            title="Stripe integration for production",
+            description="Clarify whether Stripe integration is needed for production checkout.",
+            status=RequirementStatus.MISSING,
+        )
+        dup_upi = RequirementItem(
+            id="m-dup-upi",
+            title="UPI Payment Support",
+            description="Confirm UPI payment gateway support.",
+            status=RequirementStatus.MISSING,
+        )
+        outcome = evaluate_completeness(
+            request,
+            [confirmed_pay, missing_stripe, dup_upi],
+            category_by_id={
+                "r-pay": "payments",
+                "m-stripe": "payments",
+                "m-dup-upi": "payments",
+            },
+        )
+        out_ids = {r.id for r in outcome.requirements}
+        assert "m-stripe" in out_ids
+        assert "m-dup-upi" not in out_ids
+
+    # Denied-only request fallback never suppresses payment discovery
+    denied_only_req = "Build an e-commerce store. Do not use Stripe in the prototype."
+    denied_only_out = evaluate_completeness(denied_only_req, [])
+    assert "req-gap-payments" in {r.id for r in denied_only_out.requirements}
+
+
+def test_deposit_does_not_suppress_milestone_schedule_retainer_pricing_model_or_invoicing() -> None:
+    """Wave 2 (#2): '50% deposit before work starts' prunes deposit terms but keeps milestone/retainer/model/invoicing."""
+    request = "Build a client portal. Budget is $10,000 with a 50% deposit before work starts."
+    confirmed_budget = RequirementItem(
+        id="r-budget",
+        title="Budget and Deposit",
+        description="Budget is $10,000 with a 50% deposit before work starts.",
+        status=RequirementStatus.CONFIRMED,
+        evidence_quote="Budget is $10,000 with a 50% deposit before work starts",
+        evidence_status=EvidenceStatus.VERIFIED,
+    )
+    missing_items = [
+        RequirementItem(
+            id="m-deposit",
+            title="Upfront Deposit Terms",
+            description="Confirm upfront deposit percentage before work starts.",
+            status=RequirementStatus.MISSING,
+        ),
+        RequirementItem(
+            id="m-ms",
+            title="Milestone Payment Schedule",
+            description="Define milestone payment schedule for subsequent phases.",
+            status=RequirementStatus.MISSING,
+        ),
+        RequirementItem(
+            id="m-retainer",
+            title="Monthly Retainer",
+            description="Confirm ongoing monthly retainer terms.",
+            status=RequirementStatus.MISSING,
+        ),
+        RequirementItem(
+            id="m-model",
+            title="Pricing Model",
+            description="Clarify fixed-price vs time and materials pricing model.",
+            status=RequirementStatus.MISSING,
+        ),
+        RequirementItem(
+            id="m-invoice",
+            title="Invoicing Schedule",
+            description="Define invoicing schedule and billing cycle.",
+            status=RequirementStatus.MISSING,
+        ),
+    ]
+    cats = {r.id: "budget" for r in [confirmed_budget, *missing_items]}
+    outcome = evaluate_completeness(request, [confirmed_budget, *missing_items], category_by_id=cats)
+    out_ids = {r.id for r in outcome.requirements}
+
+    assert "m-deposit" not in out_ids
+    assert {"m-ms", "m-retainer", "m-model", "m-invoice"} <= out_ids
+
+
+def test_no_shipping_fees_not_treated_as_pickup_only_while_real_pickup_only_still_prunes() -> None:
+    """Wave 2 (#3): 'No shipping fees' preserves courier partner gap while genuine pickup-only still prunes it."""
+    free_fee_request = "Build an online shop with nationwide shipping. No shipping fees."
+    confirmed_ship = RequirementItem(
+        id="r-ship",
+        title="Nationwide Free Shipping",
+        description="Offer nationwide shipping with no shipping fees.",
+        status=RequirementStatus.CONFIRMED,
+        evidence_quote="nationwide shipping. No shipping fees",
+        evidence_status=EvidenceStatus.VERIFIED,
+    )
+    missing_courier = RequirementItem(
+        id="m-courier",
+        title="Courier partner selection",
+        description="Which courier or fulfillment partner will ship nationwide orders?",
+        status=RequirementStatus.MISSING,
+    )
+
+    free_fee_outcome = evaluate_completeness(
+        free_fee_request,
+        [confirmed_ship, missing_courier],
+        category_by_id={"r-ship": "delivery_fulfillment", "m-courier": "delivery_fulfillment"},
+    )
+    assert "m-courier" in {r.id for r in free_fee_outcome.requirements}
+
+    # Positive control: genuine pickup-only suppresses courier selection
+    pickup_request = "Build an online shop with local pickup only."
+    confirmed_pickup = RequirementItem(
+        id="r-pickup",
+        title="Local Pickup Only",
+        description="Orders use local pickup only.",
+        status=RequirementStatus.CONFIRMED,
+        evidence_quote="local pickup only",
+        evidence_status=EvidenceStatus.VERIFIED,
+    )
+    pickup_outcome = evaluate_completeness(
+        pickup_request,
+        [confirmed_pickup, missing_courier],
+        category_by_id={"r-pickup": "delivery_fulfillment", "m-courier": "delivery_fulfillment"},
+    )
+    assert "m-courier" not in {r.id for r in pickup_outcome.requirements}
+
+
+def test_categoryless_hosting_provider_and_deployment_ownership_receive_distinct_questions() -> None:
+    """Wave 2 (#4): Category-less MISSING Hosting Provider and Deployment Ownership keep separate questions."""
+    from app.services.brief_builder import build_clarification_questions
+
+    m_host = RequirementItem(
+        id="m-host",
+        title="Hosting Provider",
+        description="Hosting provider has not been specified.",
+        status=RequirementStatus.MISSING,
+    )
+    m_own = RequirementItem(
+        id="m-own",
+        title="Deployment Ownership",
+        description="Clarify who manages deployment and hosting setup.",
+        status=RequirementStatus.MISSING,
+    )
+
+    for ordered in ([m_host, m_own], [m_own, m_host]):
+        outcome = evaluate_completeness("Build a customer portal.", ordered)
+        questions, warnings = build_clarification_questions(
+            outcome.requirements,
+            suggested_questions=outcome.suggested_questions,
+        )
+        assert warnings == []
+        by_target = {q.target_item_id: q.question for q in questions}
+        assert {"m-host", "m-own"} <= set(by_target)
+        assert by_target["m-host"] != by_target["m-own"]

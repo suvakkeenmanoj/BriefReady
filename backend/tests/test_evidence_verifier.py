@@ -1182,3 +1182,251 @@ def test_pronominal_exclusion_following_foreign_capability_does_not_downgrade_un
     by_id = {item.id: item for item in result.requirements}
     assert by_id["req-sheet-pronoun"].status == RequirementStatus.CONFIRMED
     assert by_id["req-ga-future"].status == RequirementStatus.UNCLEAR
+
+
+def test_mixed_passage_preserves_affirmative_clause_and_downgrades_excluded_capability() -> None:
+    """Wave 1 (#1): Single-passage mixed affirmative + exclusion behaves identically to split passages."""
+    from app.services.brief_builder import is_deliverable_eligible
+
+    passage = "Support desktop browsers. Desktop browser support is not part of the current scope."
+    request = f"Support mobile web layout. {passage}"
+
+    for description in ("Cross-device platform support.", "Ensure browser compatibility."):
+        single_quote = verify_requirements(
+            request,
+            [
+                ExtractedRequirementCandidate(
+                    id="req-compat",
+                    title="Cross-device compatibility",
+                    description=description,
+                    proposed_status=RequirementStatus.CONFIRMED,
+                    evidence_quote=passage,
+                )
+            ],
+        )
+        split_quotes = verify_requirements(
+            request,
+            [
+                ExtractedRequirementCandidate(
+                    id="req-compat-split",
+                    title="Cross-device compatibility",
+                    description=description,
+                    proposed_status=RequirementStatus.CONFIRMED,
+                    evidence_quotes=[
+                        "Support desktop browsers.",
+                        "Desktop browser support is not part of the current scope.",
+                    ],
+                )
+            ],
+        )
+
+        assert single_quote.requirements[0].status == RequirementStatus.UNCLEAR
+        assert single_quote.requirements[0].evidence_note
+        assert split_quotes.requirements[0].status == RequirementStatus.UNCLEAR
+        assert is_deliverable_eligible(single_quote.requirements[0]) is False
+        assert is_deliverable_eligible(split_quotes.requirements[0]) is False
+
+    # Positive control: surviving non-excluded mobile support remains CONFIRMED
+    positive = verify_requirements(
+        "Support mobile phones. PDF export is useful. PDF export is not part of the current scope.",
+        [
+            ExtractedRequirementCandidate(
+                id="req-mobile-keep",
+                title="Cross-device compatibility",
+                description="Support across devices.",
+                proposed_status=RequirementStatus.CONFIRMED,
+                evidence_quotes=[
+                    "Support mobile phones.",
+                    "PDF export is useful.",
+                    "PDF export is not part of the current scope.",
+                ],
+            )
+        ],
+    )
+    assert positive.requirements[0].status == RequirementStatus.CONFIRMED
+    assert is_deliverable_eligible(positive.requirements[0]) is True
+
+
+def test_unrelated_exclusion_free_passages_do_not_pollute_target_tokens() -> None:
+    """Wave 1 (#2): Unrelated exclusion-free passages (e.g. 'PDF export is useful') never infect Spreadsheet Export."""
+    from app.services.brief_builder import is_deliverable_eligible
+    from app.services.evidence_verifier import _is_scope_exclusion_applicable_to_text
+
+    assert (
+        _is_scope_exclusion_applicable_to_text(
+            "Spreadsheet Export",
+            "Generate spreadsheet export.",
+            ["PDF export is useful", "PDF export is not part of the current scope."],
+        )
+        is False
+    )
+
+    request = (
+        "Users need Spreadsheet Export for reports. "
+        "PDF export is useful. PDF export is not part of the current scope."
+    )
+    result = verify_requirements(
+        request,
+        [
+            ExtractedRequirementCandidate(
+                id="req-sheet",
+                title="Spreadsheet Export",
+                description="Generate spreadsheet export for monthly reports.",
+                proposed_status=RequirementStatus.CONFIRMED,
+                evidence_quotes=[
+                    "Users need Spreadsheet Export for reports.",
+                    "PDF export is useful",
+                    "PDF export is not part of the current scope.",
+                ],
+            ),
+            ExtractedRequirementCandidate(
+                id="req-pdf",
+                title="PDF Export",
+                description="Export PDF reports.",
+                proposed_status=RequirementStatus.CONFIRMED,
+                evidence_quotes=[
+                    "PDF export is useful",
+                    "PDF export is not part of the current scope.",
+                ],
+            ),
+        ],
+    )
+    by_id = {item.id: item for item in result.requirements}
+    assert by_id["req-sheet"].status == RequirementStatus.CONFIRMED
+    assert by_id["req-sheet"].evidence_status == EvidenceStatus.VERIFIED
+    assert is_deliverable_eligible(by_id["req-sheet"]) is True
+    assert by_id["req-pdf"].status == RequirementStatus.UNCLEAR
+    assert is_deliverable_eligible(by_id["req-pdf"]) is False
+
+
+def test_negated_domain_ownership_does_not_produce_confirmed_requirement() -> None:
+    """Wave 1 (#3): Negated domain ownership clauses must never emit a CONFIRMED domain child."""
+    negated_cases = [
+        (
+            "We do not own a domain name. Hosting is undecided.",
+            ["We do not own a domain name.", "Hosting is undecided."],
+        ),
+        (
+            "We haven't registered a domain name yet, and hosting is undecided.",
+            ["We haven't registered a domain name yet, and hosting is undecided."],
+        ),
+        (
+            "No existing domain name. Cloud hosting has not been decided.",
+            ["No existing domain name.", "Cloud hosting has not been decided."],
+        ),
+    ]
+    for request, quotes in negated_cases:
+        for status_prop in (RequirementStatus.CONFIRMED, RequirementStatus.UNCLEAR):
+            outcome = verify_requirements(
+                request,
+                [
+                    ExtractedRequirementCandidate(
+                        id="req-host",
+                        title="Domain and Hosting",
+                        description="Check domain ownership and hosting preference.",
+                        proposed_status=status_prop,
+                        evidence_quotes=quotes,
+                    )
+                ],
+            )
+            assert all(item.status != RequirementStatus.CONFIRMED for item in outcome.requirements)
+            assert not any("Ownership" in item.title for item in outcome.requirements)
+
+    # Positive control: affirmative domain ownership still splits cleanly across passages
+    pos_request = "We already own a domain name. Hosting is undecided."
+    pos_outcome = verify_requirements(
+        pos_request,
+        [
+            ExtractedRequirementCandidate(
+                id="req-host-pos",
+                title="Domain and Hosting",
+                description="Check domain ownership and hosting preference.",
+                proposed_status=RequirementStatus.UNCLEAR,
+                evidence_quotes=["We already own a domain name.", "Hosting is undecided."],
+            )
+        ],
+    )
+    pos_by_id = {item.id: item for item in pos_outcome.requirements}
+    assert pos_by_id["req-host-pos-domain"].status == RequirementStatus.CONFIRMED
+    assert pos_by_id["req-host-pos-domain"].evidence_quote == "We already own a domain name"
+    assert pos_by_id["req-host-pos"].status == RequirementStatus.MISSING
+
+
+def test_reclassification_rejects_stored_spans_splitting_combining_sequences() -> None:
+    """Wave 1 (#4): Stored VERIFIED spans splitting Unicode combining sequences are re-verified/rejected."""
+    request = "cafe\u0301. Launch cafe\u0301 menu."
+
+    # Stale span [0, 4) splits 'e' from combining acute '\u0301' -> cannot preserve CONFIRMED
+    split_trailing = RequirementItem(
+        id="req-cafe-split",
+        title="Cafe Menu",
+        description="Cafe section.",
+        status=RequirementStatus.UNCLEAR,
+        evidence_quote="cafe",
+        evidence_status=EvidenceStatus.VERIFIED,
+        evidence_items=[
+            EvidenceItem(
+                source_id=EvidenceSourceId.ORIGINAL_REQUEST,
+                quote="cafe",
+                start_offset=0,
+                end_offset=4,
+                verification_status=EvidenceStatus.VERIFIED,
+            )
+        ],
+    )
+    with pytest.raises(ValueError, match="Unsupported or unverified evidence"):
+        verify_reclassification(request, split_trailing, RequirementStatus.CONFIRMED)
+    res_trailing_unclear = verify_reclassification(request, split_trailing, RequirementStatus.UNCLEAR)
+    assert res_trailing_unclear.status == RequirementStatus.UNCLEAR
+    assert res_trailing_unclear.evidence_status == EvidenceStatus.UNSUPPORTED
+    assert res_trailing_unclear.evidence_items == []
+
+    # Stale span starting directly on a combining mark is also rejected
+    split_leading = RequirementItem(
+        id="req-cafe-lead",
+        title="Combining slice",
+        description="Invalid leading slice.",
+        status=RequirementStatus.UNCLEAR,
+        evidence_quote="\u0301.",
+        evidence_status=EvidenceStatus.VERIFIED,
+        evidence_items=[
+            EvidenceItem(
+                source_id=EvidenceSourceId.ORIGINAL_REQUEST,
+                quote="\u0301.",
+                start_offset=4,
+                end_offset=6,
+                verification_status=EvidenceStatus.VERIFIED,
+            )
+        ],
+    )
+    with pytest.raises(ValueError, match="Unsupported or unverified evidence"):
+        verify_reclassification(request, split_leading, RequirementStatus.CONFIRMED)
+    res_leading = verify_reclassification(request, split_leading, RequirementStatus.UNCLEAR)
+    assert res_leading.status == RequirementStatus.UNCLEAR
+    assert res_leading.evidence_status == EvidenceStatus.UNSUPPORTED
+
+    # Valid complete cluster span [13, 18) for repeated 'cafe\u0301' preserves exact occurrence offsets
+    second_start = request.rfind("cafe\u0301")
+    valid_second = RequirementItem(
+        id="req-cafe-ok",
+        title="Cafe Menu",
+        description="Complete NFD grapheme cluster.",
+        status=RequirementStatus.UNCLEAR,
+        evidence_quote="cafe\u0301",
+        evidence_status=EvidenceStatus.VERIFIED,
+        evidence_items=[
+            EvidenceItem(
+                source_id=EvidenceSourceId.ORIGINAL_REQUEST,
+                quote="cafe\u0301",
+                start_offset=second_start,
+                end_offset=second_start + len("cafe\u0301"),
+                verification_status=EvidenceStatus.VERIFIED,
+            )
+        ],
+    )
+    res_valid = verify_reclassification(request, valid_second, RequirementStatus.CONFIRMED)
+    assert res_valid.status == RequirementStatus.CONFIRMED
+    assert res_valid.evidence_status == EvidenceStatus.VERIFIED
+    assert [(ev.start_offset, ev.end_offset, ev.quote) for ev in res_valid.evidence_items] == [
+        (second_start, second_start + len("cafe\u0301"), "cafe\u0301")
+    ]
