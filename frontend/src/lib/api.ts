@@ -11,6 +11,9 @@ import type {
   EvidenceSourceId,
   EvidenceStatus,
   HighlightTarget,
+  ImpactFactorScores,
+  ImpactLevel,
+  PrioritizedDecision,
   ProjectBrief,
   RequirementItem,
   RequirementStatus,
@@ -50,6 +53,8 @@ const VALID_CONFLICT_RESOLUTION_STATUSES = new Set<ConflictResolutionStatus>([
   "RESOLVED",
   "NEEDS_REVIEW",
 ]);
+
+const VALID_IMPACT_LEVELS = new Set<ImpactLevel>(["HIGH", "MEDIUM", "LOW"]);
 
 export class ApiClientError extends Error {
   readonly status?: number;
@@ -160,8 +165,90 @@ export function isConflictItem(value: unknown): value is ConflictItem {
     VALID_CONFLICT_RESOLUTION_STATUSES.has(
       value.resolution_status as ConflictResolutionStatus
     ) &&
-    (value.linked_question_id === null || typeof value.linked_question_id === "string")
+    (value.linked_question_id === null || typeof value.linked_question_id === "string") &&
+    (value.impact_level === undefined ||
+      value.impact_level === null ||
+      isImpactLevel(value.impact_level))
   );
+}
+
+export function isImpactLevel(value: unknown): value is ImpactLevel {
+  return typeof value === "string" && VALID_IMPACT_LEVELS.has(value as ImpactLevel);
+}
+
+function isFactorValue(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= 3;
+}
+
+export function isImpactFactorScores(value: unknown): value is ImpactFactorScores {
+  if (!isRecord(value)) return false;
+  if (
+    !isFactorValue(value.scope) ||
+    !isFactorValue(value.budget_cost) ||
+    !isFactorValue(value.timeline) ||
+    !isFactorValue(value.architecture) ||
+    !isFactorValue(value.operational_risk) ||
+    typeof value.total_score !== "number" ||
+    !Number.isInteger(value.total_score) ||
+    value.total_score < 0 ||
+    value.total_score > 15
+  ) {
+    return false;
+  }
+  const sum =
+    value.scope +
+    value.budget_cost +
+    value.timeline +
+    value.architecture +
+    value.operational_risk;
+  return value.total_score === sum;
+}
+
+function isNonBlankString(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+function isNullableNonBlankString(value: unknown): value is string | null {
+  return value === null || isNonBlankString(value);
+}
+
+export function isPrioritizedDecision(value: unknown): value is PrioritizedDecision {
+  if (!isRecord(value)) return false;
+  if (
+    !isNonBlankString(value.decision_id) ||
+    typeof value.rank !== "number" ||
+    !Number.isInteger(value.rank) ||
+    value.rank < 1 ||
+    !isImpactLevel(value.priority) ||
+    typeof value.score !== "number" ||
+    !Number.isInteger(value.score) ||
+    value.score < 0 ||
+    !isImpactFactorScores(value.factor_scores) ||
+    !isNonBlankString(value.title) ||
+    !isNullableNonBlankString(value.related_requirement_id) ||
+    !isNullableNonBlankString(value.related_conflict_id) ||
+    !isNullableNonBlankString(value.linked_question_id) ||
+    !isNullableNonBlankString(value.dimension_id) ||
+    !isNonBlankString(value.reason) ||
+    !isNonBlankString(value.risk_if_unresolved) ||
+    !isStringArray(value.dependency_notes)
+  ) {
+    return false;
+  }
+
+  if (value.target_type === "REQUIREMENT") {
+    return (
+      (value.target_status === "UNCLEAR" || value.target_status === "MISSING") &&
+      isNonBlankString(value.related_requirement_id)
+    );
+  }
+  if (value.target_type === "CONFLICT") {
+    return (
+      (value.target_status === "UNRESOLVED" || value.target_status === "NEEDS_REVIEW") &&
+      isNonBlankString(value.related_conflict_id)
+    );
+  }
+  return false;
 }
 
 export function formatEvidenceSourceLabel(sourceId: EvidenceSourceId): string {
@@ -215,7 +302,7 @@ export function extractHighlightSegments(
 
 function isRequirementItem(value: unknown): value is RequirementItem {
   if (!isRecord(value)) return false;
-  return (
+  const baseValid =
     typeof value.id === "string" &&
     typeof value.title === "string" &&
     typeof value.description === "string" &&
@@ -226,8 +313,27 @@ function isRequirementItem(value: unknown): value is RequirementItem {
     VALID_EVIDENCE_STATUSES.has(value.evidence_status as EvidenceStatus) &&
     (value.evidence_items === undefined ||
       (Array.isArray(value.evidence_items) && value.evidence_items.every(isEvidenceItem))) &&
-    (value.evidence_note === null || typeof value.evidence_note === "string")
-  );
+    (value.evidence_note === null || typeof value.evidence_note === "string") &&
+    (value.impact_level === undefined ||
+      value.impact_level === null ||
+      isImpactLevel(value.impact_level)) &&
+    (value.impact_reason === undefined ||
+      value.impact_reason === null ||
+      typeof value.impact_reason === "string") &&
+    (value.risk_if_unresolved === undefined ||
+      value.risk_if_unresolved === null ||
+      typeof value.risk_if_unresolved === "string");
+
+  if (!baseValid) return false;
+  if (
+    value.status === "CONFIRMED" &&
+    ((value.impact_level !== undefined && value.impact_level !== null) ||
+      (value.impact_reason !== undefined && value.impact_reason !== null) ||
+      (value.risk_if_unresolved !== undefined && value.risk_if_unresolved !== null))
+  ) {
+    return false;
+  }
+  return true;
 }
 
 function isClarificationQuestion(value: unknown): value is ClarificationQuestion {
@@ -240,7 +346,21 @@ function isClarificationQuestion(value: unknown): value is ClarificationQuestion
     (value.rationale === null || typeof value.rationale === "string") &&
     (value.linked_conflict_id === undefined ||
       value.linked_conflict_id === null ||
-      typeof value.linked_conflict_id === "string")
+      typeof value.linked_conflict_id === "string") &&
+    (value.impact_level === undefined ||
+      value.impact_level === null ||
+      isImpactLevel(value.impact_level)) &&
+    (value.impact_score === undefined ||
+      value.impact_score === null ||
+      (typeof value.impact_score === "number" &&
+        Number.isInteger(value.impact_score) &&
+        value.impact_score >= 0)) &&
+    (value.impact_reason === undefined ||
+      value.impact_reason === null ||
+      typeof value.impact_reason === "string") &&
+    (value.risk_if_unresolved === undefined ||
+      value.risk_if_unresolved === null ||
+      typeof value.risk_if_unresolved === "string")
   );
 }
 
@@ -269,17 +389,40 @@ function isProjectBrief(value: unknown): value is ProjectBrief {
 
 export function isAnalysisResponse(value: unknown): value is AnalysisResponse {
   if (!isRecord(value)) return false;
-  return (
-    typeof value.original_request === "string" &&
-    Array.isArray(value.requirements) &&
-    value.requirements.every(isRequirementItem) &&
-    Array.isArray(value.clarification_questions) &&
-    value.clarification_questions.every(isClarificationQuestion) &&
-    (value.conflicts === undefined ||
-      (Array.isArray(value.conflicts) && value.conflicts.every(isConflictItem))) &&
-    isProjectBrief(value.project_brief) &&
-    isStringArray(value.warnings)
-  );
+  if (
+    typeof value.original_request !== "string" ||
+    !Array.isArray(value.requirements) ||
+    !value.requirements.every(isRequirementItem) ||
+    !Array.isArray(value.clarification_questions) ||
+    !value.clarification_questions.every(isClarificationQuestion) ||
+    (value.conflicts !== undefined &&
+      (!Array.isArray(value.conflicts) || !value.conflicts.every(isConflictItem))) ||
+    (value.prioritized_decisions !== undefined &&
+      (!Array.isArray(value.prioritized_decisions) ||
+        !value.prioritized_decisions.every(isPrioritizedDecision))) ||
+    !isProjectBrief(value.project_brief) ||
+    !isStringArray(value.warnings)
+  ) {
+    return false;
+  }
+
+  if (Array.isArray(value.prioritized_decisions)) {
+    const confirmedIds = new Set(
+      value.requirements
+        .filter((req) => req.status === "CONFIRMED")
+        .map((req) => req.id)
+    );
+    for (const decision of value.prioritized_decisions) {
+      if (
+        decision.related_requirement_id !== null &&
+        confirmedIds.has(decision.related_requirement_id)
+      ) {
+        return false;
+      }
+    }
+  }
+
+  return true;
 }
 
 function isErrorResponse(value: unknown): value is ErrorResponse {

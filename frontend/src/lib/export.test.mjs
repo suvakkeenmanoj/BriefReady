@@ -126,6 +126,31 @@ test("formatClarificationQuestionsText formats linked Unclear and Missing questi
   assert.match(text, /Where should the portal be hosted\?/);
 });
 
+test("formatClarificationQuestionsText includes priority badges and risk lines when M2 fields are present", () => {
+  const prioritizedText = formatClarificationQuestionsText(
+    [
+      {
+        id: "q-budget",
+        question: "What is your target total budget?",
+        target_item_id: "req-3",
+        target_status: "MISSING",
+        rationale: "Total budget defines feasible scope.",
+        impact_level: "HIGH",
+        impact_score: 10,
+        risk_if_unresolved: "Scope may exceed affordable client budget.",
+      },
+    ],
+    SAMPLE_REQUIREMENTS
+  );
+
+  assert.match(prioritizedText, /1\. \[HIGH\] \[Missing — Hosting provider\]/);
+  assert.match(prioritizedText, /Context: Total budget defines feasible scope\./);
+  assert.match(
+    prioritizedText,
+    /Risk if unresolved: Scope may exceed affordable client budget\./
+  );
+});
+
 test("checklist toggling, progress calculation, export content, and new-analysis reset work accurately", () => {
   const initialDeliverables = [
     {

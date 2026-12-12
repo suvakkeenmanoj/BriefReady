@@ -3,6 +3,7 @@
 import { useMemo, useRef, useState } from "react";
 import { ClarificationQuestionsPanel } from "@/components/ClarificationQuestionsPanel";
 import { ConflictsPanel } from "@/components/ConflictsPanel";
+import { DecisionPrioritiesPanel } from "@/components/DecisionPrioritiesPanel";
 import { DeliverablesChecklistPanel } from "@/components/DeliverablesChecklistPanel";
 import { EditableBriefPanel } from "@/components/EditableBriefPanel";
 import { Header } from "@/components/Header";
@@ -54,6 +55,7 @@ export function BriefReadyWorkspace() {
   );
   const [highlightedRequirementId, setHighlightedRequirementId] = useState<string | null>(null);
   const [highlightedQuestionId, setHighlightedQuestionId] = useState<string | null>(null);
+  const [highlightedConflictId, setHighlightedConflictId] = useState<string | null>(null);
 
   const activeRequestController = useRef<AbortController | null>(null);
 
@@ -109,6 +111,7 @@ export function BriefReadyWorkspace() {
       setHighlightedEvidence(null);
       setHighlightedRequirementId(null);
       setHighlightedQuestionId(null);
+      setHighlightedConflictId(null);
     } catch (error) {
       if (
         error instanceof ApiClientError &&
@@ -152,6 +155,7 @@ export function BriefReadyWorkspace() {
     setHighlightedEvidence(null);
     setHighlightedRequirementId(null);
     setHighlightedQuestionId(null);
+    setHighlightedConflictId(null);
 
     if (typeof window !== "undefined") {
       window.requestAnimationFrame(() => {
@@ -169,6 +173,7 @@ export function BriefReadyWorkspace() {
   }
 
   const conflicts = analysis?.conflicts ?? [];
+  const prioritizedDecisions = analysis?.prioritized_decisions ?? [];
 
   function handleSelectRequirement(requirementId: string) {
     setHighlightedRequirementId(requirementId);
@@ -178,6 +183,11 @@ export function BriefReadyWorkspace() {
   function handleSelectQuestion(questionId: string) {
     setHighlightedQuestionId(questionId);
     scrollToTargetElement(`question-${questionId}`, true);
+  }
+
+  function handleSelectConflict(conflictId: string) {
+    setHighlightedConflictId(conflictId);
+    scrollToTargetElement(`conflict-${conflictId}`, true);
   }
 
   function handleHighlightEvidence(target: HighlightTarget) {
@@ -218,6 +228,12 @@ export function BriefReadyWorkspace() {
               className="flex flex-wrap items-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-3 text-xs font-medium text-slate-700 shadow-xs"
             >
               <span className="mr-1 text-slate-500">Jump to:</span>
+              <a
+                href="#decision-priorities"
+                className="rounded-md bg-slate-100 px-2.5 py-1 hover:bg-indigo-50 hover:text-indigo-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
+              >
+                Priority queue ({prioritizedDecisions.length})
+              </a>
               <a
                 href="#conflicts-panel"
                 className="rounded-md bg-slate-100 px-2.5 py-1 hover:bg-indigo-50 hover:text-indigo-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
@@ -261,9 +277,18 @@ export function BriefReadyWorkspace() {
               </div>
 
               <div className="space-y-6 lg:col-span-8">
+                <DecisionPrioritiesPanel
+                  decisions={prioritizedDecisions}
+                  requirementMap={requirementMap}
+                  onSelectRequirement={handleSelectRequirement}
+                  onSelectConflict={handleSelectConflict}
+                  onSelectQuestion={handleSelectQuestion}
+                />
+
                 <ConflictsPanel
                   conflicts={conflicts}
                   requirementMap={requirementMap}
+                  highlightedConflictId={highlightedConflictId}
                   onHighlightEvidence={handleHighlightEvidence}
                   onSelectRequirement={handleSelectRequirement}
                   onSelectQuestion={handleSelectQuestion}

@@ -3,9 +3,28 @@ import type {
   EvidenceItem,
   EvidenceStatus,
   HighlightTarget,
+  ImpactLevel,
   RequirementItem,
   RequirementStatus,
 } from "@/types/brief";
+
+const IMPACT_BADGE_STYLES: Record<
+  ImpactLevel,
+  { label: string; className: string }
+> = {
+  HIGH: {
+    label: "High impact",
+    className: "border-rose-200 bg-rose-50 text-rose-800",
+  },
+  MEDIUM: {
+    label: "Medium impact",
+    className: "border-amber-200 bg-amber-50 text-amber-800",
+  },
+  LOW: {
+    label: "Low impact",
+    className: "border-slate-200 bg-slate-100 text-slate-700",
+  },
+};
 
 interface RequirementCardProps {
   item: RequirementItem;
@@ -56,6 +75,10 @@ export function RequirementCard({
 }: RequirementCardProps) {
   const statusBadge = STATUS_BADGE_STYLES[item.status];
   const evidenceBadge = EVIDENCE_BADGE_STYLES[item.evidence_status];
+  const impactBadge =
+    item.status !== "CONFIRMED" && item.impact_level
+      ? IMPACT_BADGE_STYLES[item.impact_level]
+      : null;
   const displayedPassages: EvidenceItem[] =
     item.evidence_items && item.evidence_items.length > 0
       ? item.evidence_items
@@ -94,6 +117,13 @@ export function RequirementCard({
           >
             {evidenceBadge.label}
           </span>
+          {impactBadge ? (
+            <span
+              className={`inline-flex items-center rounded-md border px-2 py-0.5 text-xs font-medium ${impactBadge.className}`}
+            >
+              {impactBadge.label}
+            </span>
+          ) : null}
         </div>
       </div>
 
@@ -145,6 +175,13 @@ export function RequirementCard({
       {item.evidence_note ? (
         <p className="mt-3 rounded-md border border-amber-200 bg-amber-50/70 px-3 py-2 text-xs text-amber-900">
           {item.evidence_note}
+        </p>
+      ) : null}
+
+      {item.status !== "CONFIRMED" && item.risk_if_unresolved ? (
+        <p className="mt-2 rounded-md border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-700">
+          <span className="font-medium text-slate-900">Risk if unresolved: </span>
+          {item.risk_if_unresolved}
         </p>
       ) : null}
     </article>

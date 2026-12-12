@@ -4,16 +4,36 @@ import type {
   ConflictRelationship,
   ConflictResolutionStatus,
   HighlightTarget,
+  ImpactLevel,
   RequirementItem,
 } from "@/types/brief";
 
 interface ConflictsPanelProps {
   conflicts: ConflictItem[];
   requirementMap: Map<string, RequirementItem>;
+  highlightedConflictId?: string | null;
   onHighlightEvidence: (target: HighlightTarget) => void;
   onSelectRequirement: (requirementId: string) => void;
   onSelectQuestion: (questionId: string) => void;
 }
+
+const IMPACT_BADGE_STYLES: Record<
+  ImpactLevel,
+  { label: string; className: string }
+> = {
+  HIGH: {
+    label: "High impact",
+    className: "border-rose-200 bg-rose-50 text-rose-800",
+  },
+  MEDIUM: {
+    label: "Medium impact",
+    className: "border-amber-200 bg-amber-50 text-amber-800",
+  },
+  LOW: {
+    label: "Low impact",
+    className: "border-slate-200 bg-slate-100 text-slate-700",
+  },
+};
 
 const RELATIONSHIP_BADGE_STYLES: Record<
   ConflictRelationship,
@@ -57,6 +77,7 @@ const RESOLUTION_BADGE_STYLES: Record<
 export function ConflictsPanel({
   conflicts,
   requirementMap,
+  highlightedConflictId = null,
   onHighlightEvidence,
   onSelectRequirement,
   onSelectQuestion,
@@ -98,19 +119,33 @@ export function ConflictsPanel({
             const resolutionBadge =
               RESOLUTION_BADGE_STYLES[conflict.resolution_status];
             const linkedQuestionId = conflict.linked_question_id;
+            const impactBadge = conflict.impact_level
+              ? IMPACT_BADGE_STYLES[conflict.impact_level]
+              : null;
 
             return (
               <article
                 key={conflict.conflict_id}
                 id={`conflict-${conflict.conflict_id}`}
                 tabIndex={-1}
-                className={`scroll-mt-6 rounded-lg border border-slate-200 border-l-4 ${relationshipBadge.borderAccent} bg-white p-4 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600`}
+                className={`scroll-mt-6 rounded-lg border border-l-4 ${relationshipBadge.borderAccent} p-4 transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 ${
+                  highlightedConflictId === conflict.conflict_id
+                    ? "border-indigo-400 bg-indigo-50/30 ring-2 ring-indigo-500/20"
+                    : "border-slate-200 bg-white"
+                }`}
               >
                 <div className="flex flex-wrap items-start justify-between gap-2">
                   <h3 className="text-sm font-semibold text-slate-900">
                     {conflict.title}
                   </h3>
                   <div className="flex flex-wrap items-center gap-1.5">
+                    {impactBadge ? (
+                      <span
+                        className={`inline-flex items-center rounded-md border px-2 py-0.5 text-xs font-medium ${impactBadge.className}`}
+                      >
+                        {impactBadge.label}
+                      </span>
+                    ) : null}
                     <span
                       className={`inline-flex items-center rounded-md border px-2 py-0.5 text-xs font-medium ${relationshipBadge.className}`}
                     >

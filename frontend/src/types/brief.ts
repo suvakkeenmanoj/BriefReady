@@ -26,6 +26,35 @@ export type ConflictRelationship =
 
 export type ConflictResolutionStatus = "UNRESOLVED" | "RESOLVED" | "NEEDS_REVIEW";
 
+export type ImpactLevel = "HIGH" | "MEDIUM" | "LOW";
+
+export interface ImpactFactorScores {
+  scope: number;
+  budget_cost: number;
+  timeline: number;
+  architecture: number;
+  operational_risk: number;
+  total_score: number;
+}
+
+export interface PrioritizedDecision {
+  decision_id: string;
+  rank: number;
+  priority: ImpactLevel;
+  score: number;
+  factor_scores: ImpactFactorScores;
+  title: string;
+  target_type: "REQUIREMENT" | "CONFLICT";
+  target_status: RequirementStatus | ConflictResolutionStatus;
+  related_requirement_id: string | null;
+  related_conflict_id: string | null;
+  linked_question_id: string | null;
+  dimension_id: string | null;
+  reason: string;
+  risk_if_unresolved: string;
+  dependency_notes: string[];
+}
+
 export interface ConflictItem {
   conflict_id: string;
   title: string;
@@ -35,6 +64,7 @@ export interface ConflictItem {
   evidence_items: EvidenceItem[];
   resolution_status: ConflictResolutionStatus;
   linked_question_id: string | null;
+  impact_level?: ImpactLevel | null;
 }
 
 export interface AnalysisRequest {
@@ -50,6 +80,9 @@ export interface RequirementItem {
   evidence_status: EvidenceStatus;
   evidence_items?: EvidenceItem[];
   evidence_note: string | null;
+  impact_level?: ImpactLevel | null;
+  impact_reason?: string | null;
+  risk_if_unresolved?: string | null;
 }
 
 export interface ClarificationQuestion {
@@ -59,6 +92,10 @@ export interface ClarificationQuestion {
   target_status: "UNCLEAR" | "MISSING";
   rationale: string | null;
   linked_conflict_id?: string | null;
+  impact_level?: ImpactLevel | null;
+  impact_score?: number | null;
+  impact_reason?: string | null;
+  risk_if_unresolved?: string | null;
 }
 
 export interface DeliverableItem {
@@ -82,6 +119,7 @@ export interface AnalysisResponse {
   requirements: RequirementItem[];
   clarification_questions: ClarificationQuestion[];
   conflicts?: ConflictItem[];
+  prioritized_decisions?: PrioritizedDecision[];
   project_brief: ProjectBrief;
   warnings: string[];
 }

@@ -12,6 +12,9 @@ from app.schemas import (
     EvidenceSourceId,
     EvidenceStatus,
     ExtractedRequirementCandidate,
+    ImpactFactorScores,
+    ImpactLevel,
+    PrioritizedDecision,
     ProjectBrief,
     ReclassificationRequest,
     RequirementItem,
@@ -193,8 +196,8 @@ def test_reclassification_allows_verified_evidence_and_clears_quote_for_missing(
     assert downgraded_to_missing.evidence_status == EvidenceStatus.NOT_APPLICABLE
 
 
-def test_clarification_question_must_reference_unclear_or_missing_and_has_no_impact_scoring() -> None:
-    """Clarification questions reject CONFIRMED targets and exclude Round 3 impact fields."""
+def test_clarification_question_must_reference_unclear_or_missing_and_has_optional_m2_priority() -> None:
+    """Clarification questions reject CONFIRMED targets and default M2 impact metadata to None."""
     question = ClarificationQuestion(
         id="q-1",
         question="What appointment slot durations should the booking form support?",
@@ -202,7 +205,10 @@ def test_clarification_question_must_reference_unclear_or_missing_and_has_no_imp
         target_status=RequirementStatus.UNCLEAR,
     )
     assert question.target_item_id == "req-u1"
-    assert "impact_level" not in ClarificationQuestion.model_fields
+    assert question.impact_level is None
+    assert question.impact_score is None
+    assert question.impact_reason is None
+    assert question.risk_if_unresolved is None
 
     with pytest.raises(ValidationError):
         ClarificationQuestion(
@@ -441,3 +447,218 @@ def test_extracted_requirement_candidate_accepts_evidence_quotes_list() -> None:
         evidence_quotes=None,  # type: ignore[arg-type]
     )
     assert null_quotes.evidence_quotes == []
+
+
+def test_prioritized_decision_and_confirmed_exclusion_invariants() -> None:
+    """PrioritizedDecision validates factor sums and excludes CONFIRMED items and RESOLVED conflicts."""
+    from app.schemas import ConflictItem, ConflictRelationship, ConflictResolutionStatus
+
+    factors = ImpactFactorScores(
+        scope=2,
+        budget_cost=3,
+        timeline=2,
+        architecture=1,
+        operational_risk=2,
+        total_score=10,
+    )
+    decision = PrioritizedDecision(
+        decision_id="prio-req-gap-budget",
+        rank=1,
+        priority=ImpactLevel.HIGH,
+        score=10,
+        factor_scores=factors,
+        title="Total project budget and pricing model",
+        target_type="REQUIREMENT",
+        target_status=RequirementStatus.MISSING,
+        related_requirement_id="req-gap-budget",
+        linked_question_id="q-budget",
+        dimension_id="budget",
+        reason="Missing project budget directly constrains architecture and scope.",
+        risk_if_unresolved="Risk of proposing infeasible features beyond client budget.",
+    )
+    assert decision.priority == ImpactLevel.HIGH
+
+    with pytest.raises(ValidationError, match="total_score"):
+        ImpactFactorScores(
+            scope=2,
+            budget_cost=3,
+            timeline=2,
+            architecture=1,
+            operational_risk=2,
+            total_score=9,
+        )
+
+    with pytest.raises(ValidationError, match="Confirmed requirements"):
+        PrioritizedDecision(
+            decision_id="prio-bad-conf",
+            rank=1,
+            priority=ImpactLevel.HIGH,
+            score=10,
+            factor_scores=factors,
+            title="Confirmed item",
+            target_type="REQUIREMENT",
+            target_status=RequirementStatus.CONFIRMED,
+            related_requirement_id="req-c1",
+            reason="Should fail.",
+            risk_if_unresolved="Should fail.",
+        )
+
+    with pytest.raises(ValidationError, match="Resolved conflicts"):
+        PrioritizedDecision(
+            decision_id="prio-bad-res",
+            rank=1,
+            priority=ImpactLevel.LOW,
+            score=3,
+            factor_scores=ImpactFactorScores(
+                scope=1, budget_cost=0, timeline=1, architecture=0, operational_risk=1, total_score=3
+            ),
+            title="Resolved conflict",
+            target_type="CONFLICT",
+            target_status=ConflictResolutionStatus.RESOLVED,
+            related_conflict_id="conf-1",
+            reason="Should fail.",
+            risk_if_unresolved="Should fail.",
+        )
+
+    with pytest.raises(ValidationError, match="Confirmed requirements must not carry"):
+        RequirementItem(
+            id="req-c-prio",
+            title="Confirmed feature",
+            description="Verified catalog.",
+            status=RequirementStatus.CONFIRMED,
+            evidence_quote="Product catalog",
+            evidence_status=EvidenceStatus.VERIFIED,
+            impact_level=ImpactLevel.HIGH,
+        )
+
+    confirmed = RequirementItem(
+        id="req-c1",
+        title="Booking page",
+        description="Clinic booking page.",
+        status=RequirementStatus.CONFIRMED,
+        evidence_quote="booking page",
+        evidence_status=EvidenceStatus.VERIFIED,
+    )
+    unclear = RequirementItem(
+        id="req-u1",
+        title="Modern design",
+        description="Clarify aesthetics.",
+        status=RequirementStatus.UNCLEAR,
+        evidence_quote="modern design",
+        evidence_status=EvidenceStatus.VERIFIED,
+        impact_level=ImpactLevel.LOW,
+        impact_reason="Purely visual styling with low architectural impact.",
+        risk_if_unresolved="Minor visual rework risk.",
+    )
+    question = ClarificationQuestion(
+        id="q-u1",
+        question="Do you have visual references?",
+        target_item_id="req-u1",
+        target_status=RequirementStatus.UNCLEAR,
+        impact_level=ImpactLevel.LOW,
+        impact_score=2,
+    )
+    brief = ProjectBrief(
+        summary="Summary",
+        confirmed_scope=["Booking page: Clinic booking page."],
+        unresolved_decisions=["Modern design — [To be confirmed]: Clarify aesthetics."],
+        deliverables=[],
+        rendered_markdown="# Brief",
+    )
+
+    with pytest.raises(ValidationError, match="CONFIRMED requirement"):
+        AnalysisResponse(
+            original_request="Build a booking page with modern design.",
+            requirements=[confirmed, unclear],
+            clarification_questions=[question],
+            prioritized_decisions=[
+                PrioritizedDecision(
+                    decision_id="prio-bad-ref",
+                    rank=1,
+                    priority=ImpactLevel.MEDIUM,
+                    score=6,
+                    factor_scores=ImpactFactorScores(
+                        scope=1, budget_cost=1, timeline=1, architecture=2, operational_risk=1, total_score=6
+                    ),
+                    title="Sneaky confirmed ref",
+                    target_type="REQUIREMENT",
+                    target_status=RequirementStatus.UNCLEAR,
+                    related_requirement_id="req-c1",
+                    linked_question_id="q-u1",
+                    reason="Bad ref.",
+                    risk_if_unresolved="Bad ref.",
+                )
+            ],
+            project_brief=brief,
+            warnings=[],
+        )
+
+    # Conflict reference checks in AnalysisResponse
+    resolved_conflict = ConflictItem(
+        conflict_id="conf-res",
+        title="Resolved shipping rule",
+        involved_requirement_ids=["req-u1"],
+        relationship=ConflictRelationship.CONTRADICTION,
+        explanation="Already resolved.",
+        evidence_items=[
+            EvidenceItem(
+                source_id=EvidenceSourceId.ORIGINAL_REQUEST,
+                quote="booking page",
+                start_offset=8,
+                end_offset=20,
+                verification_status=EvidenceStatus.VERIFIED,
+            ),
+            EvidenceItem(
+                source_id=EvidenceSourceId.ORIGINAL_REQUEST,
+                quote="modern design",
+                start_offset=26,
+                end_offset=39,
+                verification_status=EvidenceStatus.VERIFIED,
+            ),
+        ],
+        resolution_status=ConflictResolutionStatus.RESOLVED,
+        linked_question_id=None,
+    )
+    with pytest.raises(ValidationError, match="RESOLVED conflict"):
+        AnalysisResponse(
+            original_request="Build a booking page with modern design.",
+            requirements=[confirmed, unclear],
+            clarification_questions=[question],
+            conflicts=[resolved_conflict],
+            prioritized_decisions=[
+                PrioritizedDecision(
+                    decision_id="prio-conf-res",
+                    rank=1,
+                    priority=ImpactLevel.HIGH,
+                    score=9,
+                    factor_scores=ImpactFactorScores(
+                        scope=2, budget_cost=2, timeline=2, architecture=1, operational_risk=2, total_score=9
+                    ),
+                    title="Resolved conflict",
+                    target_type="CONFLICT",
+                    target_status=ConflictResolutionStatus.UNRESOLVED,
+                    related_conflict_id="conf-res",
+                    reason="Should reject resolved conflict.",
+                    risk_if_unresolved="Should reject resolved conflict.",
+                )
+            ],
+            project_brief=brief,
+            warnings=[],
+        )
+
+    # Legacy Round 2 construction omitting M2 fields remains valid
+    legacy_resp = AnalysisResponse(
+        original_request="Build a booking page with modern design.",
+        requirements=[confirmed, unclear],
+        clarification_questions=[
+            ClarificationQuestion(
+                id="q-r2",
+                question="Clarify style?",
+                target_item_id="req-u1",
+                target_status=RequirementStatus.UNCLEAR,
+            )
+        ],
+        project_brief=brief,
+        warnings=[],
+    )
+    assert legacy_resp.prioritized_decisions == []

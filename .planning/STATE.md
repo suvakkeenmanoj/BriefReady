@@ -1,8 +1,8 @@
 # BriefReady — Project State
 
 **Last Updated:** 2026-12-12
-**Current Phase:** Phase 1 PR #1 Hardening + Cross-Wave Cleanup Complete & Verified (Awaiting Final Review Before M2)
-**Active Branch:** `round3-development` (`4424d6f` + uncommitted Waves A–D & Cross-Wave Cleanup changes)
+**Current Phase:** Phase 2 (`M2 — Impact Prioritisation & Completeness Accuracy`) All Waves Complete & Verified (Ready for Review / Commit / Merge)
+**Active Branch:** `main` (`d7a0fb0` — M1 merged & verified)
 
 ---
 
@@ -56,5 +56,15 @@
 
 ---
 
+## Verified M1 Merge Baseline & Phase 2 Planning Status
+- **M1 Final Merged State (`main` @ `d7a0fb0`):** `M1A`–`M1D`, PR #1 Waves A–D, Cross-Wave Integration Cleanup (`01-06`), and Final M1 Correctness Waves 1–3 complete (`246 passed` backend suite, `9 passed` frontend unit tests, lint/tsc/production build passed).
+- **Phase 2 (`M2`) Planning Artifacts Created (`.planning/phases/02-impact-prioritisation-completeness-accuracy/`):**
+  - `02-RESEARCH.md`: Codebase/domain architecture analysis for L2 context-aware completeness + Improvement 2 deterministic 5-factor scoring.
+  - `02-VALIDATION.md`: Nyquist-aligned backend & frontend verification strategy.
+  - `02-01-PLAN.md` (Wave 1 — **DONE**, `02-01-SUMMARY.md`): Added `ImpactLevel`, `ImpactFactorScores`, `PrioritizedDecision`, strict `CONFIRMED` / `RESOLVED` exclusion validators, optional R2/M1-compatible M2 fields (`brief.py`, `schemas/__init__.py`), and L2 `ProjectContextProfile` + 4-state `DimensionAssessment` (`NOT_APPLICABLE`) + contextual finding explanations (`completeness.py`, `services/__init__.py`). Verified via `compileall` (`exit 0`), `git diff --check` (`exit 0`), and `pytest tests/test_completeness.py tests/test_schemas.py` (`96 passed in 1.23s`, `BypassSandbox: true`).
+  - `02-02-PLAN.md` (Wave 2 — **DONE**, `02-02-SUMMARY.md`): Created deterministic 5-factor `prioritizer.py` engine (`HIGH`/`MEDIUM`/`LOW`, contextual WCAG/HIPAA escalation, bounded dependency coupling, `CONDITIONAL_OVERLAP` / sibling deduplication, out-of-scope `LOW` cap, 5-key tie-breaking, strict `CONFIRMED`/`RESOLVED` exclusion), wired into `analyzer.py` and `brief_builder.py` (`call_count == 1`), transitioned pre-M2 deferral assertions, and verified with `compileall`, `git diff --check`, and complete backend `pytest` (**255 passed in 5.65s**, `BypassSandbox: true`).
+  - `02-03-PLAN.md` (Wave 3 — **DONE**, `02-03-SUMMARY.md`): Extended frontend TypeScript contracts (`brief.ts`), runtime guards with `CONFIRMED`-exclusion checks (`api.ts`), priority-aware question exports (`export.ts`), new `DecisionPrioritiesPanel.tsx` (`All`/`High`/`Medium`/`Low` filters, 5-factor breakdown, `reason`, `risk_if_unresolved`, `dependency_notes`, conflict/requirement/question links), and aligned badges across `ClarificationQuestionsPanel`, `RequirementCard`, `ConflictsPanel`, and `BriefReadyWorkspace`. Verified via `npm run lint` (`0` errors), `npx tsc --noEmit` (`0` errors), `node --test src/lib/api.test.mjs src/lib/export.test.mjs` (**11 passed**), and `npm run build` (`exited 0`, `4/4` static pages).
+  - `02-04-PLAN.md` (Wave 4 — **DONE**, `02-04-SUMMARY.md`): Added cross-domain M2 exit-gate tests in `test_analyze_api.py` (6 domains + single-call + M1/R2 invariants) and `test_completeness.py` (6-domain 4-state `DimensionAssessment` matrix), verified `compileall` (`exit 0`), full backend suite (**257 passed in 5.92s**, `BypassSandbox: true`), frontend `lint` (`0` errors), `npx tsc --noEmit` (`0` errors), `node --test src/lib/api.test.mjs src/lib/export.test.mjs` (**11 passed**), `npm run build` (`4/4` static pages), and `git diff --check` (`exit 0`).
+
 ## Next Action
-Phase 1 PR #1 hardening Waves A–D and Cross-Wave Integration Cleanup (`01-06`) are complete and verified (`229 passed` backend tests, `9 passed` frontend tests, clean lint/typecheck/build). Await developer review before any commit or starting Milestone 2 (M2).
+Phase 2 (`M2`, Waves 1–4) is complete and verified (`257 passed` backend, `11 passed` frontend, clean lint/tsc/build/diff). Await developer review for commit/merge before starting Milestone 3 (`M3`).

@@ -6,6 +6,9 @@ import {
   isAnalysisResponse,
   isConflictItem,
   isEvidenceItem,
+  isImpactFactorScores,
+  isImpactLevel,
+  isPrioritizedDecision,
 } from "./api.ts";
 
 function makeBaseBrief() {
@@ -317,4 +320,126 @@ test("extractHighlightSegments prevents astral emoji surrogate drift and disambi
     }),
     null
   );
+});
+
+test("isPrioritizedDecision and isAnalysisResponse validate M2 priorities and reject CONFIRMED leakage", () => {
+  assert.equal(isImpactLevel("HIGH"), true);
+  assert.equal(isImpactLevel("CRITICAL"), false);
+
+  const validFactors = {
+    scope: 2,
+    budget_cost: 3,
+    timeline: 2,
+    architecture: 1,
+    operational_risk: 2,
+    total_score: 10,
+  };
+  assert.equal(isImpactFactorScores(validFactors), true);
+  assert.equal(isImpactFactorScores({ ...validFactors, scope: 4, total_score: 12 }), false);
+  assert.equal(isImpactFactorScores({ ...validFactors, total_score: 9 }), false);
+
+  const validDecision = {
+    decision_id: "prio-req-budget",
+    rank: 1,
+    priority: "HIGH",
+    score: 11,
+    factor_scores: validFactors,
+    title: "Total project budget",
+    target_type: "REQUIREMENT",
+    target_status: "MISSING",
+    related_requirement_id: "req-budget",
+    related_conflict_id: null,
+    linked_question_id: "q-budget",
+    dimension_id: "budget",
+    reason: "Budget defines feasible build scope.",
+    risk_if_unresolved: "Proposed architecture may exceed client budget.",
+    dependency_notes: ["Depends on resolving core scope."],
+  };
+  assert.equal(isPrioritizedDecision(validDecision), true);
+  assert.equal(
+    isPrioritizedDecision({ ...validDecision, target_status: "CONFIRMED" }),
+    false
+  );
+  assert.equal(
+    isPrioritizedDecision({
+      ...validDecision,
+      target_type: "CONFLICT",
+      target_status: "RESOLVED",
+      related_conflict_id: "conf-1",
+    }),
+    false
+  );
+
+  const m2Payload = {
+    original_request: "Build a store.",
+    requirements: [
+      {
+        id: "req-cat",
+        title: "Catalog",
+        description: "Store catalog.",
+        status: "CONFIRMED",
+        evidence_quote: "Build a store.",
+        evidence_status: "VERIFIED",
+        evidence_items: [
+          {
+            source_id: "original_request",
+            quote: "Build a store.",
+            start_offset: 0,
+            end_offset: 14,
+            verification_status: "VERIFIED",
+          },
+        ],
+        evidence_note: null,
+        impact_level: null,
+        impact_reason: null,
+        risk_if_unresolved: null,
+      },
+      {
+        id: "req-budget",
+        title: "Total project budget",
+        description: "Target budget unspecified.",
+        status: "MISSING",
+        evidence_quote: null,
+        evidence_status: "NOT_APPLICABLE",
+        evidence_items: [],
+        evidence_note: "Budget gap.",
+        impact_level: "HIGH",
+        impact_reason: "Budget defines feasible build scope.",
+        risk_if_unresolved: "Proposed architecture may exceed client budget.",
+      },
+    ],
+    clarification_questions: [
+      {
+        id: "q-budget",
+        question: "What is your target budget?",
+        target_item_id: "req-budget",
+        target_status: "MISSING",
+        rationale: "Defines scope boundaries.",
+        linked_conflict_id: null,
+        impact_level: "HIGH",
+        impact_score: 11,
+        impact_reason: "Budget defines feasible build scope.",
+        risk_if_unresolved: "Proposed architecture may exceed client budget.",
+      },
+    ],
+    conflicts: [],
+    prioritized_decisions: [validDecision],
+    project_brief: makeBaseBrief(),
+    warnings: [],
+  };
+  assert.equal(isAnalysisResponse(m2Payload), true);
+
+  // CONFIRMED requirement with impact_level or cited in prioritized_decisions is rejected
+  const leakedConfirmedPayload = structuredClone(m2Payload);
+  leakedConfirmedPayload.requirements[0].impact_level = "HIGH";
+  assert.equal(isAnalysisResponse(leakedConfirmedPayload), false);
+
+  const leakedRankPayload = structuredClone(m2Payload);
+  leakedRankPayload.prioritized_decisions = [
+    {
+      ...validDecision,
+      related_requirement_id: "req-cat",
+    },
+  ];
+  assert.equal(isAnalysisResponse(leakedRankPayload), false);
 });

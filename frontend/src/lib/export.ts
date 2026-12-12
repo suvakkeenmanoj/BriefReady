@@ -100,11 +100,17 @@ export function formatClarificationQuestionsText(
     const target = requirementMap.get(question.target_item_id);
     const statusLabel = question.target_status === "UNCLEAR" ? "Unclear" : "Missing";
     const targetLabel = target ? target.title : question.target_item_id;
+    const priorityTag = question.impact_level ? `[${question.impact_level}] ` : "";
 
-    lines.push(`${index + 1}. [${statusLabel} — ${targetLabel}]`);
+    lines.push(`${index + 1}. ${priorityTag}[${statusLabel} — ${targetLabel}]`);
     lines.push(`   ${question.question}`);
     if (question.rationale) {
       lines.push(`   Context: ${question.rationale}`);
+    } else if (question.impact_reason) {
+      lines.push(`   Why it matters: ${question.impact_reason}`);
+    }
+    if (question.risk_if_unresolved) {
+      lines.push(`   Risk if unresolved: ${question.risk_if_unresolved}`);
     }
     lines.push("");
   });

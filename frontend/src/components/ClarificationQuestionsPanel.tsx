@@ -9,7 +9,29 @@ import {
   formatClarificationQuestionsText,
 } from "@/lib/export";
 import { useTimedFeedback } from "@/lib/useTimedFeedback";
-import type { ClarificationQuestion, RequirementItem } from "@/types/brief";
+import type {
+  ClarificationQuestion,
+  ImpactLevel,
+  RequirementItem,
+} from "@/types/brief";
+
+const PRIORITY_BADGE_STYLES: Record<
+  ImpactLevel,
+  { label: string; className: string }
+> = {
+  HIGH: {
+    label: "High impact",
+    className: "border-rose-200 bg-rose-50 text-rose-800",
+  },
+  MEDIUM: {
+    label: "Medium impact",
+    className: "border-amber-200 bg-amber-50 text-amber-800",
+  },
+  LOW: {
+    label: "Low impact",
+    className: "border-slate-200 bg-slate-100 text-slate-700",
+  },
+};
 
 interface ClarificationQuestionsPanelProps {
   questions: ClarificationQuestion[];
@@ -118,6 +140,10 @@ export function ClarificationQuestionsPanel({
                 ? "border-amber-200 bg-amber-50 text-amber-800"
                 : "border-slate-200 bg-slate-100 text-slate-700";
 
+            const priorityBadge = question.impact_level
+              ? PRIORITY_BADGE_STYLES[question.impact_level]
+              : null;
+
             return (
               <li
                 key={question.id}
@@ -134,6 +160,13 @@ export function ClarificationQuestionsPanel({
                     Question {index + 1}
                   </span>
                   <div className="flex flex-wrap items-center gap-2">
+                    {priorityBadge ? (
+                      <span
+                        className={`inline-flex items-center rounded-md border px-2 py-0.5 text-xs font-medium ${priorityBadge.className}`}
+                      >
+                        {priorityBadge.label}
+                      </span>
+                    ) : null}
                     {question.linked_conflict_id ? (
                       <span className="inline-flex items-center rounded-md border border-rose-200 bg-rose-50 px-2 py-0.5 text-xs font-medium text-rose-800">
                         Conflict review
@@ -158,9 +191,16 @@ export function ClarificationQuestionsPanel({
                   {question.question}
                 </p>
 
-                {question.rationale ? (
+                {question.rationale || question.impact_reason ? (
                   <p className="mt-1.5 max-w-prose text-xs leading-relaxed text-slate-600">
-                    {question.rationale}
+                    {question.rationale ?? question.impact_reason}
+                  </p>
+                ) : null}
+
+                {question.risk_if_unresolved ? (
+                  <p className="mt-1.5 max-w-prose text-xs leading-relaxed text-slate-700">
+                    <span className="font-medium text-slate-900">Risk if unresolved: </span>
+                    {question.risk_if_unresolved}
                   </p>
                 ) : null}
               </li>

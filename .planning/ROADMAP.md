@@ -9,8 +9,8 @@ Aligned with `ANTIGRAVITY.md` Section 7 (`M0`–`M5`) and `ROUND3_BASELINE.md` S
 | Phase / Milestone | Title | Focus & Requirements | Status |
 | :--- | :--- | :--- | :--- |
 | **M0** | Repository Audit & Baseline | Full codebase/test/security audit → `ROUND3_BASELINE.md` | **Completed** |
-| **M1** | Evidence Intelligence & Reconciliation | L1, L3, Improvement 1 (multi-passage evidence, source offsets, semantic reconciliation, conditional conflict analysis) | **Pending Approval** |
-| **M2** | Impact Prioritisation & Completeness Accuracy | L2, Improvement 2 (domain/context-aware completeness, deterministic `HIGH`/`MEDIUM`/`LOW` impact scoring, reasons & risks) | **Pending** |
+| **M1** | Evidence Intelligence & Reconciliation | L1, L3, Improvement 1 (multi-passage evidence, source offsets, semantic reconciliation, conditional conflict analysis) | **Completed** (`d7a0fb0`) |
+| **M2** | Impact Prioritisation & Completeness Accuracy | L2, Improvement 2 (domain/context-aware completeness, deterministic `HIGH`/`MEDIUM`/`LOW` impact scoring, reasons & risks) | **Completed (Verified)** |
 | **M3** | Latest-Stage Refinement & Persistent Workspace | L4, Improvement 3 (IndexedDB project CRUD/switching, `POST /api/clarify` reconciliation, COD/conditional updates, custom checklist, JSON/MD/TXT export/import) | **Pending** |
 | **M4** | Cross-Domain Integration & Regression | Mandatory test matrix across e-commerce, booking, SaaS, healthcare, internal tools, long inputs, provider failures, frontend tests & build | **Pending** |
 | **M5** | Production Hardening, Deployment & Submission | Secret/CORS/host audit, confirm live backend URL, approved production deploy, live smoke tests, README & submission PDF | **Pending** |
@@ -24,13 +24,13 @@ Aligned with `ANTIGRAVITY.md` Section 7 (`M0`–`M5`) and `ROUND3_BASELINE.md` S
 - Verified backend tests (`158 passed`), frontend lint, `tsc --noEmit`, `export.test.mjs` (`5 passed`), `npm run build`, `/health`, and `/docs`.
 - Deliverable: `ROUND3_BASELINE.md` + GSD `.planning/` onboarding context.
 
-### Milestone 1 — Evidence Intelligence & Round 2 Reconciliation (`M1`)
-- **Planned Scope**: Source-aware `EvidenceItem` (`source_id`, `quote`, `start_offset`, `end_offset`, `verification_status`), multi-passage verification, semantic evidence-to-question reconciliation (L1), and `conflict_analyzer.py` distinguishing `CONTRADICTION`, `CONDITIONAL_OVERLAP`, `POSSIBLE_CONFLICT`, and compatible conditional/exception rules (L3 / Improvement 1), plus `ConflictsPanel.tsx` and multi-source highlighting.
-- **Exit Gate**: L1, L3, and Improvement 1 tests pass (direct, distant, conditional, exception, ambiguous, no-conflict, unverifiable quote, semantic no-false-missing); Round 2 regressions pass.
+### Milestone 1 — Evidence Intelligence & Round 2 Reconciliation (`M1`) — DONE (`d7a0fb0`)
+- **Implemented Scope**: Source-aware `EvidenceItem` (`source_id`, `quote`, `start_offset`, `end_offset`, `verification_status`), multi-passage verification, semantic evidence-to-question reconciliation (L1), `conflict_analyzer.py` distinguishing `CONTRADICTION`, `CONDITIONAL_OVERLAP`, `POSSIBLE_CONFLICT`, and compatible conditional/exception rules (L3 / Improvement 1), PR #1 hardening Waves A–D & 1–3, plus `ConflictsPanel.tsx` and multi-source highlighting (`246 passed` backend, `9 passed` frontend).
+- **Exit Gate**: L1, L3, and Improvement 1 tests pass alongside Round 2 regressions; merged into `main` at `d7a0fb0`.
 
-### Milestone 2 — Impact Prioritisation & Completeness Accuracy (`M2`)
-- **Planned Scope**: Context-aware domain profiling & internal `NOT_APPLICABLE` completeness rules with gap explanations (L2); deterministic `prioritizer.py` scoring (`HIGH`/`MEDIUM`/`LOW`, `reason`, `risk_if_unresolved`, deterministic tie-breaking, excluding `CONFIRMED` items) + UI priority badges/sorting/exports.
-- **Exit Gate**: L2 and Improvement 2 tests pass across multiple domains (`HIGH`/`MEDIUM`/`LOW`, contextual exceptions, ties, missing metadata).
+### Milestone 2 — Impact Prioritisation & Completeness Accuracy (`M2`) — DONE (Verified)
+- **Implemented Scope**: Context-aware domain profiling (`ProjectContextProfile`), internal 4-state `DimensionAssessment` (`NOT_APPLICABLE`, `CONFIRMED`, `UNCLEAR`, `MISSING`) with contextual `"why it matters"` explanations (`completeness.py`, L2); deterministic 5-factor `prioritizer.py` scoring (`HIGH`/`MEDIUM`/`LOW`, `ImpactFactorScores`, `PrioritizedDecision`, `reason`, `risk_if_unresolved`, `dependency_notes`, deterministic 5-key tie-breaking, strict `CONFIRMED`/`RESOLVED` exclusion) wired cleanly in `analyzer.py`/`brief_builder.py` with single Gemini call preserved (`call_count == 1`); plus `DecisionPrioritiesPanel.tsx`, runtime `CONFIRMED`-exclusion validation (`api.ts`), aligned badges, and priority-aware exports (`02-01`–`02-04`, `257` backend passed, `11` frontend passed).
+- **Exit Gate**: L2 and Improvement 2 tests pass across 6+ domains (`HIGH`/`MEDIUM`/`LOW`, contextual compliance/accessibility escalation, ties, missing metadata, zero `CONFIRMED` ranking) alongside Round 2 and M1 regressions.
 
 ### Milestone 3 — Latest-Stage Refinement & Persistent Workspace (`M3`)
 - **Planned Scope**: `POST /api/clarify` (+ optional human reclassification endpoint), `clarification_reconciler.py`, IndexedDB project store (`storage.ts`), `project_io.ts` (untrusted JSON import/export + MD/TXT export), minimal snapshot model (no full chat history), `ProjectSwitcherBar.tsx`, `ClarificationResponsePanel.tsx`, custom checklist tasks, and L4 snapshot preservation on failure.

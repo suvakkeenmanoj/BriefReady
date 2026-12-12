@@ -3,6 +3,7 @@
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 import re
+from typing import Literal
 
 from app.schemas.brief import EvidenceStatus, RequirementItem, RequirementStatus
 from app.services.evidence_verifier import OUT_OF_CURRENT_SCOPE_RE
@@ -88,7 +89,72 @@ _HEALTHCARE_SIGNAL_RE = re.compile(
 )
 
 _BACKEND_ONLY_RE = re.compile(
-    r"\b(api[- ]only|headless\s+api|cli\s+tool|command[- ]line\s+tool|backend\s+service\s+only)\b",
+    r"\b("
+    r"api[- ]only|headless\s+api|cli\s+tool|command[- ]line\s+(?:tool|utility)|"
+    r"backend\s+service(?:\s+only)?|rest\s+api\s+backend|microservice|"
+    r"background\s+worker|webhook\s+relay|python\s+library|sdk(?:\s+library)?"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_LOCAL_CLI_OR_LIBRARY_RE = re.compile(
+    r"\b("
+    r"cli\s+tool|command[- ]line\s+(?:tool|utility)|local\s+script|"
+    r"pypi\s+package|npm\s+package|python\s+library|sdk(?:\s+library)?|developer\s+library"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_CLI_INFRA_OR_SERVER_TRIGGER_RE = re.compile(
+    r"\b("
+    r"host(?:ed|ing)?|deploy(?:ed|ment|ing)?|server|cloud|domain(?:\s+name)?|"
+    r"aws|gcp|google\s+cloud|azure|vercel|render|netlify|heroku|fly\.io|railway|"
+    r"docker|kubernetes|k8s|database|postgres|mysql|redis|rest\s+api|webhook"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_CLI_MULTI_USER_TRIGGER_RE = re.compile(
+    r"\b("
+    r"multi[- ]user|multiple\s+users|user\s+accounts?|login|sign[- ]in|auth(?:entication)?|"
+    r"rbac|roles?|permissions?|admin\s+(?:panel|dashboard|portal|area)|customers?|patients?|staff|employees?"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_REGULATED_COMPLIANCE_RE = re.compile(
+    r"\b("
+    r"hipaa|gdpr|dpdp|pci[- ]?dss|soc\s*2|iso\s*27001|ferpa|coppa|compliance|regulatory|"
+    r"audit\s+log(?:s|ging)?|consent\s+records?|patient\s+(?:data|records?|privacy)|medical\s+records?|"
+    r"kyc|aml|financial\s+regulations?|data\s+retention"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_ACCESSIBILITY_CRITICAL_RE = re.compile(
+    r"\b("
+    r"wcag|ada\s+complian\w*|section\s*508|accessibility|accessible\s+(?:to|for|design|portal|ui|interface|experience)?|"
+    r"screen\s*readers?|assistive\s+tech\w*|visually\s+impaired|low\s+vision|blind\s+users?|"
+    r"hearing\s+impaired|motor\s+impair\w*|keyboard[- ]only\s+navigation|aria\s+labels?|government\s+portal|public\s+sector\s+portal"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_BOOKING_DOMAIN_RE = re.compile(
+    r"\b(booking|appointment|appointments|reservation|reservations|scheduling|clinic\s+schedule|slot\s+picker)\b",
+    re.IGNORECASE,
+)
+
+_INTERNAL_TOOL_DOMAIN_RE = re.compile(
+    r"\b(internal\s+(?:tool|portal|app|application|dashboard|system|inventory|field)|attendance|leave\s+tracking|hr\s+management|employees?|warehouse\s+staff|field\s+technicians?)\b",
+    re.IGNORECASE,
+)
+
+_HIGH_SECURITY_EXPOSURE_RE = re.compile(
+    r"\b("
+    r"patient|medical|health|hipaa|gdpr|dpdp|pci|kyc|sso|mfa|2fa|two[- ]factor|rbac|"
+    r"multi[- ]tenant|role[- ]based|credit\s+cards?|bank\s+account|pii|sensitive\s+data"
+    r")\b",
     re.IGNORECASE,
 )
 
@@ -527,11 +593,48 @@ class CompletenessDimension:
 
 
 @dataclass(frozen=True)
+class ProjectContextProfile:
+    """Structured domain and risk profile inferred deterministically from verified context."""
+
+    domain: Literal[
+        "ecommerce",
+        "food_delivery",
+        "saas",
+        "healthcare",
+        "portfolio",
+        "internal_tool",
+        "api_cli",
+        "booking",
+        "general",
+    ]
+    has_ui: bool
+    is_local_cli_or_library: bool
+    is_single_owner_portfolio: bool
+    regulated_compliance: bool
+    accessibility_critical: bool
+    financial_transactional: bool
+    high_security_exposure: bool
+
+
+@dataclass(frozen=True)
+class DimensionAssessment:
+    """Internal four-state completeness assessment preserving public three-state outputs."""
+
+    dimension_id: str
+    status: Literal["CONFIRMED", "UNCLEAR", "MISSING", "NOT_APPLICABLE"]
+    context_reason: str
+    applicable: bool
+
+
+@dataclass(frozen=True)
 class CompletenessOutcome:
-    """Combined requirements list and dimension-aware question suggestions."""
+    """Combined requirements list, internal L2 assessments, and dimension-aware question suggestions."""
 
     requirements: list[RequirementItem] = field(default_factory=list)
     suggested_questions: dict[str, tuple[str, str]] = field(default_factory=dict)
+    context_profile: ProjectContextProfile | None = None
+    dimension_assessments: tuple[DimensionAssessment, ...] = ()
+    dimension_reasons: dict[str, str] = field(default_factory=dict)
 
 
 def _combined_req_text(item: RequirementItem) -> str:
@@ -783,12 +886,116 @@ def _matches_any_requirement(
 # --- Applicability Predicates ---
 
 
+def _is_local_cli_or_library(
+    original_request: str,
+    requirements: Sequence[RequirementItem],
+) -> bool:
+    """Return True when the request describes a standalone CLI/library without server/multi-user triggers."""
+    active_text = _active_trigger_context(original_request, requirements)
+    if not _LOCAL_CLI_OR_LIBRARY_RE.search(active_text):
+        return False
+    if _UI_SIGNAL_RE.search(active_text):
+        return False
+    if _COMMERCE_PAYMENT_TRIGGER_RE.search(active_text):
+        return False
+    return True
+
+
+def build_project_context_profile(
+    original_request: str,
+    requirements: Sequence[RequirementItem],
+    category_by_id: Mapping[str, str] | None = None,
+) -> ProjectContextProfile:
+    """Infer deterministic software domain and risk signals from request + verified items."""
+    del category_by_id  # Reserved for consistent caller signatures.
+    active_text = _active_trigger_context(original_request, requirements)
+    full_text = _combined_context(original_request, requirements)
+
+    is_cli_or_lib = _is_local_cli_or_library(original_request, requirements)
+    has_ui = _is_ui_applicable(original_request, requirements)
+    single_owner_portfolio = _is_portfolio_only(original_request, requirements)
+
+    domain: Literal[
+        "ecommerce",
+        "food_delivery",
+        "saas",
+        "healthcare",
+        "portfolio",
+        "internal_tool",
+        "api_cli",
+        "booking",
+        "general",
+    ] = "general"
+
+    if _FOOD_DELIVERY_MARKETPLACE_RE.search(active_text):
+        domain = "food_delivery"
+    elif _HEALTHCARE_SIGNAL_RE.search(active_text):
+        domain = "healthcare"
+    elif is_cli_or_lib or (_BACKEND_ONLY_RE.search(active_text) and not has_ui):
+        domain = "api_cli"
+    elif single_owner_portfolio:
+        domain = "portfolio"
+    elif _SAAS_SUBSCRIPTION_RE.search(active_text):
+        domain = "saas"
+    elif _PHYSICAL_DELIVERY_TRIGGER_RE.search(_strip_non_commerce_subject_mentions(_strip_non_physical_delivery(active_text))) or _COMMERCE_PAYMENT_TRIGGER_RE.search(active_text):
+        if _BOOKING_DOMAIN_RE.search(active_text):
+            domain = "booking"
+        else:
+            domain = "ecommerce"
+    elif _INTERNAL_TOOL_DOMAIN_RE.search(active_text):
+        domain = "internal_tool"
+    elif _BOOKING_DOMAIN_RE.search(active_text):
+        domain = "booking"
+
+    regulated_compliance = bool(_REGULATED_COMPLIANCE_RE.search(full_text) or domain == "healthcare")
+    accessibility_critical = bool(_ACCESSIBILITY_CRITICAL_RE.search(full_text))
+    financial_transactional = bool(_COMMERCE_PAYMENT_TRIGGER_RE.search(active_text))
+    high_security_exposure = bool(
+        regulated_compliance
+        or _HIGH_SECURITY_EXPOSURE_RE.search(full_text)
+        or domain in {"healthcare", "saas"}
+    )
+
+    return ProjectContextProfile(
+        domain=domain,
+        has_ui=has_ui,
+        is_local_cli_or_library=is_cli_or_lib,
+        is_single_owner_portfolio=single_owner_portfolio,
+        regulated_compliance=regulated_compliance,
+        accessibility_critical=accessibility_critical,
+        financial_transactional=financial_transactional,
+        high_security_exposure=high_security_exposure,
+    )
+
+
+def _is_hosting_applicable(
+    original_request: str,
+    requirements: Sequence[RequirementItem],
+) -> bool:
+    if _is_local_cli_or_library(original_request, requirements):
+        active_text = _active_trigger_context(original_request, requirements)
+        return bool(_CLI_INFRA_OR_SERVER_TRIGGER_RE.search(active_text))
+    return True
+
+
+def _is_users_roles_applicable(
+    original_request: str,
+    requirements: Sequence[RequirementItem],
+) -> bool:
+    if _is_local_cli_or_library(original_request, requirements):
+        active_text = _active_trigger_context(original_request, requirements)
+        return bool(_CLI_MULTI_USER_TRIGGER_RE.search(active_text))
+    return True
+
+
 def _always_applicable(_: str, __: Sequence[RequirementItem]) -> bool:
     return True
 
 
-def _is_ui_applicable(original_request: str, _: Sequence[RequirementItem]) -> bool:
-    if _BACKEND_ONLY_RE.search(original_request) and not _UI_SIGNAL_RE.search(original_request):
+def _is_ui_applicable(original_request: str, requirements: Sequence[RequirementItem]) -> bool:
+    active_text = _active_trigger_context(original_request, requirements)
+    combined = active_text or original_request
+    if _BACKEND_ONLY_RE.search(combined) and not _UI_SIGNAL_RE.search(combined):
         return False
     return True
 
@@ -1353,7 +1560,7 @@ COMPLETENESS_DIMENSIONS: tuple[CompletenessDimension, ...] = (
         description="User types, account expectations, and admin or staff permission boundaries are not clearly defined.",
         default_question="Which user types and permission levels are needed (for example, customer accounts vs. guest access, staff workflows, and admin controls)?",
         rationale="Role and permission boundaries shape authentication, access control, and administrative workflows.",
-        is_applicable=_always_applicable,
+        is_applicable=_is_users_roles_applicable,
         is_covered=_users_roles_covered,
         question_builder=_build_users_roles_question,
     ),
@@ -1381,7 +1588,7 @@ COMPLETENESS_DIMENSIONS: tuple[CompletenessDimension, ...] = (
         description="Hosting environment and deployment ownership are not yet specified.",
         default_question="Where should the application be hosted, and should hosting setup or domain configuration be included in scope?",
         rationale="Hosting and deployment ownership affect infrastructure setup and ongoing operating costs.",
-        is_applicable=_always_applicable,
+        is_applicable=_is_hosting_applicable,
         is_covered=_hosting_covered,
     ),
     CompletenessDimension(
@@ -2388,6 +2595,87 @@ def _should_prune_inapplicable_missing(
     )
 
 
+def _build_dimension_context_reason(
+    dimension: CompletenessDimension,
+    status: Literal["CONFIRMED", "UNCLEAR", "MISSING", "NOT_APPLICABLE"],
+    profile: ProjectContextProfile,
+) -> str:
+    """Return a context-grounded explanation of why a completeness dimension matters (or why it is N/A)."""
+    domain_labels = {
+        "ecommerce": "e-commerce storefront",
+        "food_delivery": "food delivery marketplace",
+        "saas": "SaaS product",
+        "healthcare": "healthcare / patient workflow",
+        "portfolio": "personal portfolio site",
+        "internal_tool": "internal operations tool",
+        "api_cli": "API / CLI utility",
+        "booking": "booking and scheduling platform",
+        "general": "software project",
+    }
+    domain_label = domain_labels[profile.domain]
+
+    if status == "NOT_APPLICABLE":
+        if dimension.id == "design_ux":
+            return f"Not applicable: this {domain_label} has no end-user visual UI in scope."
+        if dimension.id == "payments":
+            return f"Not applicable: no monetized checkout, subscription, or payment workflow applies to this {domain_label}."
+        if dimension.id == "delivery_fulfillment":
+            return f"Not applicable: no physical goods shipping or meal fulfillment applies to this {domain_label}."
+        if dimension.id == "security_privacy":
+            return f"Not applicable: this single-owner {domain_label} includes no sensitive data, accounts, or regulated workflows."
+        if dimension.id == "integrations":
+            return f"Not applicable: no third-party service or notification triggers apply to this {domain_label}."
+        if dimension.id in {"infrastructure_hosting", "users_roles"}:
+            return f"Not applicable: standalone local {domain_label} requires no cloud hosting or multi-user role model unless added later."
+        return f"Not applicable for this {domain_label}."
+
+    dim_id = dimension.id
+    if dim_id == "security_privacy":
+        if profile.domain == "healthcare" or profile.regulated_compliance:
+            return (
+                f"Critical for this {domain_label}: compliance obligations (such as HIPAA, GDPR, DPDP, or PCI-DSS), "
+                "consent records, and audit controls dictate data storage and access architecture."
+            )
+        if profile.high_security_exposure:
+            return (
+                f"Important for this {domain_label}: privacy, data retention, and organization access policies "
+                "(SSO/MFA/RBAC) determine compliance and account protection."
+            )
+    elif dim_id == "design_ux" and profile.accessibility_critical:
+        return (
+            f"Accessibility standards (such as WCAG/ADA, screen-reader support, and contrast targets) directly govern "
+            f"frontend components and compliance risk for this {domain_label}."
+        )
+    elif dim_id == "users_roles":
+        if profile.domain == "healthcare" or profile.regulated_compliance:
+            return (
+                f"Role and permission boundaries in a {domain_label} directly govern sensitive record isolation, "
+                "auditability, and regulatory compliance."
+            )
+        if profile.domain == "internal_tool":
+            return (
+                f"Clarifying staff vs. supervisor/admin roles in an {domain_label} prevents under-scoping access controls."
+            )
+    elif dim_id == "payments" and profile.financial_transactional:
+        return (
+            f"Checkout payment gateways, accepted methods (e.g., UPI/cards/COD), refunds, and tax rules sit on the "
+            f"critical revenue path of a {domain_label}."
+        )
+    elif dim_id == "delivery_fulfillment" and profile.domain in {"ecommerce", "food_delivery"}:
+        return (
+            f"Shipping zones, delivery fee calculations, and courier/dispatch responsibilities directly alter "
+            f"checkout totals and fulfillment logic for this {domain_label}."
+        )
+    elif dim_id == "budget":
+        return f"Budget ceilings and pricing terms govern feasible build scope and phasing for this {domain_label}."
+    elif dim_id == "timeline_constraints":
+        return f"Launch deadline and milestone constraints shape implementation phasing and delivery capacity for this {domain_label}."
+    elif dim_id == "infrastructure_hosting":
+        return f"Hosting platform, domain configuration, and deployment ownership define operational readiness for this {domain_label}."
+
+    return f"In this {domain_label}, {dimension.rationale[:1].lower()}{dimension.rationale[1:]}"
+
+
 def evaluate_completeness(
     original_request: str,
     verified_requirements: Sequence[RequirementItem],
@@ -2395,6 +2683,11 @@ def evaluate_completeness(
 ) -> CompletenessOutcome:
     """Identify uncovered applicable software project dimensions as synthetic MISSING items."""
     resolved_categories = category_by_id or {}
+    context_profile = build_project_context_profile(
+        original_request,
+        verified_requirements,
+        category_by_id=resolved_categories,
+    )
     inapplicable_dims = {
         dimension.id
         for dimension in COMPLETENESS_DIMENSIONS
@@ -2419,9 +2712,21 @@ def evaluate_completeness(
     synthetic_items: list[RequirementItem] = []
     used_ids = {item.id for item in base_requirements}
     suggested_questions: dict[str, tuple[str, str]] = {}
+    dimension_assessments: list[DimensionAssessment] = []
+    dimension_reasons: dict[str, str] = {}
 
     for dimension in COMPLETENESS_DIMENSIONS:
         if dimension.id in inapplicable_dims:
+            reason = _build_dimension_context_reason(dimension, "NOT_APPLICABLE", context_profile)
+            dimension_reasons[dimension.id] = reason
+            dimension_assessments.append(
+                DimensionAssessment(
+                    dimension_id=dimension.id,
+                    status="NOT_APPLICABLE",
+                    context_reason=reason,
+                    applicable=False,
+                )
+            )
             continue
 
         dimension_question = (
@@ -2430,7 +2735,11 @@ def evaluate_completeness(
             else (dimension.default_question, dimension.rationale)
         )
         primary_assigned = False
+        matching_reqs: list[RequirementItem] = []
         for existing in base_requirements:
+            inferred_dim = infer_requirement_dimension(existing, resolved_categories)
+            if inferred_dim == dimension.id:
+                matching_reqs.append(existing)
             if (
                 existing.status == RequirementStatus.MISSING
                 and infer_requirement_subfacet(existing, resolved_categories) == dimension.id
@@ -2456,7 +2765,35 @@ def evaluate_completeness(
                     primary_assigned = True
 
         if dimension.is_covered(original_request, base_requirements, resolved_categories):
+            if any(req.status == RequirementStatus.MISSING for req in matching_reqs):
+                dim_status: Literal["CONFIRMED", "UNCLEAR", "MISSING", "NOT_APPLICABLE"] = "MISSING"
+            elif any(req.status == RequirementStatus.UNCLEAR for req in matching_reqs):
+                dim_status = "UNCLEAR"
+            else:
+                dim_status = "CONFIRMED"
+            reason = _build_dimension_context_reason(dimension, dim_status, context_profile)
+            dimension_reasons[dimension.id] = reason
+            dimension_assessments.append(
+                DimensionAssessment(
+                    dimension_id=dimension.id,
+                    status=dim_status,
+                    context_reason=reason,
+                    applicable=True,
+                )
+            )
             continue
+
+        dim_status = "MISSING"
+        reason = _build_dimension_context_reason(dimension, dim_status, context_profile)
+        dimension_reasons[dimension.id] = reason
+        dimension_assessments.append(
+            DimensionAssessment(
+                dimension_id=dimension.id,
+                status=dim_status,
+                context_reason=reason,
+                applicable=True,
+            )
+        )
 
         item_id = _next_synthetic_id(dimension.id, used_ids)
         synthetic_item = RequirementItem(
@@ -2466,12 +2803,18 @@ def evaluate_completeness(
             status=RequirementStatus.MISSING,
             evidence_quote=None,
             evidence_status=EvidenceStatus.NOT_APPLICABLE,
-            evidence_note="Identified by software project completeness check (not stated in the original request).",
+            evidence_note=f"Identified by software project completeness check: {reason}",
         )
         synthetic_items.append(synthetic_item)
-        suggested_questions[item_id] = dimension_question
+        suggested_questions[item_id] = (
+            dimension_question[0],
+            reason if dimension.question_builder is None else dimension_question[1],
+        )
 
     return CompletenessOutcome(
         requirements=[*base_requirements, *synthetic_items],
         suggested_questions=suggested_questions,
+        context_profile=context_profile,
+        dimension_assessments=tuple(dimension_assessments),
+        dimension_reasons=dimension_reasons,
     )

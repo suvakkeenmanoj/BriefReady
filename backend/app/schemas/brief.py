@@ -48,6 +48,42 @@ class ConflictResolutionStatus(StrEnum):
     NEEDS_REVIEW = "NEEDS_REVIEW"
 
 
+class ImpactLevel(StrEnum):
+    """Deterministic business and delivery impact level for unresolved decisions."""
+
+    HIGH = "HIGH"
+    MEDIUM = "MEDIUM"
+    LOW = "LOW"
+
+
+class ImpactFactorScores(BaseModel):
+    """Transparent per-factor breakdown behind an unresolved decision score."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    scope: int = Field(ge=0, le=3)
+    budget_cost: int = Field(ge=0, le=3)
+    timeline: int = Field(ge=0, le=3)
+    architecture: int = Field(ge=0, le=3)
+    operational_risk: int = Field(ge=0, le=3)
+    total_score: int = Field(ge=0, le=15)
+
+    @model_validator(mode="after")
+    def enforce_total_score_sum(self) -> "ImpactFactorScores":
+        expected = (
+            self.scope
+            + self.budget_cost
+            + self.timeline
+            + self.architecture
+            + self.operational_risk
+        )
+        if self.total_score != expected:
+            raise ValueError(
+                f"ImpactFactorScores.total_score ({self.total_score}) must equal factor sum ({expected})."
+            )
+        return self
+
+
 class EvidenceItem(BaseModel):
     """Source-aware verbatim evidence passage with deterministic character offsets."""
 
@@ -144,10 +180,20 @@ class RequirementItem(BaseModel):
     evidence_status: EvidenceStatus = EvidenceStatus.NOT_APPLICABLE
     evidence_items: list[EvidenceItem] = Field(default_factory=list)
     evidence_note: str | None = None
+    impact_level: ImpactLevel | None = None
+    impact_reason: str | None = None
+    risk_if_unresolved: str | None = None
 
     @field_validator("id", "title", "description")
     @classmethod
     def validate_required_text(cls, value: str, info) -> str:
+        return _require_non_blank(value, info.field_name)
+
+    @field_validator("impact_reason", "risk_if_unresolved")
+    @classmethod
+    def validate_optional_priority_text(cls, value: str | None, info) -> str | None:
+        if value is None:
+            return None
         return _require_non_blank(value, info.field_name)
 
     @field_validator("evidence_quote")
@@ -188,6 +234,14 @@ class RequirementItem(BaseModel):
             if self.evidence_status != EvidenceStatus.VERIFIED or not self.evidence_quote:
                 raise ValueError(
                     "Confirmed requirements must have verified supporting evidence from the original request."
+                )
+            if (
+                self.impact_level is not None
+                or self.impact_reason is not None
+                or self.risk_if_unresolved is not None
+            ):
+                raise ValueError(
+                    "Confirmed requirements must not carry unresolved impact prioritization metadata."
                 )
 
         elif self.status == RequirementStatus.UNCLEAR:
@@ -259,6 +313,15 @@ class ReclassificationRequest(BaseModel):
             evidence_status=self.item.evidence_status,
             evidence_items=list(self.item.evidence_items),
             evidence_note=self.item.evidence_note,
+            impact_level=None
+            if self.target_status == RequirementStatus.CONFIRMED
+            else self.item.impact_level,
+            impact_reason=None
+            if self.target_status == RequirementStatus.CONFIRMED
+            else self.item.impact_reason,
+            risk_if_unresolved=None
+            if self.target_status == RequirementStatus.CONFIRMED
+            else self.item.risk_if_unresolved,
         )
 
 
@@ -273,6 +336,10 @@ class ClarificationQuestion(BaseModel):
     target_status: Literal[RequirementStatus.UNCLEAR, RequirementStatus.MISSING]
     rationale: str | None = None
     linked_conflict_id: str | None = None
+    impact_level: ImpactLevel | None = None
+    impact_score: int | None = Field(default=None, ge=0)
+    impact_reason: str | None = None
+    risk_if_unresolved: str | None = None
 
     @field_validator("id", "question", "target_item_id")
     @classmethod
@@ -285,6 +352,13 @@ class ClarificationQuestion(BaseModel):
         if value is None:
             return None
         return _require_non_blank(value, "linked_conflict_id")
+
+    @field_validator("impact_reason", "risk_if_unresolved")
+    @classmethod
+    def validate_optional_question_priority_text(cls, value: str | None, info) -> str | None:
+        if value is None:
+            return None
+        return _require_non_blank(value, info.field_name)
 
 
 class ConflictItem(BaseModel):
@@ -300,6 +374,7 @@ class ConflictItem(BaseModel):
     evidence_items: list[EvidenceItem]
     resolution_status: ConflictResolutionStatus
     linked_question_id: str | None = None
+    impact_level: ImpactLevel | None = None
 
     @field_validator("conflict_id", "title", "explanation")
     @classmethod
@@ -364,6 +439,78 @@ class ProjectBrief(BaseModel):
         return _require_non_blank(value, info.field_name)
 
 
+class PrioritizedDecision(BaseModel):
+    """Ranked unresolved decision with deterministic impact rationale and risk."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    decision_id: str
+    rank: int = Field(ge=1)
+    priority: ImpactLevel
+    score: int = Field(ge=0)
+    factor_scores: ImpactFactorScores
+    title: str
+    target_type: Literal["REQUIREMENT", "CONFLICT"]
+    target_status: RequirementStatus | ConflictResolutionStatus
+    related_requirement_id: str | None = None
+    related_conflict_id: str | None = None
+    linked_question_id: str | None = None
+    dimension_id: str | None = None
+    reason: str
+    risk_if_unresolved: str
+    dependency_notes: list[str] = Field(default_factory=list)
+
+    @field_validator("decision_id", "title", "reason", "risk_if_unresolved")
+    @classmethod
+    def validate_non_blank_required(cls, value: str, info) -> str:
+        return _require_non_blank(value, info.field_name)
+
+    @field_validator(
+        "related_requirement_id",
+        "related_conflict_id",
+        "linked_question_id",
+        "dimension_id",
+    )
+    @classmethod
+    def validate_optional_ids(cls, value: str | None, info) -> str | None:
+        if value is None:
+            return None
+        return _require_non_blank(value, info.field_name)
+
+    @field_validator("dependency_notes")
+    @classmethod
+    def validate_dependency_notes(cls, values: list[str]) -> list[str]:
+        return [_require_non_blank(item, "dependency_notes") for item in values]
+
+    @model_validator(mode="after")
+    def enforce_unresolved_target_invariants(self) -> "PrioritizedDecision":
+        if self.target_status == RequirementStatus.CONFIRMED:
+            raise ValueError("Confirmed requirements must not appear in PrioritizedDecision.")
+        if self.target_status == ConflictResolutionStatus.RESOLVED:
+            raise ValueError("Resolved conflicts must not appear in PrioritizedDecision.")
+
+        if self.target_type == "REQUIREMENT":
+            if not isinstance(self.target_status, RequirementStatus):
+                raise ValueError(
+                    "PrioritizedDecision with target_type='REQUIREMENT' must use RequirementStatus."
+                )
+            if self.related_requirement_id is None:
+                raise ValueError(
+                    "PrioritizedDecision with target_type='REQUIREMENT' must set related_requirement_id."
+                )
+        elif self.target_type == "CONFLICT":
+            if not isinstance(self.target_status, ConflictResolutionStatus):
+                raise ValueError(
+                    "PrioritizedDecision with target_type='CONFLICT' must use ConflictResolutionStatus."
+                )
+            if self.related_conflict_id is None:
+                raise ValueError(
+                    "PrioritizedDecision with target_type='CONFLICT' must set related_conflict_id."
+                )
+
+        return self
+
+
 class AnalysisResponse(BaseModel):
     """Complete Round 2/3 analysis payload returned to the client workspace."""
 
@@ -373,6 +520,7 @@ class AnalysisResponse(BaseModel):
     requirements: list[RequirementItem] = Field(default_factory=list)
     clarification_questions: list[ClarificationQuestion] = Field(default_factory=list)
     conflicts: list[ConflictItem] = Field(default_factory=list)
+    prioritized_decisions: list[PrioritizedDecision] = Field(default_factory=list)
     project_brief: ProjectBrief
     warnings: list[str] = Field(default_factory=list)
 
@@ -453,6 +601,67 @@ class AnalysisResponse(BaseModel):
             if source.status != RequirementStatus.CONFIRMED:
                 raise ValueError(
                     f"DeliverableItem '{deliverable.id}' must reference a CONFIRMED requirement."
+                )
+
+        decisions_by_id: dict[str, PrioritizedDecision] = {}
+        for expected_rank, decision in enumerate(self.prioritized_decisions, start=1):
+            if decision.decision_id in decisions_by_id:
+                raise ValueError(
+                    f"PrioritizedDecision IDs must be unique: duplicate '{decision.decision_id}'."
+                )
+            decisions_by_id[decision.decision_id] = decision
+            if decision.rank != expected_rank:
+                raise ValueError(
+                    f"PrioritizedDecision '{decision.decision_id}' rank {decision.rank} "
+                    f"must be monotonic (expected {expected_rank})."
+                )
+            if decision.related_requirement_id is not None:
+                linked_req = items_by_id.get(decision.related_requirement_id)
+                if linked_req is None:
+                    raise ValueError(
+                        f"PrioritizedDecision '{decision.decision_id}' references unknown requirement "
+                        f"'{decision.related_requirement_id}'."
+                    )
+                if linked_req.status == RequirementStatus.CONFIRMED:
+                    raise ValueError(
+                        f"PrioritizedDecision '{decision.decision_id}' cannot reference CONFIRMED requirement "
+                        f"'{decision.related_requirement_id}'."
+                    )
+                if (
+                    decision.target_type == "REQUIREMENT"
+                    and decision.target_status != linked_req.status
+                ):
+                    raise ValueError(
+                        f"PrioritizedDecision '{decision.decision_id}' target_status '{decision.target_status}' "
+                        f"does not match requirement status '{linked_req.status}'."
+                    )
+            if decision.related_conflict_id is not None:
+                linked_conf = conflicts_by_id.get(decision.related_conflict_id)
+                if linked_conf is None:
+                    raise ValueError(
+                        f"PrioritizedDecision '{decision.decision_id}' references unknown conflict "
+                        f"'{decision.related_conflict_id}'."
+                    )
+                if linked_conf.resolution_status == ConflictResolutionStatus.RESOLVED:
+                    raise ValueError(
+                        f"PrioritizedDecision '{decision.decision_id}' cannot reference RESOLVED conflict "
+                        f"'{decision.related_conflict_id}'."
+                    )
+                if (
+                    decision.target_type == "CONFLICT"
+                    and decision.target_status != linked_conf.resolution_status
+                ):
+                    raise ValueError(
+                        f"PrioritizedDecision '{decision.decision_id}' target_status '{decision.target_status}' "
+                        f"does not match conflict resolution_status '{linked_conf.resolution_status}'."
+                    )
+            if (
+                decision.linked_question_id is not None
+                and decision.linked_question_id not in questions_by_id
+            ):
+                raise ValueError(
+                    f"PrioritizedDecision '{decision.decision_id}' references unknown question "
+                    f"'{decision.linked_question_id}'."
                 )
 
         return self

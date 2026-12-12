@@ -218,10 +218,9 @@ def test_build_deliverables_excludes_unclear_and_missing_items() -> None:
     assert deliverables[0].completed is False
 
 
-def test_round3_features_are_absent_from_clarification_and_brief_models() -> None:
-    """ClarificationQuestion keeps impact/priority absent until M2 while M1 exposes conflicts."""
-    assert "impact_level" not in ClarificationQuestion.model_fields
-    assert "priority" not in ClarificationQuestion.model_fields
+def test_round3_features_respect_milestone_boundaries_and_m2_priority_contract() -> None:
+    """ClarificationQuestion exposes M2 priority while M3 change_history stays absent and CONFIRMED items stay excluded."""
+    assert "impact_level" in ClarificationQuestion.model_fields
     assert "linked_conflict_id" in ClarificationQuestion.model_fields
 
     payload = ExtractedAnalysisPayload(
@@ -239,6 +238,8 @@ def test_round3_features_are_absent_from_clarification_and_brief_models() -> Non
     response = build_analysis_response("Please include free shipping on orders.", payload)
     dumped = response.model_dump()
     assert dumped["conflicts"] == []
+    assert dumped["prioritized_decisions"] == []
+    assert dumped["requirements"][0]["impact_level"] is None
     assert "change_history" not in dumped
 
 
@@ -1921,3 +1922,58 @@ def test_wave2_denied_provider_and_deposit_schedule_question_consistency() -> No
         category_by_id={r.id: "budget" for r in bud_reqs},
     )
     assert [q.target_item_id for q in bud_qs] == ["m-ms", "m-retainer", "m-model", "m-inv"]
+
+
+def test_build_analysis_response_ranks_unresolved_decisions_and_preserves_confirmed_deliverables() -> None:
+    """build_analysis_response() integrates M2 prioritization while excluding confirmed items from ranking."""
+    request = (
+        "Build a healthcare clinic portal with modern visual buttons. "
+        "Patients must be able to book appointments online."
+    )
+    payload = ExtractedAnalysisPayload(
+        requirements=[
+            ExtractedRequirementCandidate(
+                id="req-book",
+                title="Online appointment booking",
+                description="Patients book clinic appointments online.",
+                proposed_status=RequirementStatus.CONFIRMED,
+                evidence_quote="book appointments online",
+                category="functional_scope",
+            ),
+            ExtractedRequirementCandidate(
+                id="req-style",
+                title="Visual button styling",
+                description="Modern button colours and typography preference.",
+                proposed_status=RequirementStatus.UNCLEAR,
+                evidence_quote="modern visual buttons",
+                category="design_ux",
+            ),
+            ExtractedRequirementCandidate(
+                id="req-hipaa",
+                title="Patient HIPAA retention rules",
+                description="Specify patient privacy and retention policy.",
+                proposed_status=RequirementStatus.MISSING,
+                evidence_quote=None,
+                category="security_privacy",
+            ),
+        ],
+        clarification_questions=[
+            ExtractedClarificationCandidate(
+                id="q-style",
+                question="What button colours do you prefer?",
+                target_item_id="req-style",
+            ),
+            ExtractedClarificationCandidate(
+                id="q-hipaa",
+                question="What HIPAA consent and retention rules must be enforced?",
+                target_item_id="req-hipaa",
+            ),
+        ],
+    )
+    response = build_analysis_response(request, payload)
+    by_req = {d.related_requirement_id: d for d in response.prioritized_decisions}
+    assert "req-book" not in by_req
+    assert by_req["req-hipaa"].priority.value == "HIGH"
+    assert by_req["req-style"].priority.value == "LOW"
+    assert [q.target_item_id for q in response.clarification_questions] == ["req-hipaa", "req-style"]
+    assert [d.source_requirement_id for d in response.project_brief.deliverables] == ["req-book"]

@@ -417,10 +417,12 @@ def test_analyze_endpoint_fallback_preserves_verification_completeness_and_synth
         assert gap["id"] not in deliverable_sources
         assert gap["title"] not in " ".join(body["project_brief"]["confirmed_scope"])
 
-    # Preserve all 12 completeness dimensions and no priority scoring or question caps
+    # Preserve all 12 completeness dimensions and populate M2 priorities without excluding gaps
     assert len(COMPLETENESS_DIMENSIONS) == 12
     assert len(body["clarification_questions"]) >= len(synthetic_gaps) + 1
-    assert all("priority" not in q and "impact" not in q for q in body["clarification_questions"])
+    assert all(q["impact_level"] in {"HIGH", "MEDIUM", "LOW"} for q in body["clarification_questions"])
+    assert by_id["req-1"]["impact_level"] is None
+    assert "req-1" not in {d["related_requirement_id"] for d in body["prioritized_decisions"]}
 
 
 def test_analyze_endpoint_m1_multi_passage_and_conflict_downgrade_with_single_llm_call(
@@ -614,3 +616,417 @@ def test_analyze_endpoint_conditional_overlap_and_l1_reconciliation_single_call(
     q_by_id = {q["id"]: q for q in body["clarification_questions"]}
     assert conf["linked_question_id"] in q_by_id
     assert q_by_id[conf["linked_question_id"]]["linked_conflict_id"] == conf["conflict_id"]
+
+
+def test_analyze_endpoint_m2_prioritizes_conflicts_compliance_and_low_preferences_single_call(
+    test_settings: Settings,
+) -> None:
+    """POST /api/analyze ranks unresolved items HIGH/MEDIUM/LOW deterministically in 1 Gemini call."""
+    raw_request = (
+        "Build a public WCAG accessible clinic portal with online appointment booking and blue button colour. "
+        "No online payments allowed. Checkout must accept UPI."
+    )
+    ai_payload = {
+        "requirements": [
+            {
+                "id": "req-book",
+                "title": "Appointment Booking",
+                "description": "Online clinic appointment booking.",
+                "proposed_status": "CONFIRMED",
+                "evidence_quote": "online appointment booking",
+                "category": "functional_scope",
+            },
+            {
+                "id": "req-wcag",
+                "title": "WCAG Accessibility Targets",
+                "description": "Clarify WCAG version and screen reader testing targets.",
+                "proposed_status": "UNCLEAR",
+                "evidence_quote": "public WCAG accessible",
+                "category": "design_ux",
+            },
+            {
+                "id": "req-color",
+                "title": "Blue button colour aesthetic",
+                "description": "Clarify preferred shade of blue button colour.",
+                "proposed_status": "UNCLEAR",
+                "evidence_quote": "blue button colour",
+                "category": "design_ux",
+            },
+            {
+                "id": "req-no-pay",
+                "title": "No online payments",
+                "description": "Disable online payments.",
+                "proposed_status": "CONFIRMED",
+                "evidence_quote": "No online payments allowed.",
+                "category": "payments",
+            },
+            {
+                "id": "req-upi",
+                "title": "Accept UPI",
+                "description": "Accept UPI at checkout.",
+                "proposed_status": "CONFIRMED",
+                "evidence_quote": "Checkout must accept UPI.",
+                "category": "payments",
+            },
+        ],
+        "clarification_questions": [],
+        "conflicts": [
+            {
+                "id": "conf-pay",
+                "title": "Online Payments Contradiction",
+                "involved_requirement_ids": ["req-no-pay", "req-upi"],
+                "proposed_relationship": "CONTRADICTION",
+                "explanation": "Disabling online payments contradicts accepting UPI.",
+                "evidence_passages": [
+                    {"source_id": "original_request", "quote": "No online payments allowed."},
+                    {"source_id": "original_request", "quote": "Checkout must accept UPI."},
+                ],
+                "clarification_question": "Should online UPI checkout be supported or disabled?",
+            }
+        ],
+    }
+    mock_client = _make_mock_client(
+        lambda **_: _async_return(SimpleNamespace(text=json.dumps(ai_payload)))
+    )
+
+    for client in _build_test_client(test_settings, lambda _: mock_client):
+        response = client.post("/api/analyze", json={"client_request": raw_request})
+
+    assert response.status_code == 200
+    assert mock_client.models_mock.call_count == 1
+    body = response.json()
+
+    decisions = body["prioritized_decisions"]
+    assert decisions
+    assert [d["rank"] for d in decisions] == list(range(1, len(decisions) + 1))
+
+    # Confirmed booking item is never ranked and carries no priority metadata
+    by_req = {item["id"]: item for item in body["requirements"]}
+    assert by_req["req-book"]["status"] == "CONFIRMED"
+    assert by_req["req-book"]["impact_level"] is None
+    assert "req-book" not in {d["related_requirement_id"] for d in decisions}
+
+    # Payment contradiction ranks HIGH with bidirectional question link; healthcare security/WCAG rank HIGH; button color LOW
+    conf_decision = next(d for d in decisions if d["related_conflict_id"] == "conf-pay")
+    assert conf_decision["priority"] == "HIGH"
+    assert conf_decision["linked_question_id"] == body["conflicts"][0]["linked_question_id"]
+
+    by_decision_req = {d["related_requirement_id"]: d for d in decisions if d["related_requirement_id"]}
+    assert by_decision_req["req-gap-security_privacy"]["priority"] == "HIGH"
+    assert by_decision_req["req-wcag"]["priority"] == "HIGH"
+    assert by_decision_req["req-gap-infrastructure_hosting"]["priority"] == "MEDIUM"
+    assert by_decision_req["req-gap-maintenance_support"]["priority"] == "MEDIUM"
+    assert by_decision_req["req-color"]["priority"] == "LOW"
+
+
+def test_analyze_endpoint_m2_cross_domain_prioritisation_and_completeness(
+    test_settings: Settings,
+) -> None:
+    """Exit gate: POST /api/analyze enforces L2 + I2 + M1 + R2 contracts across distinct project domains."""
+    scenarios = [
+        {
+            "name": "ecommerce",
+            "request": (
+                "Build an e-commerce store for ceramic mugs. "
+                "The storefront should have a modern pastel button colour style."
+            ),
+            "payload": {
+                "requirements": [
+                    {
+                        "id": "r-store",
+                        "title": "Ceramic Mugs Storefront",
+                        "description": "Online catalog for ceramic mugs.",
+                        "proposed_status": "CONFIRMED",
+                        "evidence_quote": "e-commerce store for ceramic mugs",
+                        "category": "functional_scope",
+                    },
+                    {
+                        "id": "r-style",
+                        "title": "Pastel button colour style",
+                        "description": "Clarify visual colour palette for storefront buttons.",
+                        "proposed_status": "UNCLEAR",
+                        "evidence_quote": "modern pastel button colour style",
+                        "category": "design_ux",
+                    },
+                ],
+                "clarification_questions": [],
+            },
+            "confirmed_id": "r-store",
+            "expect_priorities": {
+                "req-gap-budget": "HIGH",
+                "req-gap-payments": "HIGH",
+                "req-gap-timeline_constraints": "HIGH",
+                "req-gap-users_roles": "MEDIUM",
+                "r-style": "LOW",
+            },
+            "forbid_gaps": set(),
+            "expect_deliverables": {"r-store"},
+        },
+        {
+            "name": "healthcare_booking",
+            "request": (
+                "Build a clinic patient booking portal for scheduling doctor appointments "
+                "with role-based medical record permissions."
+            ),
+            "payload": {
+                "requirements": [
+                    {
+                        "id": "r-clinic",
+                        "title": "Clinic Appointment Portal",
+                        "description": "Online scheduling portal for patients and clinic staff.",
+                        "proposed_status": "CONFIRMED",
+                        "evidence_quote": "clinic patient booking portal for scheduling doctor appointments",
+                        "category": "functional_scope",
+                    },
+                    {
+                        "id": "r-rbac",
+                        "title": "Granular Medical Record RBAC",
+                        "description": "Clarify doctor and patient record permission boundaries.",
+                        "proposed_status": "MISSING",
+                        "evidence_quote": None,
+                        "category": "users_roles",
+                    },
+                ],
+                "clarification_questions": [],
+            },
+            "confirmed_id": "r-clinic",
+            "expect_priorities": {
+                "req-gap-security_privacy": "HIGH",
+                "r-rbac": "HIGH",
+                "req-gap-budget": "HIGH",
+            },
+            "forbid_gaps": {"req-gap-delivery_fulfillment", "req-gap-payments"},
+            "expect_deliverables": {"r-clinic"},
+        },
+        {
+            "name": "accessible_public_portal",
+            "request": (
+                "Build an informational public education portal that must meet WCAG AA accessibility "
+                "standards for screen reader users."
+            ),
+            "payload": {
+                "requirements": [
+                    {
+                        "id": "r-edu",
+                        "title": "Public Education Portal",
+                        "description": "Informational public education resource portal.",
+                        "proposed_status": "CONFIRMED",
+                        "evidence_quote": "informational public education portal",
+                        "category": "functional_scope",
+                    },
+                    {
+                        "id": "r-a11y",
+                        "title": "WCAG Screen Reader Standards",
+                        "description": "Clarify WCAG AA conformance criteria and assistive screen reader flows.",
+                        "proposed_status": "UNCLEAR",
+                        "evidence_quote": "WCAG AA accessibility standards for screen reader users",
+                        "category": "design_ux",
+                    },
+                ],
+                "clarification_questions": [],
+            },
+            "confirmed_id": "r-edu",
+            "expect_priorities": {
+                "r-a11y": "HIGH",
+                "req-gap-budget": "HIGH",
+            },
+            "forbid_gaps": {"req-gap-payments", "req-gap-delivery_fulfillment"},
+            "expect_deliverables": {"r-edu"},
+        },
+        {
+            "name": "local_cli_library",
+            "request": (
+                "Build a local Python CLI tool published as a PyPI package for linting OpenAPI files."
+            ),
+            "payload": {
+                "requirements": [
+                    {
+                        "id": "r-cli",
+                        "title": "OpenAPI Linter CLI",
+                        "description": "Local Python CLI tool published as a PyPI package.",
+                        "proposed_status": "CONFIRMED",
+                        "evidence_quote": "local Python CLI tool published as a PyPI package",
+                        "category": "functional_scope",
+                    }
+                ],
+                "clarification_questions": [],
+            },
+            "confirmed_id": "r-cli",
+            "expect_priorities": {
+                "req-gap-budget": "HIGH",
+                "req-gap-timeline_constraints": "HIGH",
+            },
+            "forbid_gaps": {
+                "req-gap-design_ux",
+                "req-gap-payments",
+                "req-gap-delivery_fulfillment",
+                "req-gap-infrastructure_hosting",
+                "req-gap-users_roles",
+            },
+            "expect_deliverables": {"r-cli"},
+        },
+        {
+            "name": "saas_admin_roles",
+            "request": (
+                "Build a team workflow tracker dashboard with task boards and modern card styling."
+            ),
+            "payload": {
+                "requirements": [
+                    {
+                        "id": "r-board",
+                        "title": "Task Boards Dashboard",
+                        "description": "Team task tracking boards.",
+                        "proposed_status": "CONFIRMED",
+                        "evidence_quote": "team workflow tracker dashboard with task boards",
+                        "category": "functional_scope",
+                    },
+                    {
+                        "id": "r-admin",
+                        "title": "Administrator Permissions",
+                        "description": "Admin and member permission levels are unspecified.",
+                        "proposed_status": "MISSING",
+                        "evidence_quote": None,
+                        "category": "users_roles",
+                    },
+                    {
+                        "id": "r-ui",
+                        "title": "Modern card styling",
+                        "description": "Clarify visual style for task cards.",
+                        "proposed_status": "UNCLEAR",
+                        "evidence_quote": "modern card styling",
+                        "category": "design_ux",
+                    },
+                ],
+                "clarification_questions": [],
+            },
+            "confirmed_id": "r-board",
+            "expect_priorities": {
+                "req-gap-budget": "HIGH",
+                "r-admin": "MEDIUM",
+                "r-ui": "LOW",
+            },
+            "forbid_gaps": {"req-gap-payments", "req-gap-delivery_fulfillment"},
+            "expect_deliverables": {"r-board"},
+        },
+        {
+            "name": "conflicted_ecommerce",
+            "request": (
+                "Build an online store with product catalog. Product catalog shows prices clearly. "
+                "Shipping is free for all orders. Shipping costs ₹50 below ₹2,000."
+            ),
+            "payload": {
+                "requirements": [
+                    {
+                        "id": "r-cat",
+                        "title": "Product Catalog",
+                        "description": "Display store products and prices.",
+                        "proposed_status": "CONFIRMED",
+                        "evidence_quote": "product catalog",
+                        "evidence_quotes": ["Product catalog shows prices clearly"],
+                        "category": "functional_scope",
+                    },
+                    {
+                        "id": "r-free",
+                        "title": "Free Shipping Rule",
+                        "description": "Shipping is free for all orders.",
+                        "proposed_status": "CONFIRMED",
+                        "evidence_quote": "Shipping is free for all orders.",
+                        "category": "delivery_fulfillment",
+                    },
+                    {
+                        "id": "r-fee",
+                        "title": "Low-Order Shipping Fee",
+                        "description": "Shipping costs ₹50 below ₹2,000.",
+                        "proposed_status": "CONFIRMED",
+                        "evidence_quote": "Shipping costs ₹50 below ₹2,000.",
+                        "category": "delivery_fulfillment",
+                    },
+                ],
+                "clarification_questions": [],
+                "conflicts": [
+                    {
+                        "id": "conf-ship",
+                        "title": "Free Shipping vs Under-threshold Fee",
+                        "involved_requirement_ids": ["r-free", "r-fee"],
+                        "proposed_relationship": "CONTRADICTION",
+                        "explanation": "Universal free shipping contradicts charging ₹50 below ₹2,000.",
+                        "evidence_passages": [
+                            {"source_id": "original_request", "quote": "Shipping is free for all orders."},
+                            {"source_id": "original_request", "quote": "Shipping costs ₹50 below ₹2,000."},
+                        ],
+                        "clarification_question": "Is shipping free for all orders or ₹50 below ₹2,000?",
+                    }
+                ],
+            },
+            "confirmed_id": "r-cat",
+            "expect_priorities": {
+                "req-gap-timeline_constraints": "HIGH",
+                "req-gap-payments": "HIGH",
+                "req-gap-infrastructure_hosting": "MEDIUM",
+                "req-gap-design_ux": "LOW",
+            },
+            "expect_conflict_id": "conf-ship",
+            "forbid_gaps": set(),
+            "expect_deliverables": {"r-cat"},
+        },
+    ]
+
+    for scenario in scenarios:
+        mock_client = _make_mock_client(
+            lambda payload=scenario["payload"], **_: _async_return(
+                SimpleNamespace(text=json.dumps(payload))
+            )
+        )
+        for client in _build_test_client(test_settings, lambda _, mc=mock_client: mc):
+            response = client.post("/api/analyze", json={"client_request": scenario["request"]})
+
+        assert response.status_code == 200, scenario["name"]
+        assert mock_client.models_mock.call_count == 1, scenario["name"]
+        body = response.json()
+
+        # Verify M3 absence and M2 schema invariants matching frontend api.ts guards
+        assert "change_history" not in body, scenario["name"]
+        by_req = {item["id"]: item for item in body["requirements"]}
+        assert by_req[scenario["confirmed_id"]]["status"] == "CONFIRMED", scenario["name"]
+        assert by_req[scenario["confirmed_id"]]["impact_level"] is None, scenario["name"]
+        assert by_req[scenario["confirmed_id"]]["impact_reason"] is None, scenario["name"]
+        assert by_req[scenario["confirmed_id"]]["risk_if_unresolved"] is None, scenario["name"]
+
+        for forbidden_gap in scenario["forbid_gaps"]:
+            assert forbidden_gap not in by_req, f"{scenario['name']} emitted {forbidden_gap}"
+
+        decisions = body["prioritized_decisions"]
+        assert [d["rank"] for d in decisions] == list(range(1, len(decisions) + 1)), scenario["name"]
+        assert scenario["confirmed_id"] not in {
+            d["related_requirement_id"] for d in decisions
+        }, scenario["name"]
+        for d in decisions:
+            fs = d["factor_scores"]
+            assert fs["total_score"] == (
+                fs["scope"] + fs["budget_cost"] + fs["timeline"] + fs["architecture"] + fs["operational_risk"]
+            )
+            assert all(0 <= fs[k] <= 3 for k in ("scope", "budget_cost", "timeline", "architecture", "operational_risk"))
+            assert d["reason"].strip()
+            assert d["risk_if_unresolved"].strip()
+
+        by_decision_req = {
+            d["related_requirement_id"]: d for d in decisions if d["related_requirement_id"]
+        }
+        for req_id, expected_level in scenario["expect_priorities"].items():
+            assert req_id in by_decision_req, f"{scenario['name']} missing {req_id} in decisions"
+            assert by_decision_req[req_id]["priority"] == expected_level, (
+                f"{scenario['name']} {req_id} expected {expected_level}"
+            )
+
+        assert {
+            d["source_requirement_id"] for d in body["project_brief"]["deliverables"]
+        } == scenario["expect_deliverables"], scenario["name"]
+
+        if "expect_conflict_id" in scenario:
+            conf_id = scenario["expect_conflict_id"]
+            conf_decision = next(
+                d for d in decisions if d["related_conflict_id"] == conf_id
+            )
+            assert conf_decision["priority"] == "HIGH"
+            assert conf_decision["linked_question_id"] == body["conflicts"][0]["linked_question_id"]
+            assert len(by_req[scenario["confirmed_id"]]["evidence_items"]) == 2

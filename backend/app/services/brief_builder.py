@@ -30,6 +30,7 @@ from app.services.completeness import (
 )
 from app.services.conflict_analyzer import analyze_conflicts
 from app.services.evidence_verifier import _is_scope_exclusion_applicable_to_item, verify_requirements
+from app.services.prioritizer import prioritize_decisions
 
 _WHITESPACE_RE = re.compile(r"\s+")
 
@@ -1136,16 +1137,24 @@ def build_analysis_response(
         conflict_questions=conflict_outcome.suggested_questions,
     )
     linked_conflicts = reconcile_conflict_questions(conflict_outcome.conflicts, questions)
-    brief = build_project_brief(
+    prioritization = prioritize_decisions(
+        verbatim_request,
         conflict_outcome.requirements,
+        questions,
+        linked_conflicts,
+        category_by_id=verification.category_by_id,
+    )
+    brief = build_project_brief(
+        prioritization.requirements,
         category_by_id=verification.category_by_id,
     )
 
     return AnalysisResponse(
         original_request=verbatim_request,
-        requirements=conflict_outcome.requirements,
-        clarification_questions=questions,
-        conflicts=linked_conflicts,
+        requirements=prioritization.requirements,
+        clarification_questions=prioritization.clarification_questions,
+        conflicts=prioritization.conflicts,
+        prioritized_decisions=prioritization.prioritized_decisions,
         project_brief=brief,
         warnings=[*verification.warnings, *conflict_outcome.warnings, *question_warnings],
     )

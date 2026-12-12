@@ -3195,3 +3195,192 @@ def test_categoryless_hosting_provider_and_deployment_ownership_receive_distinct
         by_target = {q.target_item_id: q.question for q in questions}
         assert {"m-host", "m-own"} <= set(by_target)
         assert by_target["m-host"] != by_target["m-own"]
+
+
+def test_l2_cross_domain_internal_not_applicable_and_contextual_rationales_matrix() -> None:
+    """Exit gate L2: Internal 4-state DimensionAssessment and contextual reasons work across 6 distinct domains."""
+    cases = [
+        (
+            "ecommerce",
+            "Build an e-commerce store for selling handmade leather bags with UPI.",
+            {"payments", "delivery_fulfillment", "security_privacy"},
+            set(),
+        ),
+        (
+            "healthcare",
+            "Build a clinic doctor appointment portal for patient scheduling.",
+            {"security_privacy", "users_roles"},
+            {"payments", "delivery_fulfillment"},
+        ),
+        (
+            "portfolio",
+            "Create a personal portfolio site to display my photography and bio.",
+            {"functional_scope", "budget"},
+            {"payments", "delivery_fulfillment", "security_privacy", "integrations"},
+        ),
+        (
+            "api_cli",
+            "Build a local Python CLI tool distributed as a PyPI package for JSON validation.",
+            {"budget", "timeline_constraints"},
+            {"design_ux", "payments", "delivery_fulfillment", "infrastructure_hosting", "users_roles"},
+        ),
+        (
+            "internal_tool",
+            "Build an internal HR attendance and leave tracking portal for employees.",
+            {"users_roles", "security_privacy"},
+            {"payments", "delivery_fulfillment"},
+        ),
+        (
+            "saas",
+            "Build a B2B SaaS subscription dashboard with team workspaces and billing.",
+            {"payments", "integrations", "security_privacy"},
+            {"delivery_fulfillment"},
+        ),
+    ]
+
+    for expected_domain, request, expected_applicable, expected_na in cases:
+        req = RequirementItem(
+            id="r-core",
+            title="Core Project Capability",
+            description=request,
+            status=RequirementStatus.CONFIRMED,
+            evidence_quote=request[:45],
+            evidence_status=EvidenceStatus.VERIFIED,
+        )
+        outcome = evaluate_completeness(
+            request,
+            [req],
+            category_by_id={"r-core": "functional_scope"},
+        )
+        assert outcome.context_profile is not None, expected_domain
+        assert outcome.context_profile.domain == expected_domain, expected_domain
+        by_dim = {a.dimension_id: a for a in outcome.dimension_assessments}
+        assert len(by_dim) == 12, expected_domain
+        for dim_id in expected_applicable:
+            assert by_dim[dim_id].applicable is True, f"{expected_domain}:{dim_id}"
+            assert by_dim[dim_id].status in {"CONFIRMED", "UNCLEAR", "MISSING"}
+            assert by_dim[dim_id].context_reason.strip()
+        for dim_id in expected_na:
+            assert by_dim[dim_id].applicable is False, f"{expected_domain}:{dim_id}"
+            assert by_dim[dim_id].status == "NOT_APPLICABLE", f"{expected_domain}:{dim_id}"
+            assert "not applicable" in by_dim[dim_id].context_reason.lower()
+
+
+def test_l2_internal_not_applicable_states_and_cli_domain_accuracy() -> None:
+    """L2: Local CLI/library utility marks UI, payments, delivery, hosting, and users_roles as NOT_APPLICABLE internally."""
+    cli_request = (
+        "Build a local Python CLI tool distributed as a PyPI package to validate OpenAPI schemas cleanly."
+    )
+    confirmed_cli = RequirementItem(
+        id="req-cli",
+        title="OpenAPI schema validation CLI",
+        description="Local Python CLI tool and PyPI package to validate OpenAPI schemas.",
+        status=RequirementStatus.CONFIRMED,
+        evidence_quote="local Python CLI tool distributed as a PyPI package to validate OpenAPI schemas",
+        evidence_status=EvidenceStatus.VERIFIED,
+    )
+
+    outcome = evaluate_completeness(
+        cli_request,
+        [confirmed_cli],
+        category_by_id={"req-cli": "functional_scope"},
+    )
+    assert outcome.context_profile is not None
+    assert outcome.context_profile.domain == "api_cli"
+    assert outcome.context_profile.is_local_cli_or_library is True
+
+    by_dim = {item.dimension_id: item for item in outcome.dimension_assessments}
+    assert len(by_dim) == 12
+    for expected_na in (
+        "design_ux",
+        "payments",
+        "delivery_fulfillment",
+        "infrastructure_hosting",
+        "users_roles",
+    ):
+        assert by_dim[expected_na].status == "NOT_APPLICABLE"
+        assert by_dim[expected_na].applicable is False
+        assert "Not applicable" in by_dim[expected_na].context_reason
+
+    gap_ids = {item.id for item in outcome.requirements if item.id.startswith("req-gap-")}
+    assert "req-gap-design_ux" not in gap_ids
+    assert "req-gap-payments" not in gap_ids
+    assert "req-gap-delivery_fulfillment" not in gap_ids
+    assert "req-gap-infrastructure_hosting" not in gap_ids
+    assert "req-gap-users_roles" not in gap_ids
+    assert {"req-gap-budget", "req-gap-timeline_constraints"} <= gap_ids
+    assert all(
+        item.status == RequirementStatus.MISSING
+        and item.evidence_status == EvidenceStatus.NOT_APPLICABLE
+        for item in outcome.requirements
+        if item.id.startswith("req-gap-")
+    )
+
+
+def test_l2_context_grounded_explanations_differ_by_domain_and_preserve_three_states() -> None:
+    """L2: Synthetic MISSING findings explain why they matter in healthcare, accessible portal, and ecommerce contexts."""
+    clinic_request = "Build an online clinic patient booking portal for appointment scheduling."
+    clinic_confirmed = RequirementItem(
+        id="req-clinic",
+        title="Patient booking portal",
+        description="Online clinic appointment scheduling for patients.",
+        status=RequirementStatus.CONFIRMED,
+        evidence_quote="clinic patient booking portal",
+        evidence_status=EvidenceStatus.VERIFIED,
+    )
+    clinic_outcome = evaluate_completeness(
+        clinic_request,
+        [clinic_confirmed],
+        category_by_id={"req-clinic": "functional_scope"},
+    )
+    assert clinic_outcome.context_profile is not None
+    assert clinic_outcome.context_profile.domain == "healthcare"
+    assert clinic_outcome.context_profile.regulated_compliance is True
+
+    clinic_by_id = {item.id: item for item in clinic_outcome.requirements}
+    sec_gap = clinic_by_id["req-gap-security_privacy"]
+    assert sec_gap.status == RequirementStatus.MISSING
+    assert sec_gap.evidence_note is not None
+    assert "healthcare" in sec_gap.evidence_note.lower()
+    assert "hipaa" in sec_gap.evidence_note.lower() or "compliance" in sec_gap.evidence_note.lower()
+
+    portal_request = "Build a public civic services portal that is WCAG accessible for screen reader users."
+    portal_confirmed = RequirementItem(
+        id="req-portal",
+        title="Public civic portal",
+        description="Public portal requiring WCAG screen reader accessibility.",
+        status=RequirementStatus.CONFIRMED,
+        evidence_quote="public civic services portal that is WCAG accessible for screen reader users",
+        evidence_status=EvidenceStatus.VERIFIED,
+    )
+    portal_outcome = evaluate_completeness(
+        portal_request,
+        [portal_confirmed],
+        category_by_id={"req-portal": "functional_scope"},
+    )
+    assert portal_outcome.context_profile is not None
+    assert portal_outcome.context_profile.accessibility_critical is True
+    assert "accessibility" in portal_outcome.dimension_reasons["design_ux"].lower()
+
+    # Negative / internal NOT_APPLICABLE check for static portfolio with no commerce/integrations/sensitive data
+    portfolio_request = "Create a personal portfolio website showcasing my typography work."
+    portfolio_confirmed = RequirementItem(
+        id="req-port",
+        title="Typography portfolio",
+        description="Showcase personal typography work.",
+        status=RequirementStatus.CONFIRMED,
+        evidence_quote="personal portfolio website showcasing my typography work",
+        evidence_status=EvidenceStatus.VERIFIED,
+    )
+    portfolio_outcome = evaluate_completeness(
+        portfolio_request,
+        [portfolio_confirmed],
+        category_by_id={"req-port": "functional_scope"},
+    )
+    assert portfolio_outcome.context_profile is not None
+    assert portfolio_outcome.context_profile.domain == "portfolio"
+    port_assess = {a.dimension_id: a for a in portfolio_outcome.dimension_assessments}
+    assert port_assess["payments"].status == "NOT_APPLICABLE"
+    assert port_assess["delivery_fulfillment"].status == "NOT_APPLICABLE"
+    assert port_assess["security_privacy"].status == "NOT_APPLICABLE"
+    assert port_assess["functional_scope"].status == "CONFIRMED"

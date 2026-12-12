@@ -15,6 +15,7 @@ from app.services.completeness import evaluate_completeness
 from app.services.conflict_analyzer import analyze_conflicts
 from app.services.evidence_verifier import verify_requirements
 from app.services.gemini_client import GeminiRequirementExtractor
+from app.services.prioritizer import prioritize_decisions
 
 logger = logging.getLogger(__name__)
 
@@ -86,8 +87,17 @@ async def analyze_client_request(
         conflict_questions=conflict_outcome.suggested_questions,
     )
     linked_conflicts = reconcile_conflict_questions(conflict_outcome.conflicts, questions)
-    brief = build_project_brief(
+    prioritization = prioritize_decisions(
+        verbatim_request,
         completeness.requirements,
+        questions,
+        linked_conflicts,
+        context_profile=completeness.context_profile,
+        dimension_reasons=completeness.dimension_reasons,
+        category_by_id=verification.category_by_id,
+    )
+    brief = build_project_brief(
+        prioritization.requirements,
         category_by_id=verification.category_by_id,
     )
 
@@ -97,22 +107,24 @@ async def analyze_client_request(
     fallback_used = bool(getattr(execution_info, "fallback_used", False))
     logger.info(
         "stage=analysis_complete request_id=%s elapsed_ms=%d model=%s fallback_used=%s "
-        "requirements=%d conflicts=%d questions=%d deliverables=%d",
+        "requirements=%d conflicts=%d prioritized=%d questions=%d deliverables=%d",
         request_id,
         elapsed_ms,
         selected_model,
         fallback_used,
-        len(completeness.requirements),
-        len(linked_conflicts),
-        len(questions),
+        len(prioritization.requirements),
+        len(prioritization.conflicts),
+        len(prioritization.prioritized_decisions),
+        len(prioritization.clarification_questions),
         len(brief.deliverables),
     )
 
     return AnalysisResponse(
         original_request=verbatim_request,
-        requirements=completeness.requirements,
-        clarification_questions=questions,
-        conflicts=linked_conflicts,
+        requirements=prioritization.requirements,
+        clarification_questions=prioritization.clarification_questions,
+        conflicts=prioritization.conflicts,
+        prioritized_decisions=prioritization.prioritized_decisions,
         project_brief=brief,
         warnings=[*verification.warnings, *conflict_outcome.warnings, *question_warnings],
     )
