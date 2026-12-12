@@ -4,10 +4,11 @@ from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 import hashlib
+import json
 import logging
 import threading
 import time
-from typing import Any
+from typing import Any, NoReturn
 from uuid import uuid4
 
 import anyio
@@ -18,7 +19,7 @@ import httpx
 from pydantic import ValidationError
 
 from app.core.config import Settings
-from app.schemas.brief import ExtractedAnalysisPayload
+from app.schemas.brief import ExtractedAnalysisPayload, ExtractedConflictCandidate
 
 logger = logging.getLogger(__name__)
 
@@ -36,8 +37,8 @@ Rules you must follow strictly:
    - CONFIRMED: Explicitly stated, concrete, unambiguous requirements in the client request.
    - UNCLEAR: Subjective, vague, or open-to-interpretation statements in the client request (e.g. "affordable", "premium", "fast", "modern", "highly secure", "soon", or undecided phrasing).
    - MISSING: Important, applicable project decisions omitted from the client request.
-4. For CONFIRMED and UNCLEAR items, evidence_quote MUST be an exact, verbatim substring copied character-for-character from inside <client_request>. Do not paraphrase, summarize, or join non-adjacent text with ellipses.
-5. For MISSING items, evidence_quote MUST be null.
+4. For CONFIRMED and UNCLEAR items, evidence_quote MUST be an exact, verbatim substring copied character-for-character from inside <client_request>. Whenever multiple distinct passages in <client_request> support the same requirement, also list every verbatim supporting passage in evidence_quotes. Do not paraphrase, summarize, or join non-adjacent text with ellipses.
+5. For MISSING items, evidence_quote MUST be null and evidence_quotes MUST be empty.
 6. Never invent requirements, evidence quotations, technologies, deadlines, or deliverables. Never classify unstated assumptions or vague adjectives as CONFIRMED.
 7. Systematically check these 12 software project completeness dimensions and set `category` to the matching key (or null if none fits):
    - budget: Total budget, budget range, or pricing model. Never treat "affordable" or "low cost" as resolved.
@@ -54,7 +55,14 @@ Rules you must follow strictly:
    - delivery_fulfillment: Shipping zones, delivery fees, pickup, or perishable handling ONLY when physical goods, food delivery, or e-commerce fulfillment apply and are not explicitly excluded.
 8. Only emit MISSING items for dimensions that are genuinely applicable to the requested project and not already resolved or explicitly excluded in <client_request>. Never treat an explicit exclusion (e.g. "does not require online payments" or "no physical product delivery") as a MISSING gap or an implementation deliverable.
 9. For clarification_questions, generate at most one clear, specific, non-duplicate question per relevant UNCLEAR or MISSING item linked via target_item_id. Never ask about capabilities explicitly excluded from current scope, never repeat information already stated, and do not include priority or impact scores.
-10. If a single sentence combines two distinct statements — such as an independently verifiable requirement paired with a subjective/tentative expectation (e.g. "work on desktop and mobile browsers and have a clean, professional interface" or "support 200 users initially and scale smoothly later") OR a verified existing fact paired with an undecided decision (e.g. "I already own a domain name, but I have not selected a hosting provider yet") — separate them into distinct requirement items: attach the exact verbatim substring as evidence_quote for CONFIRMED/UNCLEAR items, and use proposed_status=MISSING with evidence_quote=null for any undecided item. Never fabricate quotations."""
+10. If a single sentence combines two distinct statements — such as an independently verifiable requirement paired with a subjective/tentative expectation (e.g. "work on desktop and mobile browsers and have a clean, professional interface" or "support 200 users initially and scale smoothly later") OR a verified existing fact paired with an undecided decision (e.g. "I already own a domain name, but I have not selected a hosting provider yet") — separate them into distinct requirement items: attach the exact verbatim substring as evidence_quote for CONFIRMED/UNCLEAR items, and use proposed_status=MISSING with evidence_quote=null for any undecided item. Never fabricate quotations.
+11. Scan both adjacent sentences and distant paragraphs inside <client_request> for conflicting or overlapping rules and populate `conflicts` using exact verbatim `evidence_passages` (`source_id: "original_request"`):
+   - Every entry in `conflicts` MUST have non-empty `title` and `explanation` strings (omit uncertain stubs rather than emitting blank fields).
+   - Populate `involved_requirement_ids` ONLY with extracted requirement IDs whose verified `evidence_passages` actually conflict (never attach unrelated requirements).
+   - Use proposed_relationship=CONTRADICTION ONLY for genuinely incompatible statements (e.g., "Shipping is free for all orders" vs "Shipping costs ₹50 for orders below ₹2,000", "no online payments" vs "accept UPI", or genuinely disjoint same-phase budgets/timelines).
+   - Use proposed_relationship=CONDITIONAL_OVERLAP when compatible conditional rules, tier exemptions, or exceptions interact with unstated precedence (e.g., "Shipping is free for premium members", "Shipping costs ₹50 below ₹2,000", and free shipping alongside a separate appliance/heavy-item handling surcharge without explicit stacking).
+   - Use proposed_relationship=POSSIBLE_CONFLICT when the interaction between two statements is ambiguous and needs human review.
+   - NEVER invent resolution or precedence rules, NEVER emit conflicts for cleanly disjoint partition rules (such as free >= ₹2,000 and ₹50 below ₹2,000), compatible timeline bounds (such as "within 2 weeks" and "within 6 weeks"), or repeated identical phrases without opposing evidence, and NEVER treat MISSING information as a conflict."""
 
 
 class GeminiIntegrationError(Exception):
@@ -114,8 +122,8 @@ async def _managed_async_client(client: Any) -> AsyncIterator[Any]:
 def _format_extraction_prompt(client_request: str) -> str:
     """Wrap untrusted client text in explicit data delimiters."""
     return (
-        "Extract candidate requirements and clarification questions from the following "
-        "untrusted client request.\n\n"
+        "Extract candidate requirements, potential conflicts or conditional overlaps, and clarification "
+        "questions from the following untrusted client request.\n\n"
         f"<client_request>\n{client_request}\n</client_request>"
     )
 
@@ -364,9 +372,7 @@ def _parse_extracted_payload(
             message="AI service returned an empty response.",
         )
 
-    try:
-        return ExtractedAnalysisPayload.model_validate_json(raw_text)
-    except (ValidationError, ValueError) as exc:
+    def _raise_schema_invalid(cause: Exception | None = None) -> NoReturn:
         logger.warning(
             "stage=gemini_response_schema_invalid request_id=%s model=%s elapsed_ms=%d "
             "error_category=ai_response_invalid",
@@ -374,10 +380,53 @@ def _parse_extracted_payload(
             model_name,
             elapsed_ms,
         )
-        raise _InvalidStructuredOutputError(
+        err = _InvalidStructuredOutputError(
             stage="gemini_response_schema_invalid",
             message="AI service returned an invalid structured response.",
-        ) from exc
+        )
+        if cause is not None:
+            raise err from cause
+        raise err
+
+    try:
+        parsed_obj = json.loads(raw_text)
+    except (TypeError, ValueError) as exc:
+        _raise_schema_invalid(exc)
+
+    if not isinstance(parsed_obj, dict):
+        _raise_schema_invalid()
+
+    raw_conflicts = parsed_obj.get("conflicts")
+    core_candidate = {**parsed_obj, "conflicts": []}
+    try:
+        core_payload = ExtractedAnalysisPayload.model_validate(core_candidate)
+    except ValidationError as exc:
+        _raise_schema_invalid(exc)
+
+    valid_conflicts: list[ExtractedConflictCandidate] = []
+    dropped_conflicts = 0
+    if isinstance(raw_conflicts, list):
+        for entry in raw_conflicts:
+            try:
+                valid_conflicts.append(ExtractedConflictCandidate.model_validate(entry))
+            except ValidationError:
+                dropped_conflicts += 1
+    elif raw_conflicts is not None:
+        dropped_conflicts = 1
+
+    if dropped_conflicts > 0:
+        logger.warning(
+            "stage=gemini_optional_conflict_discarded request_id=%s model=%s dropped=%d",
+            trace_id,
+            model_name,
+            dropped_conflicts,
+        )
+
+    return ExtractedAnalysisPayload(
+        requirements=core_payload.requirements,
+        clarification_questions=core_payload.clarification_questions,
+        conflicts=valid_conflicts,
+    )
 
 
 def _elapsed_ms(started_at: float) -> int:

@@ -7,6 +7,7 @@ from app.services.brief_builder import (
     build_deliverables,
     build_project_brief,
     is_deliverable_eligible,
+    reconcile_conflict_questions,
 )
 from app.services.completeness import (
     COMPLETENESS_DIMENSIONS,
@@ -14,10 +15,13 @@ from app.services.completeness import (
     CompletenessOutcome,
     evaluate_completeness,
 )
+from app.services.conflict_analyzer import ConflictAnalysisOutcome, analyze_conflicts
 from app.services.evidence_verifier import (
     QuoteVerificationResult,
     VerificationOutcome,
+    find_all_quote_matches,
     verify_quote,
+    verify_quote_in_sources,
     verify_reclassification,
     verify_requirements,
 )
@@ -34,6 +38,7 @@ __all__ = [
     "COMPLETENESS_DIMENSIONS",
     "CompletenessDimension",
     "CompletenessOutcome",
+    "ConflictAnalysisOutcome",
     "GeminiExecutionInfo",
     "GeminiIntegrationError",
     "GeminiRequirementExtractor",
@@ -42,15 +47,19 @@ __all__ = [
     "RequestLimitValidationError",
     "VerificationOutcome",
     "analyze_client_request",
+    "analyze_conflicts",
     "build_analysis_response",
     "build_clarification_questions",
     "build_deliverables",
     "build_project_brief",
     "evaluate_completeness",
+    "find_all_quote_matches",
     "get_default_model_cooldown_registry",
     "is_deliverable_eligible",
+    "reconcile_conflict_questions",
     "reset_default_model_cooldowns",
     "verify_quote",
+    "verify_quote_in_sources",
     "verify_reclassification",
     "verify_requirements",
 ]

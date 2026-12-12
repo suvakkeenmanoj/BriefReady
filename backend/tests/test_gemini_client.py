@@ -889,3 +889,116 @@ def test_single_model_configuration_remains_compatible_without_self_lockout() ->
     result = asyncio.run(extractor.extract("Need an online booking portal."))
     assert result.requirements[0].title == "Single model ok"
     assert [c["model"] for c in fake_client.calls] == ["gemini-3.5-flash", "gemini-3.5-flash"]
+
+
+def test_extract_discards_malformed_optional_conflicts_while_preserving_valid_requirements(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Security Finding 2 & Minor 58: Bad optional conflicts[] entries are dropped safely without 502."""
+    secret_client_text = "SECRET_UNIQUE_CLIENT_QUOTE_42 Build an e-commerce store with online payments and COD."
+    payload = {
+        "requirements": [
+            {
+                "id": "req-1",
+                "title": "E-commerce storefront",
+                "description": "Online store for retail sales.",
+                "proposed_status": "CONFIRMED",
+                "evidence_quote": "Build an e-commerce store",
+            }
+        ],
+        "clarification_questions": [
+            {
+                "id": "q-1",
+                "question": "Which shipping zones will you cover?",
+                "target_item_id": "req-1",
+            }
+        ],
+        "conflicts": [
+            {
+                "id": "c-blank-title",
+                "title": "",
+                "proposed_relationship": "CONTRADICTION",
+                "explanation": "Should be discarded rather than triggering 502.",
+                "evidence_passages": [],
+            },
+            "not-a-dict",
+            {
+                "id": "c-bad-rel",
+                "title": "Bad Relationship Enum",
+                "proposed_relationship": "BOGUS_REL",
+                "explanation": "Invalid enum should be dropped individually.",
+                "evidence_passages": [],
+            },
+            {
+                "id": "c-valid",
+                "title": "Valid Conflict Entry",
+                "involved_requirement_ids": ["req-1"],
+                "proposed_relationship": "POSSIBLE_CONFLICT",
+                "explanation": "Valid optional conflict stays preserved.",
+                "evidence_passages": [
+                    {"source_id": "original_request", "quote": "online payments"},
+                    {"source_id": "original_request", "quote": "COD"},
+                ],
+            },
+        ],
+    }
+
+    async def fake_generate(**_):
+        return SimpleNamespace(text=json.dumps(payload))
+
+    fake_client = _make_fake_client(fake_generate)
+    extractor = GeminiRequirementExtractor(_settings(), client_factory=lambda _: fake_client)
+
+    with caplog.at_level(logging.WARNING):
+        result = asyncio.run(extractor.extract(secret_client_text))
+
+    assert len(fake_client.calls) == 1
+    assert len(result.requirements) == 1
+    assert result.requirements[0].id == "req-1"
+    assert len(result.clarification_questions) == 1
+    assert [c.id for c in result.conflicts] == ["c-valid"]
+    assert "stage=gemini_optional_conflict_discarded" in caplog.text
+    assert "dropped=3" in caplog.text
+    assert secret_client_text not in caplog.text
+    assert "super-secret-gemini-key" not in caplog.text
+
+    # Non-list conflicts field is also safely dropped without invalidating core requirements
+    async def non_list_conflicts(**_):
+        return SimpleNamespace(
+            text=json.dumps(
+                {
+                    "requirements": payload["requirements"],
+                    "clarification_questions": payload["clarification_questions"],
+                    "conflicts": "invalid-primitive",
+                }
+            )
+        )
+
+    non_list_result = asyncio.run(
+        GeminiRequirementExtractor(_settings(), client_factory=lambda _: _make_fake_client(non_list_conflicts)).extract(
+            secret_client_text
+        )
+    )
+    assert len(non_list_result.requirements) == 1
+    assert non_list_result.conflicts == []
+
+    # Invalid core requirement still strictly fails with 502 ai_response_invalid
+    async def bad_core_req(**_):
+        return SimpleNamespace(
+            text=json.dumps(
+                {
+                    "requirements": [{"title": "Missing status", "description": "desc", "proposed_status": "BOGUS"}],
+                    "clarification_questions": [],
+                    "conflicts": [payload["conflicts"][3]],
+                }
+            )
+        )
+
+    with pytest.raises(GeminiIntegrationError) as exc_info:
+        asyncio.run(
+            GeminiRequirementExtractor(_settings(), client_factory=lambda _: _make_fake_client(bad_core_req)).extract(
+                secret_client_text
+            )
+        )
+    assert exc_info.value.status_code == 502
+    assert exc_info.value.error_code == "ai_response_invalid"

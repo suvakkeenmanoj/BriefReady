@@ -8,7 +8,10 @@ from app.schemas import (
     AnalysisResponse,
     ClarificationQuestion,
     DeliverableItem,
+    EvidenceItem,
+    EvidenceSourceId,
     EvidenceStatus,
+    ExtractedRequirementCandidate,
     ProjectBrief,
     ReclassificationRequest,
     RequirementItem,
@@ -277,3 +280,164 @@ def test_analysis_response_enforces_cross_references_for_questions_and_deliverab
                 rendered_markdown="# Project Brief",
             ),
         )
+
+
+def test_evidence_item_enforces_offset_and_quote_invariants() -> None:
+    """EvidenceItem validates verified offset bounds, preserves slice whitespace, and forbids unverified offsets."""
+    valid = EvidenceItem(
+        source_id=EvidenceSourceId.ORIGINAL_REQUEST,
+        quote="  exact slice\n",
+        start_offset=2,
+        end_offset=15,
+        verification_status=EvidenceStatus.VERIFIED,
+    )
+    assert valid.quote == "  exact slice\n"
+    assert valid.source_id == EvidenceSourceId.ORIGINAL_REQUEST
+
+    with pytest.raises(ValidationError):
+        EvidenceItem(quote="   \n\t ", start_offset=0, end_offset=5)
+
+    with pytest.raises(ValidationError, match="start_offset < end_offset"):
+        EvidenceItem(quote="exact", start_offset=None, end_offset=5)
+
+    with pytest.raises(ValidationError, match="start_offset < end_offset"):
+        EvidenceItem(quote="exact", start_offset=5, end_offset=5)
+
+    with pytest.raises(ValidationError, match="start_offset < end_offset"):
+        EvidenceItem(quote="exact", start_offset=6, end_offset=3)
+
+    for non_verified in (EvidenceStatus.UNSUPPORTED, EvidenceStatus.NOT_APPLICABLE):
+        with pytest.raises(ValidationError, match="must not carry character offsets"):
+            EvidenceItem(
+                quote="exact",
+                start_offset=0,
+                end_offset=5,
+                verification_status=non_verified,
+            )
+
+
+def test_requirement_item_preserves_legacy_behavior_and_syncs_evidence_items() -> None:
+    """Legacy evidence_quote leaves evidence_items empty; non-empty evidence_items syncs cleanly."""
+    legacy = RequirementItem(
+        id="req-legacy",
+        title="Clinic booking",
+        description="Online clinic booking.",
+        status=RequirementStatus.CONFIRMED,
+        evidence_quote="booking website for our clinic",
+        evidence_status=EvidenceStatus.VERIFIED,
+    )
+    assert legacy.evidence_items == []
+
+    ev1 = EvidenceItem(
+        source_id=EvidenceSourceId.ORIGINAL_REQUEST,
+        quote="booking website",
+        start_offset=7,
+        end_offset=22,
+        verification_status=EvidenceStatus.VERIFIED,
+    )
+    ev2 = EvidenceItem(
+        source_id=EvidenceSourceId.LATEST_CLARIFICATION_RESPONSE,
+        quote="slot picker",
+        start_offset=0,
+        end_offset=11,
+        verification_status=EvidenceStatus.VERIFIED,
+    )
+    synced = RequirementItem(
+        id="req-multi",
+        title="Booking & slots",
+        description="Clinic booking and slots.",
+        status=RequirementStatus.CONFIRMED,
+        evidence_items=[ev1, ev2],
+    )
+    assert synced.evidence_quote == "booking website"
+    assert synced.evidence_status == EvidenceStatus.VERIFIED
+    assert len(synced.evidence_items) == 2
+
+    with pytest.raises(ValidationError, match="evidence_quote must match"):
+        RequirementItem(
+            id="req-mismatch",
+            title="Mismatch",
+            description="Mismatch quote.",
+            status=RequirementStatus.CONFIRMED,
+            evidence_quote="different quote",
+            evidence_status=EvidenceStatus.VERIFIED,
+            evidence_items=[ev1],
+        )
+
+    with pytest.raises(ValidationError, match="only VERIFIED"):
+        RequirementItem(
+            id="req-bad-ev",
+            title="Unverified item",
+            description="Unverified evidence item.",
+            status=RequirementStatus.UNCLEAR,
+            evidence_items=[
+                EvidenceItem(
+                    quote="slot picker",
+                    verification_status=EvidenceStatus.UNSUPPORTED,
+                )
+            ],
+        )
+
+    with pytest.raises(ValidationError, match="Missing requirements"):
+        RequirementItem(
+            id="req-missing-ev",
+            title="Missing",
+            description="Missing item.",
+            status=RequirementStatus.MISSING,
+            evidence_items=[ev1],
+        )
+
+
+def test_reclassification_propagates_and_clears_evidence_items() -> None:
+    """ReclassificationRequest preserves evidence_items on UNCLEAR<->CONFIRMED and clears on MISSING."""
+    ev = EvidenceItem(
+        source_id=EvidenceSourceId.ORIGINAL_REQUEST,
+        quote="booking website",
+        start_offset=7,
+        end_offset=22,
+        verification_status=EvidenceStatus.VERIFIED,
+    )
+    unclear = RequirementItem(
+        id="req-r1",
+        title="Booking site",
+        description="Online booking.",
+        status=RequirementStatus.UNCLEAR,
+        evidence_items=[ev],
+    )
+    confirmed = ReclassificationRequest(
+        item=unclear,
+        target_status=RequirementStatus.CONFIRMED,
+    ).apply()
+    assert confirmed.status == RequirementStatus.CONFIRMED
+    assert confirmed.evidence_items == [ev]
+    assert confirmed.evidence_quote == "booking website"
+
+    missing = ReclassificationRequest(
+        item=confirmed,
+        target_status=RequirementStatus.MISSING,
+    ).apply()
+    assert missing.status == RequirementStatus.MISSING
+    assert missing.evidence_items == []
+    assert missing.evidence_quote is None
+    assert missing.evidence_status == EvidenceStatus.NOT_APPLICABLE
+
+
+def test_extracted_requirement_candidate_accepts_evidence_quotes_list() -> None:
+    """Untrusted ExtractedRequirementCandidate accepts multi-quote arrays and null normalization."""
+    multi = ExtractedRequirementCandidate(
+        title="Payments",
+        description="Support UPI and Razorpay.",
+        proposed_status=RequirementStatus.CONFIRMED,
+        evidence_quote="accept UPI",
+        evidence_quotes=["integrate Razorpay"],
+    )
+    assert multi.evidence_quotes == ["integrate Razorpay"]
+
+    null_quotes = ExtractedRequirementCandidate(
+        title="Payments",
+        description="Support UPI.",
+        proposed_status=RequirementStatus.CONFIRMED,
+        evidence_quote="accept UPI",
+        evidence_quotes=None,  # type: ignore[arg-type]
+    )
+    assert null_quotes.evidence_quotes == []

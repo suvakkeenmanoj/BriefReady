@@ -421,3 +421,196 @@ def test_analyze_endpoint_fallback_preserves_verification_completeness_and_synth
     assert len(COMPLETENESS_DIMENSIONS) == 12
     assert len(body["clarification_questions"]) >= len(synthetic_gaps) + 1
     assert all("priority" not in q and "impact" not in q for q in body["clarification_questions"])
+
+
+def test_analyze_endpoint_m1_multi_passage_and_conflict_downgrade_with_single_llm_call(
+    test_settings: Settings,
+) -> None:
+    """POST /api/analyze populates multi-passage offsets, downgrades CONTRADICTION claims, and uses 1 LLM call."""
+    raw_request = (
+        "Build a storefront with searchable product catalog. "
+        "Customers can filter items in the searchable product catalog on mobile too.\n\n"
+        "The store must have no online payments.\n\n"
+        "On second thought, checkout must accept UPI."
+    )
+    ai_payload = {
+        "requirements": [
+            {
+                "id": "req-catalog",
+                "title": "Product Catalog",
+                "description": "Searchable product catalog with mobile filtering.",
+                "proposed_status": "CONFIRMED",
+                "evidence_quote": "searchable product catalog",
+                "evidence_quotes": [
+                    "filter items in the searchable product catalog on mobile too",
+                ],
+                "category": "functional_scope",
+            },
+            {
+                "id": "req-no-pay",
+                "title": "Exclude Online Payments",
+                "description": "Store excludes online payments.",
+                "proposed_status": "CONFIRMED",
+                "evidence_quote": "The store must have no online payments.",
+                "category": "payments",
+            },
+            {
+                "id": "req-upi",
+                "title": "UPI Checkout",
+                "description": "Accept UPI payments at checkout.",
+                "proposed_status": "CONFIRMED",
+                "evidence_quote": "checkout must accept UPI",
+                "category": "payments",
+            },
+        ],
+        "clarification_questions": [],
+        "conflicts": [
+            {
+                "id": "conf-pay",
+                "title": "No Online Payments vs. Accept UPI",
+                "involved_requirement_ids": ["req-no-pay", "req-upi"],
+                "proposed_relationship": "CONTRADICTION",
+                "explanation": "No online payments contradicts accepting UPI at checkout.",
+                "evidence_passages": [
+                    {"source_id": "original_request", "quote": "The store must have no online payments."},
+                    {"source_id": "original_request", "quote": "checkout must accept UPI"},
+                ],
+                "clarification_question": "Should online payments like UPI be enabled or excluded?",
+            }
+        ],
+    }
+    mock_client = _make_mock_client(
+        lambda **_: _async_return(SimpleNamespace(text=json.dumps(ai_payload)))
+    )
+
+    for client in _build_test_client(test_settings, lambda _: mock_client):
+        response = client.post("/api/analyze", json={"client_request": raw_request})
+
+    assert response.status_code == 200
+    assert mock_client.models_mock.call_count == 1
+    body = response.json()
+    by_id = {item["id"]: item for item in body["requirements"]}
+
+    # Multi-passage verified evidence with exact codepoint offsets
+    catalog_evs = by_id["req-catalog"]["evidence_items"]
+    assert len(catalog_evs) == 2
+    assert all(ev["source_id"] == "original_request" for ev in catalog_evs)
+    for ev in catalog_evs:
+        assert raw_request[ev["start_offset"] : ev["end_offset"]] == ev["quote"]
+
+    # Contradicted CONFIRMED requirements downgraded to UNCLEAR and excluded from brief/deliverables
+    assert by_id["req-no-pay"]["status"] == RequirementStatus.UNCLEAR
+    assert by_id["req-upi"]["status"] == RequirementStatus.UNCLEAR
+    deliverable_sources = {d["source_requirement_id"] for d in body["project_brief"]["deliverables"]}
+    assert deliverable_sources == {"req-catalog"}
+    assert "req-no-pay" not in deliverable_sources
+    assert "req-upi" not in deliverable_sources
+
+    # Conflict populated with bidirectional linked_question_id <-> linked_conflict_id
+    assert len(body["conflicts"]) >= 1
+    conflict = next(c for c in body["conflicts"] if c["conflict_id"] == "conf-pay")
+    assert conflict["relationship"] == "CONTRADICTION"
+    assert conflict["resolution_status"] == "UNRESOLVED"
+    q_by_id = {q["id"]: q for q in body["clarification_questions"]}
+    assert conflict["linked_question_id"] in q_by_id
+    assert q_by_id[conflict["linked_question_id"]]["linked_conflict_id"] == "conf-pay"
+
+
+def test_analyze_endpoint_conditional_overlap_and_l1_reconciliation_single_call(
+    test_settings: Settings,
+) -> None:
+    """Conditional shipping overlap emits CONDITIONAL_OVERLAP (NEEDS_REVIEW) and L1 prunes covered MISSING items."""
+    raw_request = (
+        "Build an appliance store accepting UPI and Razorpay. "
+        "Total budget is ₹80,000 and launch within 6 weeks. "
+        "Shipping is free for premium members. "
+        "Shipping costs ₹50 for orders below ₹2,000. "
+        "Large appliances have an additional ₹100 handling charge."
+    )
+    ai_payload = {
+        "requirements": [
+            {
+                "id": "req-store",
+                "title": "Appliance Store",
+                "description": "Online appliance store.",
+                "proposed_status": "CONFIRMED",
+                "evidence_quote": "appliance store",
+                "category": "functional_scope",
+            },
+            {
+                "id": "req-pay",
+                "title": "UPI and Razorpay",
+                "description": "Accept UPI and Razorpay payments.",
+                "proposed_status": "CONFIRMED",
+                "evidence_quote": "accepting UPI and Razorpay",
+                "category": "payments",
+            },
+            {
+                "id": "req-bud",
+                "title": "Project Budget",
+                "description": "Total budget is ₹80,000.",
+                "proposed_status": "CONFIRMED",
+                "evidence_quote": "Total budget is ₹80,000",
+                "category": "budget",
+            },
+            {
+                "id": "req-time",
+                "title": "Launch Timeline",
+                "description": "Launch within 6 weeks.",
+                "proposed_status": "CONFIRMED",
+                "evidence_quote": "launch within 6 weeks",
+                "category": "timeline_constraints",
+            },
+            {
+                "id": "req-false-miss-pay",
+                "title": "Payment Gateway",
+                "description": "Payment gateway unspecified.",
+                "proposed_status": "MISSING",
+                "evidence_quote": None,
+                "category": "payments",
+            },
+        ],
+        "clarification_questions": [],
+        "conflicts": [
+            {
+                "id": "conf-cond",
+                "title": "Shipping & Handling Rules Interaction",
+                "involved_requirement_ids": [],
+                "proposed_relationship": "CONTRADICTION",  # guardrail must convert to CONDITIONAL_OVERLAP
+                "explanation": "Premium free shipping, under-₹2,000 fee, and appliance handling charge overlap.",
+                "evidence_passages": [
+                    {"source_id": "original_request", "quote": "Shipping is free for premium members."},
+                    {"source_id": "original_request", "quote": "Shipping costs ₹50 for orders below ₹2,000."},
+                    {"source_id": "original_request", "quote": "Large appliances have an additional ₹100 handling charge."},
+                ],
+                "clarification_question": "Do premium members pay the ₹100 large appliance handling charge?",
+            }
+        ],
+    }
+    mock_client = _make_mock_client(
+        lambda **_: _async_return(SimpleNamespace(text=json.dumps(ai_payload)))
+    )
+
+    for client in _build_test_client(test_settings, lambda _: mock_client):
+        response = client.post("/api/analyze", json={"client_request": raw_request})
+
+    assert response.status_code == 200
+    assert mock_client.models_mock.call_count == 1
+    body = response.json()
+    by_id = {item["id"]: item for item in body["requirements"]}
+
+    # L1 reconciliation pruned false MISSING payment requirement & did not emit budget/payment gaps
+    assert "req-false-miss-pay" not in by_id
+    assert "req-gap-budget" not in by_id
+    assert "req-gap-payments" not in by_id
+    assert "req-gap-timeline_constraints" not in by_id
+
+    # Guardrail reclassified candidate CONTRADICTION -> CONDITIONAL_OVERLAP (NEEDS_REVIEW) with question link
+    assert len(body["conflicts"]) == 1
+    conf = body["conflicts"][0]
+    assert conf["relationship"] == "CONDITIONAL_OVERLAP"
+    assert conf["resolution_status"] == "NEEDS_REVIEW"
+    assert len(conf["evidence_items"]) == 3
+    q_by_id = {q["id"]: q for q in body["clarification_questions"]}
+    assert conf["linked_question_id"] in q_by_id
+    assert q_by_id[conf["linked_question_id"]]["linked_conflict_id"] == conf["conflict_id"]

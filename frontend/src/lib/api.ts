@@ -2,9 +2,15 @@ import type {
   AnalysisRequest,
   AnalysisResponse,
   ClarificationQuestion,
+  ConflictItem,
+  ConflictRelationship,
+  ConflictResolutionStatus,
   DeliverableItem,
   ErrorResponse,
+  EvidenceItem,
+  EvidenceSourceId,
   EvidenceStatus,
+  HighlightTarget,
   ProjectBrief,
   RequirementItem,
   RequirementStatus,
@@ -26,6 +32,23 @@ const VALID_EVIDENCE_STATUSES = new Set<EvidenceStatus>([
   "VERIFIED",
   "UNSUPPORTED",
   "NOT_APPLICABLE",
+]);
+
+const VALID_EVIDENCE_SOURCE_IDS = new Set<EvidenceSourceId>([
+  "original_request",
+  "latest_clarification_response",
+]);
+
+const VALID_CONFLICT_RELATIONSHIPS = new Set<ConflictRelationship>([
+  "CONTRADICTION",
+  "CONDITIONAL_OVERLAP",
+  "POSSIBLE_CONFLICT",
+]);
+
+const VALID_CONFLICT_RESOLUTION_STATUSES = new Set<ConflictResolutionStatus>([
+  "UNRESOLVED",
+  "RESOLVED",
+  "NEEDS_REVIEW",
 ]);
 
 export class ApiClientError extends Error {
@@ -89,6 +112,107 @@ function isStringArray(value: unknown): value is string[] {
   return Array.isArray(value) && value.every((entry) => typeof entry === "string");
 }
 
+export function isEvidenceItem(value: unknown): value is EvidenceItem {
+  if (!isRecord(value)) return false;
+  if (
+    typeof value.source_id !== "string" ||
+    !VALID_EVIDENCE_SOURCE_IDS.has(value.source_id as EvidenceSourceId) ||
+    typeof value.quote !== "string" ||
+    value.quote.trim().length === 0 ||
+    typeof value.verification_status !== "string" ||
+    !VALID_EVIDENCE_STATUSES.has(value.verification_status as EvidenceStatus)
+  ) {
+    return false;
+  }
+
+  if (value.verification_status === "VERIFIED") {
+    return (
+      typeof value.start_offset === "number" &&
+      Number.isInteger(value.start_offset) &&
+      value.start_offset >= 0 &&
+      typeof value.end_offset === "number" &&
+      Number.isInteger(value.end_offset) &&
+      value.start_offset < value.end_offset
+    );
+  }
+
+  return value.start_offset === null && value.end_offset === null;
+}
+
+export function isConflictItem(value: unknown): value is ConflictItem {
+  if (!isRecord(value)) return false;
+  return (
+    typeof value.conflict_id === "string" &&
+    value.conflict_id.trim().length > 0 &&
+    typeof value.title === "string" &&
+    value.title.trim().length > 0 &&
+    isStringArray(value.involved_requirement_ids) &&
+    typeof value.relationship === "string" &&
+    VALID_CONFLICT_RELATIONSHIPS.has(value.relationship as ConflictRelationship) &&
+    typeof value.explanation === "string" &&
+    value.explanation.trim().length > 0 &&
+    Array.isArray(value.evidence_items) &&
+    value.evidence_items.length >= 2 &&
+    value.evidence_items.every(
+      (entry) => isEvidenceItem(entry) && entry.verification_status === "VERIFIED"
+    ) &&
+    typeof value.resolution_status === "string" &&
+    VALID_CONFLICT_RESOLUTION_STATUSES.has(
+      value.resolution_status as ConflictResolutionStatus
+    ) &&
+    (value.linked_question_id === null || typeof value.linked_question_id === "string")
+  );
+}
+
+export function formatEvidenceSourceLabel(sourceId: EvidenceSourceId): string {
+  return sourceId === "latest_clarification_response"
+    ? "Latest clarification"
+    : "Original request";
+}
+
+export function extractHighlightSegments(
+  text: string,
+  target: HighlightTarget | null
+): { before: string; match: string; after: string } | null {
+  if (!target || !target.quote) {
+    return null;
+  }
+
+  if (
+    target.start_offset !== null &&
+    target.end_offset !== null &&
+    Number.isInteger(target.start_offset) &&
+    Number.isInteger(target.end_offset)
+  ) {
+    const codepoints = Array.from(text);
+    if (
+      target.start_offset >= 0 &&
+      target.start_offset < target.end_offset &&
+      target.end_offset <= codepoints.length
+    ) {
+      const candidate = codepoints.slice(target.start_offset, target.end_offset).join("");
+      if (candidate === target.quote) {
+        return {
+          before: codepoints.slice(0, target.start_offset).join(""),
+          match: candidate,
+          after: codepoints.slice(target.end_offset).join(""),
+        };
+      }
+    }
+  }
+
+  const idx = text.indexOf(target.quote);
+  if (idx === -1) {
+    return null;
+  }
+
+  return {
+    before: text.slice(0, idx),
+    match: text.slice(idx, idx + target.quote.length),
+    after: text.slice(idx + target.quote.length),
+  };
+}
+
 function isRequirementItem(value: unknown): value is RequirementItem {
   if (!isRecord(value)) return false;
   return (
@@ -100,6 +224,8 @@ function isRequirementItem(value: unknown): value is RequirementItem {
     (value.evidence_quote === null || typeof value.evidence_quote === "string") &&
     typeof value.evidence_status === "string" &&
     VALID_EVIDENCE_STATUSES.has(value.evidence_status as EvidenceStatus) &&
+    (value.evidence_items === undefined ||
+      (Array.isArray(value.evidence_items) && value.evidence_items.every(isEvidenceItem))) &&
     (value.evidence_note === null || typeof value.evidence_note === "string")
   );
 }
@@ -111,7 +237,10 @@ function isClarificationQuestion(value: unknown): value is ClarificationQuestion
     typeof value.question === "string" &&
     typeof value.target_item_id === "string" &&
     (value.target_status === "UNCLEAR" || value.target_status === "MISSING") &&
-    (value.rationale === null || typeof value.rationale === "string")
+    (value.rationale === null || typeof value.rationale === "string") &&
+    (value.linked_conflict_id === undefined ||
+      value.linked_conflict_id === null ||
+      typeof value.linked_conflict_id === "string")
   );
 }
 
@@ -146,6 +275,8 @@ export function isAnalysisResponse(value: unknown): value is AnalysisResponse {
     value.requirements.every(isRequirementItem) &&
     Array.isArray(value.clarification_questions) &&
     value.clarification_questions.every(isClarificationQuestion) &&
+    (value.conflicts === undefined ||
+      (Array.isArray(value.conflicts) && value.conflicts.every(isConflictItem))) &&
     isProjectBrief(value.project_brief) &&
     isStringArray(value.warnings)
   );

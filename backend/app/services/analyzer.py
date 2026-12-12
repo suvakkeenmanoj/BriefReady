@@ -5,12 +5,14 @@ import time
 from uuid import uuid4
 
 from app.core.config import Settings
-from app.schemas.brief import AnalysisRequest, AnalysisResponse
+from app.schemas.brief import AnalysisRequest, AnalysisResponse, EvidenceSourceId
 from app.services.brief_builder import (
     build_clarification_questions,
     build_project_brief,
+    reconcile_conflict_questions,
 )
 from app.services.completeness import evaluate_completeness
+from app.services.conflict_analyzer import analyze_conflicts
 from app.services.evidence_verifier import verify_requirements
 from app.services.gemini_client import GeminiRequirementExtractor
 
@@ -61,9 +63,16 @@ async def analyze_client_request(
     )
 
     verification = verify_requirements(verbatim_request, extracted_payload.requirements)
+    conflict_outcome = analyze_conflicts(
+        {EvidenceSourceId.ORIGINAL_REQUEST.value: verbatim_request},
+        verification.requirements,
+        extracted_payload.conflicts,
+        id_mapping=verification.id_mapping,
+        category_by_id=verification.category_by_id,
+    )
     completeness = evaluate_completeness(
         original_request=verbatim_request,
-        verified_requirements=verification.requirements,
+        verified_requirements=conflict_outcome.requirements,
         category_by_id=verification.category_by_id,
     )
     questions, question_warnings = build_clarification_questions(
@@ -71,7 +80,12 @@ async def analyze_client_request(
         candidates=extracted_payload.clarification_questions,
         id_mapping=verification.id_mapping,
         suggested_questions=completeness.suggested_questions,
+        category_by_id=verification.category_by_id,
+        conflicts=conflict_outcome.conflicts,
+        conflict_target_by_id=conflict_outcome.conflict_target_by_id,
+        conflict_questions=conflict_outcome.suggested_questions,
     )
+    linked_conflicts = reconcile_conflict_questions(conflict_outcome.conflicts, questions)
     brief = build_project_brief(
         completeness.requirements,
         category_by_id=verification.category_by_id,
@@ -83,12 +97,13 @@ async def analyze_client_request(
     fallback_used = bool(getattr(execution_info, "fallback_used", False))
     logger.info(
         "stage=analysis_complete request_id=%s elapsed_ms=%d model=%s fallback_used=%s "
-        "requirements=%d questions=%d deliverables=%d",
+        "requirements=%d conflicts=%d questions=%d deliverables=%d",
         request_id,
         elapsed_ms,
         selected_model,
         fallback_used,
         len(completeness.requirements),
+        len(linked_conflicts),
         len(questions),
         len(brief.deliverables),
     )
@@ -97,6 +112,7 @@ async def analyze_client_request(
         original_request=verbatim_request,
         requirements=completeness.requirements,
         clarification_questions=questions,
+        conflicts=linked_conflicts,
         project_brief=brief,
-        warnings=[*verification.warnings, *question_warnings],
+        warnings=[*verification.warnings, *conflict_outcome.warnings, *question_warnings],
     )

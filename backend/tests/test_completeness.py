@@ -9,12 +9,20 @@ import pytest
 from app.core.config import Settings
 from app.schemas import (
     AnalysisRequest,
+    EvidenceItem,
+    EvidenceSourceId,
     EvidenceStatus,
     RequirementItem,
     RequirementStatus,
 )
 from app.services.analyzer import analyze_client_request
-from app.services.completeness import COMPLETENESS_DIMENSIONS, evaluate_completeness
+from app.services.brief_builder import build_clarification_questions
+from app.services.completeness import (
+    COMPLETENESS_DIMENSIONS,
+    evaluate_completeness,
+    infer_requirement_dimension,
+    infer_requirement_subfacet,
+)
 from app.services.evidence_verifier import verify_reclassification
 from app.services.gemini_client import GeminiRequirementExtractor
 
@@ -2119,3 +2127,1071 @@ def test_role_and_integration_guardrails_retain_questions_when_genuinely_unclear
         {"r1": "functional_scope"},
     )
     assert "req-gap-integrations" in {r.id for r in generic_notif.requirements}
+
+
+def test_l1_semantic_coverage_for_exclusive_online_payments_timelines_budgets_hosts_and_single_role() -> None:
+    """L1 semantic coverage resolves clearly stated policies without breaking bare Round 2 checks."""
+    # Policy-scoped online payments only covers payments; bare 'online payments' stays uncovered
+    only_online = evaluate_completeness(
+        "Build an online store for digital books. We accept online payments only.",
+        [
+            RequirementItem(
+                id="r-pay",
+                title="Payment Policy",
+                description="Customers pay online only.",
+                status=RequirementStatus.CONFIRMED,
+                evidence_quote="accept online payments only",
+                evidence_status=EvidenceStatus.VERIFIED,
+            )
+        ],
+    )
+    assert "req-gap-payments" not in {r.id for r in only_online.requirements}
+
+    # Written-out timeline, release date, spend limit, Cloudflare / internal servers, single-role internal tool
+    full_internal = (
+        "Build an internal inventory tool for warehouse staff only. "
+        "Spend limit is ₹75,000 and we need to launch within two weeks. "
+        "Deploy on Cloudflare Pages."
+    )
+    internal_outcome = evaluate_completeness(
+        full_internal,
+        [
+            RequirementItem(
+                id="r-tool",
+                title="Warehouse Inventory Tool",
+                description="Internal tool for warehouse staff only.",
+                status=RequirementStatus.CONFIRMED,
+                evidence_quote="internal inventory tool for warehouse staff only",
+                evidence_status=EvidenceStatus.VERIFIED,
+            )
+        ],
+    )
+    internal_ids = {r.id for r in internal_outcome.requirements}
+    assert "req-gap-budget" not in internal_ids
+    assert "req-gap-timeline_constraints" not in internal_ids
+    assert "req-gap-users_roles" not in internal_ids
+    assert "req-gap-infrastructure_hosting" not in internal_ids
+
+    release_outcome = evaluate_completeness(
+        "Build a booking site. Release date is 15 May and it will be hosted on internal servers.",
+        [],
+    )
+    release_ids = {r.id for r in release_outcome.requirements}
+    assert "req-gap-timeline_constraints" not in release_ids
+    assert "req-gap-infrastructure_hosting" not in release_ids
+
+
+def test_l1_clause_scoped_payment_deferral_preserves_concrete_payment_clauses() -> None:
+    """Unrelated 'and maybe ... later' subclauses do not negate concrete payment methods."""
+    mixed_clause = evaluate_completeness(
+        "Build an online shop. Accept Razorpay and maybe add gift cards later.",
+        [],
+    )
+    assert "req-gap-payments" not in {r.id for r in mixed_clause.requirements}
+
+    deferred_payment = evaluate_completeness(
+        "Build an online shop. Maybe accept Razorpay and Stripe later.",
+        [],
+    )
+    assert "req-gap-payments" in {r.id for r in deferred_payment.requirements}
+
+
+def test_l1_prunes_redundant_gemini_missing_items_without_dropping_real_gaps_or_subfacets() -> None:
+    """Redundant MISSING items already satisfied by verified multi-passage evidence are pruned cleanly."""
+    request = (
+        "Build an online store. Accept UPI and Razorpay. Spend limit is ₹75,000. "
+        "I already own a domain name."
+    )
+    verified = [
+        RequirementItem(
+            id="r-pay",
+            title="Checkout Gateways",
+            description="Support checkout gateways.",
+            status=RequirementStatus.CONFIRMED,
+            evidence_items=[
+                EvidenceItem(
+                    source_id=EvidenceSourceId.ORIGINAL_REQUEST,
+                    quote="Accept UPI and Razorpay",
+                    start_offset=23,
+                    end_offset=46,
+                    verification_status=EvidenceStatus.VERIFIED,
+                )
+            ],
+        ),
+        RequirementItem(
+            id="r-bud",
+            title="Financial Cap",
+            description="Client stated total spend limit.",
+            status=RequirementStatus.CONFIRMED,
+            evidence_items=[
+                EvidenceItem(
+                    source_id=EvidenceSourceId.ORIGINAL_REQUEST,
+                    quote="Spend limit is ₹75,000",
+                    start_offset=48,
+                    end_offset=70,
+                    verification_status=EvidenceStatus.VERIFIED,
+                )
+            ],
+        ),
+        RequirementItem(
+            id="r-dom",
+            title="Registered Domain",
+            description="Client owns domain name.",
+            status=RequirementStatus.CONFIRMED,
+            evidence_quote="already own a domain name",
+            evidence_status=EvidenceStatus.VERIFIED,
+        ),
+        RequirementItem(
+            id="r-dup-pay",
+            title="Payment Gateway",
+            description="Payment provider missing.",
+            status=RequirementStatus.MISSING,
+            evidence_quote=None,
+            evidence_status=EvidenceStatus.NOT_APPLICABLE,
+        ),
+        RequirementItem(
+            id="r-dup-bud",
+            title="Project Budget",
+            description="Budget missing.",
+            status=RequirementStatus.MISSING,
+            evidence_quote=None,
+            evidence_status=EvidenceStatus.NOT_APPLICABLE,
+        ),
+        RequirementItem(
+            id="r-real-host",
+            title="Hosting Provider Selection",
+            description="Where to host the store is unspecified.",
+            status=RequirementStatus.MISSING,
+            evidence_quote=None,
+            evidence_status=EvidenceStatus.NOT_APPLICABLE,
+        ),
+    ]
+
+    assert infer_requirement_subfacet(verified[0]) == "payments"
+    assert infer_requirement_dimension(verified[1]) == "budget"
+    assert infer_requirement_subfacet(verified[2], {"r-dom": "infrastructure_hosting"}) == "domain_ownership"
+    assert infer_requirement_dimension(verified[2], {"r-dom": "infrastructure_hosting"}) == "infrastructure_hosting"
+
+    outcome = evaluate_completeness(
+        request,
+        verified,
+        category_by_id={"r-dom": "infrastructure_hosting"},
+    )
+    ids = {item.id for item in outcome.requirements}
+    assert "r-dup-pay" not in ids
+    assert "r-dup-bud" not in ids
+    assert "req-gap-payments" not in ids
+    assert "req-gap-budget" not in ids
+    assert "r-real-host" in ids
+    assert "req-gap-infrastructure_hosting" not in ids
+
+
+def test_railway_subject_keeps_hosting_gap_while_railway_hosting_satisfies_it() -> None:
+    """Minor 163/373: transport subjects mentioning Railway keep hosting open; PaaS hosting satisfies it."""
+    ticket_app = evaluate_completeness(
+        "Build an app for railway ticket reservations.",
+        [],
+    )
+    assert "req-gap-infrastructure_hosting" in {r.id for r in ticket_app.requirements}
+
+    rail_services = evaluate_completeness(
+        "Build a portal for Indian railway services and booking.",
+        [],
+    )
+    assert "req-gap-infrastructure_hosting" in {r.id for r in rail_services.requirements}
+
+    deploy_railway = evaluate_completeness(
+        "Build a booking portal and deploy on Railway.",
+        [],
+    )
+    assert "req-gap-infrastructure_hosting" not in {r.id for r in deploy_railway.requirements}
+
+    use_railway_hosting = evaluate_completeness(
+        "Build a booking portal and use Railway hosting for this app.",
+        [],
+    )
+    assert "req-gap-infrastructure_hosting" not in {r.id for r in use_railway_hosting.requirements}
+
+
+@pytest.mark.parametrize(
+    ("request_text", "expected_gap_open"),
+    [
+        ("Build an online shop. Accept Razorpay, maybe.", True),
+        ("Build an online shop. Accept Razorpay, not yet decided.", True),
+        ("Build an online shop. We have not yet selected Razorpay.", True),
+        ("Build an online shop. Accept Razorpay, we might skip it.", True),
+        ("Build an online shop. Accept Razorpay, TBD.", True),
+        ("Build an online shop. Accept UPI, or maybe Razorpay.", True),
+        ("Build an online shop. Accept Razorpay for a while, maybe later.", True),
+        ("Build an online shop. Accept Razorpay, maybe add gift cards later.", False),
+        ("Build an online shop. Accept Razorpay and maybe add gift cards later.", False),
+    ],
+)
+def test_trailing_payment_qualifier_keeps_payment_gap_open(
+    request_text: str,
+    expected_gap_open: bool,
+) -> None:
+    """Minor 1098-1099 & 129: trailing qualifiers/reversals keep payments uncovered; additive proposals split cleanly."""
+    outcome = evaluate_completeness(request_text, [])
+    has_gap = "req-gap-payments" in {r.id for r in outcome.requirements}
+    assert has_gap is expected_gap_open
+
+
+def test_unclear_item_does_not_prune_distinct_missing_requirement_in_same_dimension() -> None:
+    """Major #5: UNCLEAR items and single-facet CONFIRMED facts never prune distinct undecided MISSING items."""
+    # 1. UNCLEAR delivery fee + MISSING courier partners -> preserve MISSING courier without synthetic duplicate
+    delivery_outcome = evaluate_completeness(
+        "Build an e-commerce store. Customers will pay online.",
+        [
+            RequirementItem(
+                id="req-del-fee",
+                title="Delivery Fees",
+                description="Delivery fees need clarification.",
+                status=RequirementStatus.UNCLEAR,
+                evidence_quote="e-commerce store",
+                evidence_status=EvidenceStatus.VERIFIED,
+            ),
+            RequirementItem(
+                id="req-courier",
+                title="Courier Partners",
+                description="Courier partners and serviceable zones are unspecified.",
+                status=RequirementStatus.MISSING,
+                evidence_quote=None,
+                evidence_status=EvidenceStatus.NOT_APPLICABLE,
+            ),
+        ],
+        category_by_id={"req-del-fee": "delivery_fulfillment", "req-courier": "delivery_fulfillment"},
+    )
+    delivery_ids = {r.id for r in delivery_outcome.requirements}
+    assert "req-courier" in delivery_ids
+    assert "req-gap-delivery_fulfillment" not in delivery_ids
+
+    # 2. Partial CONFIRMED delivery (zones + charges only, no courier method) preserves MISSING courier selection
+    partial_delivery = evaluate_completeness(
+        "Build an e-commerce store. Ship nationwide with flat ₹50 shipping.",
+        [
+            RequirementItem(
+                id="req-zones",
+                title="Shipping Coverage",
+                description="Ship nationwide.",
+                status=RequirementStatus.CONFIRMED,
+                evidence_quote="Ship nationwide",
+                evidence_status=EvidenceStatus.VERIFIED,
+            ),
+            RequirementItem(
+                id="req-flat",
+                title="Shipping Charges",
+                description="Flat ₹50 shipping fee.",
+                status=RequirementStatus.CONFIRMED,
+                evidence_quote="flat ₹50 shipping",
+                evidence_status=EvidenceStatus.VERIFIED,
+            ),
+            RequirementItem(
+                id="req-courier-partner",
+                title="Courier Partners Selection",
+                description="Which courier partner will deliver orders?",
+                status=RequirementStatus.MISSING,
+                evidence_quote=None,
+                evidence_status=EvidenceStatus.NOT_APPLICABLE,
+            ),
+        ],
+        category_by_id={
+            "req-zones": "delivery_fulfillment",
+            "req-flat": "delivery_fulfillment",
+            "req-courier-partner": "delivery_fulfillment",
+        },
+    )
+    assert "req-courier-partner" in {r.id for r in partial_delivery.requirements}
+
+    # 3. CONFIRMED UPI preserves MISSING refund window while pruning duplicate broad Payment Gateway item
+    pay_confirmed_partial = evaluate_completeness(
+        "Build an e-commerce store accepting UPI.",
+        [
+            RequirementItem(
+                id="req-upi",
+                title="UPI Payments",
+                description="Accept UPI payments.",
+                status=RequirementStatus.CONFIRMED,
+                evidence_quote="accepting UPI",
+                evidence_status=EvidenceStatus.VERIFIED,
+            ),
+            RequirementItem(
+                id="req-refund",
+                title="Refund Window Policy",
+                description="Refund and cancellation policy is unspecified.",
+                status=RequirementStatus.MISSING,
+                evidence_quote=None,
+                evidence_status=EvidenceStatus.NOT_APPLICABLE,
+            ),
+            RequirementItem(
+                id="req-dup-gateway",
+                title="Payment Gateway",
+                description="Payment gateway provider unspecified.",
+                status=RequirementStatus.MISSING,
+                evidence_quote=None,
+                evidence_status=EvidenceStatus.NOT_APPLICABLE,
+            ),
+        ],
+        category_by_id={
+            "req-upi": "payments",
+            "req-refund": "payments",
+            "req-dup-gateway": "payments",
+        },
+    )
+    pay_ids = {r.id for r in pay_confirmed_partial.requirements}
+    assert "req-refund" in pay_ids
+    assert "req-dup-gateway" not in pay_ids
+
+    # 4. UNCLEAR payment sub-topic preserves MISSING Payment gateway selection
+    pay_unclear_sibling = evaluate_completeness(
+        "Build an online store.",
+        [
+            RequirementItem(
+                id="req-tax",
+                title="Checkout tax uncertainty",
+                description="Tax calculation approach is unclear.",
+                status=RequirementStatus.UNCLEAR,
+                evidence_quote="online store",
+                evidence_status=EvidenceStatus.VERIFIED,
+            ),
+            RequirementItem(
+                id="req-gateway",
+                title="Payment gateway selection",
+                description="Payment gateway not yet chosen.",
+                status=RequirementStatus.MISSING,
+                evidence_quote=None,
+                evidence_status=EvidenceStatus.NOT_APPLICABLE,
+            ),
+        ],
+        category_by_id={"req-tax": "payments", "req-gateway": "payments"},
+    )
+    assert "req-gateway" in {r.id for r in pay_unclear_sibling.requirements}
+
+    # 5. Sub-decision & concrete guards across security, design, hosting, and integrations
+    multi_dim_outcome = evaluate_completeness(
+        (
+            "Build a portal with GDPR compliance, responsive layout, existing DNS records, "
+            "WhatsApp notifications, and may add CRM later."
+        ),
+        [
+            RequirementItem(
+                id="r-gdpr",
+                title="GDPR Compliance",
+                description="Must comply with GDPR.",
+                status=RequirementStatus.CONFIRMED,
+                evidence_quote="GDPR compliance",
+                evidence_status=EvidenceStatus.VERIFIED,
+            ),
+            RequirementItem(
+                id="r-mfa-miss",
+                title="SSO and MFA Policy",
+                description="Whether SSO and MFA are required is unspecified.",
+                status=RequirementStatus.MISSING,
+                evidence_quote=None,
+                evidence_status=EvidenceStatus.NOT_APPLICABLE,
+            ),
+            RequirementItem(
+                id="r-ux",
+                title="Responsive Layout",
+                description="Responsive layout required.",
+                status=RequirementStatus.CONFIRMED,
+                evidence_quote="responsive layout",
+                evidence_status=EvidenceStatus.VERIFIED,
+            ),
+            RequirementItem(
+                id="r-brand-miss",
+                title="Brand Guidelines",
+                description="Brand guidelines and visual assets are missing.",
+                status=RequirementStatus.MISSING,
+                evidence_quote=None,
+                evidence_status=EvidenceStatus.NOT_APPLICABLE,
+            ),
+            RequirementItem(
+                id="r-dns",
+                title="Existing DNS Records",
+                description="Existing DNS records are managed internally.",
+                status=RequirementStatus.CONFIRMED,
+                evidence_quote="existing DNS records",
+                evidence_status=EvidenceStatus.VERIFIED,
+            ),
+            RequirementItem(
+                id="r-host-miss",
+                title="Hosting Provider Selection",
+                description="Where to host is undecided.",
+                status=RequirementStatus.MISSING,
+                evidence_quote=None,
+                evidence_status=EvidenceStatus.NOT_APPLICABLE,
+            ),
+            RequirementItem(
+                id="r-wa",
+                title="WhatsApp Notifications",
+                description="Send WhatsApp notifications.",
+                status=RequirementStatus.CONFIRMED,
+                evidence_quote="WhatsApp notifications",
+                evidence_status=EvidenceStatus.VERIFIED,
+            ),
+            RequirementItem(
+                id="r-email-miss",
+                title="Email Notification Provider",
+                description="Email notification provider not specified.",
+                status=RequirementStatus.MISSING,
+                evidence_quote=None,
+                evidence_status=EvidenceStatus.NOT_APPLICABLE,
+            ),
+            RequirementItem(
+                id="r-crm-miss",
+                title="CRM Sync",
+                description="CRM sync scope not confirmed.",
+                status=RequirementStatus.MISSING,
+                evidence_quote=None,
+                evidence_status=EvidenceStatus.NOT_APPLICABLE,
+            ),
+        ],
+        category_by_id={
+            "r-gdpr": "security_privacy",
+            "r-mfa-miss": "security_privacy",
+            "r-ux": "design_ux",
+            "r-brand-miss": "design_ux",
+            "r-dns": "infrastructure_hosting",
+            "r-host-miss": "infrastructure_hosting",
+            "r-wa": "integrations",
+            "r-email-miss": "integrations",
+            "r-crm-miss": "integrations",
+        },
+    )
+    multi_ids = {r.id for r in multi_dim_outcome.requirements}
+    assert {"r-mfa-miss", "r-brand-miss", "r-host-miss", "r-email-miss", "r-crm-miss"}.issubset(
+        multi_ids
+    )
+
+
+def test_order_tracking_and_domain_missing_keep_separate_logistics_and_hosting_questions() -> None:
+    """Major #6 & domain sibling: tracking and domain ownership MISSING items stay separate from logistics/hosting prompts."""
+    store_request = "Build an online store selling books with UPI payments."
+    tracking_missing = RequirementItem(
+        id="req-track",
+        title="Order Tracking Functionality",
+        description="Clarify what order tracking capabilities customers need.",
+        status=RequirementStatus.MISSING,
+        evidence_quote=None,
+        evidence_status=EvidenceStatus.NOT_APPLICABLE,
+    )
+    store_item = RequirementItem(
+        id="req-store",
+        title="Online Storefront",
+        description="Sell books online with UPI.",
+        status=RequirementStatus.CONFIRMED,
+        evidence_quote="online store selling books with UPI payments",
+        evidence_status=EvidenceStatus.VERIFIED,
+    )
+
+    outcome = evaluate_completeness(store_request, [store_item, tracking_missing])
+    assert "req-track" not in outcome.suggested_questions
+    assert "req-gap-delivery_fulfillment" in outcome.suggested_questions
+
+    questions, _ = build_clarification_questions(
+        outcome.requirements,
+        suggested_questions=outcome.suggested_questions,
+    )
+    by_target = {q.target_item_id: q.question for q in questions}
+    assert "req-track" in by_target
+    assert "req-gap-delivery_fulfillment" in by_target
+    assert "order tracking functionality" in by_target["req-track"].lower()
+    assert "shipping coverage" in by_target["req-gap-delivery_fulfillment"].lower()
+
+    # Sibling: MISSING domain ownership (both category-less and categorized) stays separate from hosting gap
+    for domain_cat in ({}, {"req-dom": "infrastructure_hosting"}):
+        domain_missing = RequirementItem(
+            id="req-dom",
+            title="Domain Ownership",
+            description="Clarify domain ownership details.",
+            status=RequirementStatus.MISSING,
+            evidence_quote=None,
+            evidence_status=EvidenceStatus.NOT_APPLICABLE,
+        )
+        host_outcome = evaluate_completeness(
+            "Build a company booking portal.",
+            [domain_missing],
+            category_by_id=domain_cat,
+        )
+        assert "req-dom" not in host_outcome.suggested_questions
+        assert "req-gap-infrastructure_hosting" in host_outcome.suggested_questions
+        host_questions, _ = build_clarification_questions(
+            host_outcome.requirements,
+            suggested_questions=host_outcome.suggested_questions,
+            category_by_id=domain_cat,
+        )
+        host_by_target = {q.target_item_id: q.question for q in host_questions}
+        assert "req-dom" in host_by_target
+        assert "req-gap-infrastructure_hosting" in host_by_target
+        assert host_by_target["req-dom"] != host_by_target["req-gap-infrastructure_hosting"]
+
+
+def test_l1_pruning_uses_secondary_evidence_items_passages_not_only_primary_quote() -> None:
+    """Nitpick 2210-2218: pruning inspects secondary evidence_items passages even when primary quote & request are neutral."""
+    neutral_request = "Build a portal for our team."
+    ev_pay_primary = EvidenceItem(
+        source_id=EvidenceSourceId.ORIGINAL_REQUEST,
+        quote="Build a portal",
+        start_offset=0,
+        end_offset=14,
+        verification_status=EvidenceStatus.VERIFIED,
+    )
+    ev_pay_secondary = EvidenceItem(
+        source_id=EvidenceSourceId.LATEST_CLARIFICATION_RESPONSE,
+        quote="Accept UPI and Razorpay",
+        start_offset=0,
+        end_offset=23,
+        verification_status=EvidenceStatus.VERIFIED,
+    )
+    ev_bud_primary = EvidenceItem(
+        source_id=EvidenceSourceId.ORIGINAL_REQUEST,
+        quote="Agreed project terms",
+        start_offset=0,
+        end_offset=20,
+        verification_status=EvidenceStatus.VERIFIED,
+    )
+    ev_bud_secondary = EvidenceItem(
+        source_id=EvidenceSourceId.LATEST_CLARIFICATION_RESPONSE,
+        quote="Spend limit is ₹75,000",
+        start_offset=0,
+        end_offset=22,
+        verification_status=EvidenceStatus.VERIFIED,
+    )
+    dup_pay = RequirementItem(
+        id="r-dup-pay",
+        title="Payment Gateway",
+        description="Payment provider missing.",
+        status=RequirementStatus.MISSING,
+        evidence_quote=None,
+        evidence_status=EvidenceStatus.NOT_APPLICABLE,
+    )
+    dup_bud = RequirementItem(
+        id="r-dup-bud",
+        title="Project Budget",
+        description="Budget missing.",
+        status=RequirementStatus.MISSING,
+        evidence_quote=None,
+        evidence_status=EvidenceStatus.NOT_APPLICABLE,
+    )
+
+    without_secondary = evaluate_completeness(
+        neutral_request,
+        [
+            RequirementItem(
+                id="r-pay",
+                title="Portal checkout capability",
+                description="Confirmed capability.",
+                status=RequirementStatus.CONFIRMED,
+                evidence_items=[ev_pay_primary],
+            ),
+            RequirementItem(
+                id="r-bud",
+                title="Commercial agreement",
+                description="Agreed project terms.",
+                status=RequirementStatus.CONFIRMED,
+                evidence_items=[ev_bud_primary],
+            ),
+            dup_pay,
+            dup_bud,
+        ],
+    )
+    assert {"r-dup-pay", "r-dup-bud"}.issubset({r.id for r in without_secondary.requirements})
+
+    with_secondary = evaluate_completeness(
+        neutral_request,
+        [
+            RequirementItem(
+                id="r-pay",
+                title="Portal checkout capability",
+                description="Confirmed capability.",
+                status=RequirementStatus.CONFIRMED,
+                evidence_items=[ev_pay_primary, ev_pay_secondary],
+            ),
+            RequirementItem(
+                id="r-bud",
+                title="Commercial agreement",
+                description="Agreed project terms.",
+                status=RequirementStatus.CONFIRMED,
+                evidence_items=[ev_bud_primary, ev_bud_secondary],
+            ),
+            dup_pay,
+            dup_bud,
+        ],
+    )
+    with_sec_ids = {r.id for r in with_secondary.requirements}
+    assert "r-dup-pay" not in with_sec_ids
+    assert "r-dup-bud" not in with_sec_ids
+
+
+def test_confirmed_upi_preserves_missing_stripe_integration() -> None:
+    """CONFIRMED UPI payments must not prune a distinct MISSING Stripe Integration item."""
+    req_upi = RequirementItem(
+        id="r-upi",
+        title="Accept UPI Payments",
+        description="Customers can pay via UPI at checkout.",
+        status=RequirementStatus.CONFIRMED,
+        evidence_quote="Accept UPI payments",
+        evidence_status=EvidenceStatus.VERIFIED,
+    )
+    missing_stripe = RequirementItem(
+        id="m-stripe",
+        title="Stripe Integration",
+        description="Confirm whether Stripe card payments should also be supported.",
+        status=RequirementStatus.MISSING,
+    )
+
+    outcome_standalone = evaluate_completeness(
+        "Build an e-commerce store. Accept UPI payments.",
+        [req_upi, missing_stripe],
+        category_by_id={"r-upi": "payments", "m-stripe": "payments"},
+    )
+    outcome_tentative = evaluate_completeness(
+        "Build an e-commerce store. Accept UPI payments. We might add Stripe later.",
+        [req_upi, missing_stripe],
+        category_by_id={"r-upi": "payments", "m-stripe": "payments"},
+    )
+
+    assert "m-stripe" in {r.id for r in outcome_standalone.requirements}
+    assert "m-stripe" in {r.id for r in outcome_tentative.requirements}
+
+
+def test_confirmed_upi_preserves_missing_refund_window_policy() -> None:
+    """CONFIRMED UPI payments preserve distinct MISSING Refund Window Policy without raw/undecided leakage."""
+    req_upi = RequirementItem(
+        id="r-upi",
+        title="Accept UPI Payments",
+        description="Accept UPI payments at checkout.",
+        status=RequirementStatus.CONFIRMED,
+        evidence_quote="Accept UPI payments",
+        evidence_status=EvidenceStatus.VERIFIED,
+    )
+    missing_refund = RequirementItem(
+        id="m-refund",
+        title="Refund Window Policy",
+        description="Define refund window policy and eligibility rules for cancelled orders.",
+        status=RequirementStatus.MISSING,
+    )
+
+    outcome = evaluate_completeness(
+        "Build an e-commerce store. Accept UPI payments. Refunds are undecided.",
+        [req_upi, missing_refund],
+        category_by_id={"r-upi": "payments", "m-refund": "payments"},
+    )
+
+    assert "m-refund" in {r.id for r in outcome.requirements}
+
+
+def test_confirmed_budget_amount_preserves_missing_pricing_structure_and_retainer() -> None:
+    """Confirmed total budget cap preserves distinct MISSING Pricing Structure and Milestone Retainer."""
+    req_budget = RequirementItem(
+        id="r-budget",
+        title="Project Budget",
+        description="Total budget is $10,000.",
+        status=RequirementStatus.CONFIRMED,
+        evidence_quote="Budget is $10,000",
+        evidence_status=EvidenceStatus.VERIFIED,
+    )
+    missing_pricing = RequirementItem(
+        id="m-pricing",
+        title="Pricing Structure and Milestone Retainer",
+        description="Define commercial pricing structure, advance split, and milestone retainer terms.",
+        status=RequirementStatus.MISSING,
+    )
+
+    outcome_with_item = evaluate_completeness(
+        "Build a web platform. Budget is $10,000.",
+        [req_budget, missing_pricing],
+        category_by_id={"r-budget": "budget", "m-pricing": "budget"},
+    )
+    outcome_fallback = evaluate_completeness(
+        "Build a web platform. Budget is $10,000.",
+        [missing_pricing],
+        category_by_id={"m-pricing": "budget"},
+    )
+
+    assert "m-pricing" in {r.id for r in outcome_with_item.requirements}
+    assert "m-pricing" in {r.id for r in outcome_fallback.requirements}
+
+
+def test_confirmed_timeline_preserves_missing_release_milestones_and_cadence() -> None:
+    """Confirmed launch window preserves distinct MISSING Release Milestones and Cadence."""
+    req_timeline = RequirementItem(
+        id="r-timeline",
+        title="Launch Timeline",
+        description="Launch within 6 weeks.",
+        status=RequirementStatus.CONFIRMED,
+        evidence_quote="Launch within 6 weeks",
+        evidence_status=EvidenceStatus.VERIFIED,
+    )
+    missing_milestones = RequirementItem(
+        id="m-milestones",
+        title="Release Milestones and Cadence",
+        description="Confirm phase breakdown, sprint milestones, and release cadence.",
+        status=RequirementStatus.MISSING,
+    )
+
+    outcome_with_item = evaluate_completeness(
+        "Build an internal portal. Launch within 6 weeks.",
+        [req_timeline, missing_milestones],
+        category_by_id={"r-timeline": "timeline_constraints", "m-milestones": "timeline_constraints"},
+    )
+    outcome_fallback = evaluate_completeness(
+        "Build an internal portal. Launch within 6 weeks.",
+        [missing_milestones],
+        category_by_id={"m-milestones": "timeline_constraints"},
+    )
+
+    assert "m-milestones" in {r.id for r in outcome_with_item.requirements}
+    assert "m-milestones" in {r.id for r in outcome_fallback.requirements}
+
+
+def test_confirmed_roles_preserve_missing_granular_permissions_and_rbac() -> None:
+    """High-level roles covering Admin and Customer do not prune MISSING Granular Permissions and RBAC."""
+    missing_rbac = RequirementItem(
+        id="m-rbac",
+        title="Granular Permissions and RBAC",
+        description="Define role-based access control matrix and granular permissions per action.",
+        status=RequirementStatus.MISSING,
+    )
+
+    outcome_prose_roles = evaluate_completeness(
+        "Build an e-commerce site with Admin dashboard and customer accounts.",
+        [missing_rbac],
+        category_by_id={"m-rbac": "users_roles"},
+    )
+
+    confirmed_roles = [
+        RequirementItem(
+            id="r-admin",
+            title="Admin Dashboard Access",
+            description="Include an Admin dashboard for staff.",
+            status=RequirementStatus.CONFIRMED,
+            evidence_quote="Admin dashboard",
+            evidence_status=EvidenceStatus.VERIFIED,
+        ),
+        RequirementItem(
+            id="r-customer",
+            title="Customer Accounts",
+            description="Customers can register customer accounts.",
+            status=RequirementStatus.CONFIRMED,
+            evidence_quote="customer accounts",
+            evidence_status=EvidenceStatus.VERIFIED,
+        ),
+    ]
+    outcome_confirmed_items = evaluate_completeness(
+        "Build an e-commerce site with Admin dashboard and customer accounts.",
+        [*confirmed_roles, missing_rbac],
+        category_by_id={
+            "r-admin": "users_roles",
+            "r-customer": "users_roles",
+            "m-rbac": "users_roles",
+        },
+    )
+
+    assert "m-rbac" in {r.id for r in outcome_prose_roles.requirements}
+    assert "m-rbac" in {r.id for r in outcome_confirmed_items.requirements}
+
+
+def test_budget_tagged_commercial_payment_terms_not_classified_as_payments() -> None:
+    """Budget-tagged Commercial Payment Terms stays classified under budget instead of payments."""
+    req_upi = RequirementItem(
+        id="r-upi",
+        title="Accept UPI Payments",
+        description="Accept UPI checkout payments.",
+        status=RequirementStatus.CONFIRMED,
+        evidence_quote="Accept UPI payments",
+        evidence_status=EvidenceStatus.VERIFIED,
+    )
+    req_budget = RequirementItem(
+        id="r-budget",
+        title="Budget Cap",
+        description="Budget is $10,000.",
+        status=RequirementStatus.CONFIRMED,
+        evidence_quote="Budget is $10,000",
+        evidence_status=EvidenceStatus.VERIFIED,
+    )
+    commercial_terms = RequirementItem(
+        id="m-comm-terms",
+        title="Commercial Payment Terms",
+        description="Confirm milestone retainer and commercial payment terms for project invoices.",
+        status=RequirementStatus.MISSING,
+    )
+    categories = {
+        "r-upi": "payments",
+        "r-budget": "budget",
+        "m-comm-terms": "budget",
+    }
+
+    assert infer_requirement_subfacet(commercial_terms, categories) == "budget"
+    outcome = evaluate_completeness(
+        "Build a store. Accept UPI payments. Budget is $10,000.",
+        [req_upi, req_budget, commercial_terms],
+        category_by_id=categories,
+    )
+    assert "m-comm-terms" in {r.id for r in outcome.requirements}
+
+
+def test_redundant_missing_decisions_still_pruned_positive_controls() -> None:
+    """Positive controls: genuinely redundant MISSING items answered by confirmed evidence are still pruned."""
+    req_upi = RequirementItem(
+        id="r-upi",
+        title="Accept UPI",
+        description="Accept UPI payments at checkout.",
+        status=RequirementStatus.CONFIRMED,
+        evidence_quote="Accept UPI",
+        evidence_status=EvidenceStatus.VERIFIED,
+    )
+    dup_upi = RequirementItem(
+        id="m-dup-upi",
+        title="UPI Support",
+        description="Confirm UPI payment support.",
+        status=RequirementStatus.MISSING,
+    )
+    dup_generic_pay = RequirementItem(
+        id="m-dup-pay",
+        title="Payment Methods",
+        description="Clarify supported online payment methods.",
+        status=RequirementStatus.MISSING,
+    )
+    pay_outcome = evaluate_completeness(
+        "Build a store and accept UPI.",
+        [req_upi, dup_upi, dup_generic_pay],
+        category_by_id={
+            "r-upi": "payments",
+            "m-dup-upi": "payments",
+            "m-dup-pay": "payments",
+        },
+    )
+    pay_ids = {r.id for r in pay_outcome.requirements}
+    assert "m-dup-upi" not in pay_ids
+    assert "m-dup-pay" not in pay_ids
+
+    req_budget = RequirementItem(
+        id="r-budget",
+        title="Project Budget",
+        description="Budget is $10,000.",
+        status=RequirementStatus.CONFIRMED,
+        evidence_quote="Budget is $10,000",
+        evidence_status=EvidenceStatus.VERIFIED,
+    )
+    dup_budget = RequirementItem(
+        id="m-dup-budget",
+        title="Project Budget",
+        description="Confirm target budget amount.",
+        status=RequirementStatus.MISSING,
+    )
+    req_timeline = RequirementItem(
+        id="r-time",
+        title="Launch Timeline",
+        description="Launch within 6 weeks.",
+        status=RequirementStatus.CONFIRMED,
+        evidence_quote="Launch within 6 weeks",
+        evidence_status=EvidenceStatus.VERIFIED,
+    )
+    dup_timeline = RequirementItem(
+        id="m-dup-time",
+        title="Launch Timeline",
+        description="Confirm target launch date.",
+        status=RequirementStatus.MISSING,
+    )
+    dup_outcome = evaluate_completeness(
+        "Build a portal. Budget is $10,000. Launch within 6 weeks.",
+        [req_budget, dup_budget, req_timeline, dup_timeline],
+        category_by_id={
+            "r-budget": "budget",
+            "m-dup-budget": "budget",
+            "r-time": "timeline_constraints",
+            "m-dup-time": "timeline_constraints",
+        },
+    )
+    dup_ids = {r.id for r in dup_outcome.requirements}
+    assert "m-dup-budget" not in dup_ids
+    assert "m-dup-time" not in dup_ids
+
+    req_pricing_confirmed = RequirementItem(
+        id="r-pricing",
+        title="Budget and Schedule",
+        description="Budget is $10,000 with 50% advance and 50% on delivery.",
+        status=RequirementStatus.CONFIRMED,
+        evidence_quote="Budget is $10,000 with 50% advance and 50% on delivery",
+        evidence_status=EvidenceStatus.VERIFIED,
+    )
+    dup_pricing = RequirementItem(
+        id="m-dup-pricing",
+        title="Pricing Structure and Milestone Retainer",
+        description="Define pricing structure and milestone retainer terms.",
+        status=RequirementStatus.MISSING,
+    )
+    pricing_outcome = evaluate_completeness(
+        "Build a portal. Budget is $10,000 with 50% advance and 50% on delivery.",
+        [req_pricing_confirmed, dup_pricing],
+        category_by_id={"r-pricing": "budget", "m-dup-pricing": "budget"},
+    )
+    assert "m-dup-pricing" not in {r.id for r in pricing_outcome.requirements}
+
+
+def test_denied_payment_provider_not_treated_as_confirmed_and_upi_duplicate_still_pruned() -> None:
+    """Wave 2 (#1): 'Accept UPI. Do not use Stripe in the prototype.' keeps MISSING Stripe while pruning UPI duplicates."""
+    for separator in (". ", ", "):
+        request = f"Build an e-commerce store. Accept UPI{separator}Do not use Stripe in the prototype."
+        confirmed_pay = RequirementItem(
+            id="r-pay",
+            title="Checkout Payments",
+            description="Accept UPI.",
+            status=RequirementStatus.CONFIRMED,
+            evidence_quote=f"Accept UPI{separator}Do not use Stripe in the prototype",
+            evidence_status=EvidenceStatus.VERIFIED,
+        )
+        missing_stripe = RequirementItem(
+            id="m-stripe",
+            title="Stripe integration for production",
+            description="Clarify whether Stripe integration is needed for production checkout.",
+            status=RequirementStatus.MISSING,
+        )
+        dup_upi = RequirementItem(
+            id="m-dup-upi",
+            title="UPI Payment Support",
+            description="Confirm UPI payment gateway support.",
+            status=RequirementStatus.MISSING,
+        )
+        outcome = evaluate_completeness(
+            request,
+            [confirmed_pay, missing_stripe, dup_upi],
+            category_by_id={
+                "r-pay": "payments",
+                "m-stripe": "payments",
+                "m-dup-upi": "payments",
+            },
+        )
+        out_ids = {r.id for r in outcome.requirements}
+        assert "m-stripe" in out_ids
+        assert "m-dup-upi" not in out_ids
+
+    # Denied-only request fallback never suppresses payment discovery
+    denied_only_req = "Build an e-commerce store. Do not use Stripe in the prototype."
+    denied_only_out = evaluate_completeness(denied_only_req, [])
+    assert "req-gap-payments" in {r.id for r in denied_only_out.requirements}
+
+
+def test_deposit_does_not_suppress_milestone_schedule_retainer_pricing_model_or_invoicing() -> None:
+    """Wave 2 (#2): '50% deposit before work starts' prunes deposit terms but keeps milestone/retainer/model/invoicing."""
+    request = "Build a client portal. Budget is $10,000 with a 50% deposit before work starts."
+    confirmed_budget = RequirementItem(
+        id="r-budget",
+        title="Budget and Deposit",
+        description="Budget is $10,000 with a 50% deposit before work starts.",
+        status=RequirementStatus.CONFIRMED,
+        evidence_quote="Budget is $10,000 with a 50% deposit before work starts",
+        evidence_status=EvidenceStatus.VERIFIED,
+    )
+    missing_items = [
+        RequirementItem(
+            id="m-deposit",
+            title="Upfront Deposit Terms",
+            description="Confirm upfront deposit percentage before work starts.",
+            status=RequirementStatus.MISSING,
+        ),
+        RequirementItem(
+            id="m-ms",
+            title="Milestone Payment Schedule",
+            description="Define milestone payment schedule for subsequent phases.",
+            status=RequirementStatus.MISSING,
+        ),
+        RequirementItem(
+            id="m-retainer",
+            title="Monthly Retainer",
+            description="Confirm ongoing monthly retainer terms.",
+            status=RequirementStatus.MISSING,
+        ),
+        RequirementItem(
+            id="m-model",
+            title="Pricing Model",
+            description="Clarify fixed-price vs time and materials pricing model.",
+            status=RequirementStatus.MISSING,
+        ),
+        RequirementItem(
+            id="m-invoice",
+            title="Invoicing Schedule",
+            description="Define invoicing schedule and billing cycle.",
+            status=RequirementStatus.MISSING,
+        ),
+    ]
+    cats = {r.id: "budget" for r in [confirmed_budget, *missing_items]}
+    outcome = evaluate_completeness(request, [confirmed_budget, *missing_items], category_by_id=cats)
+    out_ids = {r.id for r in outcome.requirements}
+
+    assert "m-deposit" not in out_ids
+    assert {"m-ms", "m-retainer", "m-model", "m-invoice"} <= out_ids
+
+
+def test_no_shipping_fees_not_treated_as_pickup_only_while_real_pickup_only_still_prunes() -> None:
+    """Wave 2 (#3): 'No shipping fees' preserves courier partner gap while genuine pickup-only still prunes it."""
+    free_fee_request = "Build an online shop with nationwide shipping. No shipping fees."
+    confirmed_ship = RequirementItem(
+        id="r-ship",
+        title="Nationwide Free Shipping",
+        description="Offer nationwide shipping with no shipping fees.",
+        status=RequirementStatus.CONFIRMED,
+        evidence_quote="nationwide shipping. No shipping fees",
+        evidence_status=EvidenceStatus.VERIFIED,
+    )
+    missing_courier = RequirementItem(
+        id="m-courier",
+        title="Courier partner selection",
+        description="Which courier or fulfillment partner will ship nationwide orders?",
+        status=RequirementStatus.MISSING,
+    )
+
+    free_fee_outcome = evaluate_completeness(
+        free_fee_request,
+        [confirmed_ship, missing_courier],
+        category_by_id={"r-ship": "delivery_fulfillment", "m-courier": "delivery_fulfillment"},
+    )
+    assert "m-courier" in {r.id for r in free_fee_outcome.requirements}
+
+    # Positive control: genuine pickup-only suppresses courier selection
+    pickup_request = "Build an online shop with local pickup only."
+    confirmed_pickup = RequirementItem(
+        id="r-pickup",
+        title="Local Pickup Only",
+        description="Orders use local pickup only.",
+        status=RequirementStatus.CONFIRMED,
+        evidence_quote="local pickup only",
+        evidence_status=EvidenceStatus.VERIFIED,
+    )
+    pickup_outcome = evaluate_completeness(
+        pickup_request,
+        [confirmed_pickup, missing_courier],
+        category_by_id={"r-pickup": "delivery_fulfillment", "m-courier": "delivery_fulfillment"},
+    )
+    assert "m-courier" not in {r.id for r in pickup_outcome.requirements}
+
+
+def test_categoryless_hosting_provider_and_deployment_ownership_receive_distinct_questions() -> None:
+    """Wave 2 (#4): Category-less MISSING Hosting Provider and Deployment Ownership keep separate questions."""
+    from app.services.brief_builder import build_clarification_questions
+
+    m_host = RequirementItem(
+        id="m-host",
+        title="Hosting Provider",
+        description="Hosting provider has not been specified.",
+        status=RequirementStatus.MISSING,
+    )
+    m_own = RequirementItem(
+        id="m-own",
+        title="Deployment Ownership",
+        description="Clarify who manages deployment and hosting setup.",
+        status=RequirementStatus.MISSING,
+    )
+
+    for ordered in ([m_host, m_own], [m_own, m_host]):
+        outcome = evaluate_completeness("Build a customer portal.", ordered)
+        questions, warnings = build_clarification_questions(
+            outcome.requirements,
+            suggested_questions=outcome.suggested_questions,
+        )
+        assert warnings == []
+        by_target = {q.target_item_id: q.question for q in questions}
+        assert {"m-host", "m-own"} <= set(by_target)
+        assert by_target["m-host"] != by_target["m-own"]

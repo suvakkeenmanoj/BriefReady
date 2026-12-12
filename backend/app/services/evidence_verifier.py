@@ -1,11 +1,13 @@
 """Deterministic Python evidence verification and reclassification safeguards."""
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 import re
 import unicodedata
 
 from app.schemas.brief import (
+    EvidenceItem,
+    EvidenceSourceId,
     EvidenceStatus,
     ExtractedRequirementCandidate,
     ReclassificationRequest,
@@ -63,6 +65,17 @@ _DOMAIN_OWNED_CLAUSE_RE = re.compile(
     re.IGNORECASE,
 )
 
+_DOMAIN_NEGATED_CLAUSE_RE = re.compile(
+    r"(?:"
+    r"\b(?:do|does|did|have|has|will|would|could|should)\s+not\b[^.;,\n]{0,35}\bdomain(?:\s+name)?\b"
+    r"|\b(?:don'?t|doesn'?t|didn'?t|haven'?t|hasn'?t|won'?t)\b[^.;,\n]{0,35}\bdomain(?:\s+name)?\b"
+    r"|\b(?:no|without|neither|lack(?:s|ing)?|missing)\b[^.;,\n]{0,35}\bdomain(?:\s+name)?\b"
+    r"|\bneeds?\s+to\s+(?:buy|purchase|register|acquire|get)\b[^.;,\n]{0,25}\bdomain(?:\s+name)?\b"
+    r"|\bdomain(?:\s+name)?\b[^.;,\n]{0,30}\b(?:is|are)?\s*(?:not\s+(?:yet\s+)?(?:owned|purchased|registered)|undecided|tbd|missing|needed)\b"
+    r")",
+    re.IGNORECASE,
+)
+
 _HOSTING_UNDECIDED_CLAUSE_RE = re.compile(
     r"(?:"
     r"[^.;\n]*\b(?:have\s+not\s+(?:been\s+)?(?:decided|selected|chosen|picked|finalized)"
@@ -105,19 +118,501 @@ OUT_OF_CURRENT_SCOPE_RE = re.compile(
     re.IGNORECASE,
 )
 
+_SCOPE_CLAUSE_SPLIT_RE = re.compile(
+    r"(?:"
+    r"[.;!\n]+"
+    r"|(?:\s*,\s*|\s+)\b(?:but|however|though|although|while)\b\s+"
+    r"|,\s*\band\b\s+(?=(?:it|this|that|these|those|they|which)\b)"
+    r"|\s+\band\b\s+(?=(?:it|this|that|these|those|they|which)\s+(?:is|are|will|would|can|could|should|may|might|does|do)\b)"
+    r")",
+    re.IGNORECASE,
+)
+
+_SCOPE_TRAILING_CONTEXT_RE = re.compile(
+    r"\bfor\s+(?:the\s+)?(?:orders?|customers?|users?|admins?|products?|items?|store|website|app|clients?|checkout)\b",
+    re.IGNORECASE,
+)
+
+_SCOPE_FRAGMENT_SPLIT_RE = re.compile(r"\s*(?:,|/|\band\b|\bor\b)\s*", re.IGNORECASE)
+
+_SCOPE_WRAPPER_AND_PROPOSAL_WORDS = frozenset(
+    {
+        "this",
+        "that",
+        "these",
+        "those",
+        "it",
+        "they",
+        "which",
+        "not",
+        "part",
+        "we",
+        "our",
+        "you",
+        "your",
+        "i",
+        "my",
+        "only",
+        "also",
+        "just",
+        "is",
+        "are",
+        "was",
+        "were",
+        "be",
+        "been",
+        "being",
+        "will",
+        "would",
+        "shall",
+        "should",
+        "may",
+        "might",
+        "can",
+        "could",
+        "does",
+        "do",
+        "the",
+        "a",
+        "an",
+        "in",
+        "on",
+        "of",
+        "to",
+        "for",
+        "with",
+        "from",
+        "by",
+        "as",
+        "feature",
+        "features",
+        "functionality",
+        "functionalities",
+        "capability",
+        "capabilities",
+        "option",
+        "options",
+        "item",
+        "items",
+        "requirement",
+        "requirements",
+        "phase",
+        "future",
+        "later",
+        "v2",
+        "mvp",
+        "current",
+        "initial",
+        "optional",
+        "planned",
+        "additional",
+        "extra",
+        "1",
+        "2",
+        "consider",
+        "considering",
+        "considered",
+        "add",
+        "adding",
+        "added",
+        "include",
+        "including",
+        "included",
+        "implement",
+        "implementing",
+        "implemented",
+        "support",
+        "supporting",
+        "supported",
+        "build",
+        "building",
+        "built",
+        "generate",
+        "generating",
+        "generated",
+        "create",
+        "creating",
+        "created",
+        "use",
+        "using",
+        "used",
+        "enable",
+        "enabling",
+        "enabled",
+        "need",
+        "needs",
+        "needed",
+        "want",
+        "wants",
+        "wanted",
+        "require",
+        "requires",
+        "required",
+    }
+)
+
+_GENERIC_CAPABILITY_ACTION_HEADS = frozenset(
+    {
+        "export",
+        "download",
+        "integration",
+        "module",
+        "system",
+        "workflow",
+        "tool",
+        "service",
+        "file",
+        "support",
+        "sync",
+        "mode",
+        "report",
+    }
+)
+
+_SIBLING_MODALITY_HEADS = _GENERIC_CAPABILITY_ACTION_HEADS - {"support"}
+
+_SCOPE_PLURAL_NORMALIZE = {
+    "spreadsheets": "spreadsheet",
+    "exports": "export",
+    "downloads": "download",
+    "integrations": "integration",
+    "modules": "module",
+    "systems": "system",
+    "workflows": "workflow",
+    "tools": "tool",
+    "services": "service",
+    "files": "file",
+    "reports": "report",
+    "analytics": "analytics",
+    "orders": "order",
+    "customers": "customer",
+    "users": "user",
+    "admins": "admin",
+    "products": "product",
+    "payments": "payment",
+    "receipts": "receipt",
+    "pdfs": "pdf",
+}
+
+_SCOPE_TARGET_STOPWORDS = frozenset(
+    {"the", "a", "an", "and", "or", "for", "of", "to", "in", "on", "with", "by", "as", "is", "are"}
+)
+
+_GENERIC_SCOPE_SUBJECT_TOKENS = _SCOPE_WRAPPER_AND_PROPOSAL_WORDS
+
+
+def _has_substantive_alnum_content(norm_quote: str) -> bool:
+    """Return True when normalized quote contains at least `_MIN_ALNUM_EVIDENCE_CHARS` alphanumeric characters."""
+    alnum_count = sum(1 for ch in norm_quote if ch.isalnum())
+    return alnum_count >= _MIN_ALNUM_EVIDENCE_CHARS
+
+
+def _is_raw_span_boundary_aligned(source_text: str, start_offset: int, end_offset: int, norm_quote: str) -> bool:
+    """Ensure a direct source slice respects word and Unicode combining-sequence boundaries."""
+    if not norm_quote:
+        return False
+    if 0 <= start_offset < len(source_text) and unicodedata.combining(source_text[start_offset]) != 0:
+        return False
+    if norm_quote[0].isalnum():
+        idx = start_offset - 1
+        while idx >= 0 and (
+            source_text[idx] in _IGNORED_CHARS or unicodedata.combining(source_text[idx]) != 0
+        ):
+            idx -= 1
+        if idx >= 0 and source_text[idx].isalnum():
+            return False
+
+    right_idx = end_offset
+    while right_idx < len(source_text) and source_text[right_idx] in _IGNORED_CHARS:
+        right_idx += 1
+    if right_idx < len(source_text) and unicodedata.combining(source_text[right_idx]) != 0:
+        return False
+    if norm_quote[-1].isalnum() and right_idx < len(source_text) and source_text[right_idx].isalnum():
+        return False
+    return True
+
+
+def _validate_existing_verified_evidence_item(
+    sources: Mapping[str, str],
+    ev: EvidenceItem,
+) -> bool:
+    """Strictly validate a pre-existing VERIFIED EvidenceItem against active sources before preserving its span."""
+    if ev.verification_status != EvidenceStatus.VERIFIED:
+        return False
+    if not isinstance(ev.source_id, EvidenceSourceId):
+        return False
+    try:
+        resolved_source = EvidenceSourceId(ev.source_id.value)
+    except ValueError:
+        return False
+
+    source_text = sources.get(resolved_source.value)
+    if source_text is None:
+        return False
+
+    if ev.start_offset is None or ev.end_offset is None:
+        return False
+    if not (0 <= ev.start_offset < ev.end_offset <= len(source_text)):
+        return False
+    if source_text[ev.start_offset : ev.end_offset] != ev.quote:
+        return False
+
+    norm_quote, _ = _normalize_with_spans(ev.quote)
+    if not _has_substantive_alnum_content(norm_quote):
+        return False
+    return _is_raw_span_boundary_aligned(source_text, ev.start_offset, ev.end_offset, norm_quote)
+
+
 _FUTURE_CONSIDERATION_RE = re.compile(
     r"\b(?:may|might|could)\s+(?:consider|add|integrate|include)|future\s+phase|phase\s*2|later\s+phase\b",
     re.IGNORECASE,
 )
 
 
+def _normalize_scope_capability_tokens(
+    text: str,
+    *,
+    strip_wrapper_words: bool = True,
+) -> frozenset[str]:
+    """Tokenize capability terms with consistent plural folding for scope-exclusion matching."""
+    cleaned = _SCOPE_TRAILING_CONTEXT_RE.sub(" ", text) if strip_wrapper_words else text
+    tokens: set[str] = set()
+    for raw in re.findall(r"[a-z0-9]+", cleaned.casefold()):
+        if strip_wrapper_words and raw in _SCOPE_WRAPPER_AND_PROPOSAL_WORDS:
+            continue
+        if not strip_wrapper_words and raw in _SCOPE_TARGET_STOPWORDS:
+            continue
+        norm = _SCOPE_PLURAL_NORMALIZE.get(raw)
+        if norm is None:
+            if len(raw) > 4 and raw.endswith("s") and not raw.endswith(("ss", "us", "is", "cs")):
+                norm = raw[:-1]
+            else:
+                norm = raw
+        if strip_wrapper_words and norm in _SCOPE_WRAPPER_AND_PROPOSAL_WORDS:
+            continue
+        tokens.add(norm)
+    return frozenset(tokens)
+
+
+def _normalize_subject_tokens(text: str) -> set[str]:
+    return set(_normalize_scope_capability_tokens(text, strip_wrapper_words=True))
+
+
+def _clause_targets_positive_capability(
+    clause_prefix: str,
+    positive_tokens: frozenset[str] | set[str],
+) -> bool | None:
+    """Return True if named fragment matches item, False if naming another capability, None if bare/pronominal."""
+    has_named_fragment = False
+    for fragment in _SCOPE_FRAGMENT_SPLIT_RE.split(clause_prefix):
+        frag_tokens = _normalize_scope_capability_tokens(fragment, strip_wrapper_words=True)
+        if not frag_tokens:
+            continue
+        has_named_fragment = True
+        specific_frag = frag_tokens - _GENERIC_CAPABILITY_ACTION_HEADS
+        if specific_frag:
+            if specific_frag <= positive_tokens:
+                return True
+        elif frag_tokens <= positive_tokens:
+            return True
+    return False if has_named_fragment else None
+
+
+def _is_scope_exclusion_clause_applicable(
+    clause: str,
+    target_tokens: set[str] | frozenset[str],
+) -> bool:
+    """Return True if an out-of-current-scope clause applies to the item rather than a separate named feature."""
+    match = OUT_OF_CURRENT_SCOPE_RE.search(clause)
+    if match is None:
+        return False
+    prefix = clause[: match.start()]
+    status = _clause_targets_positive_capability(prefix, target_tokens)
+    if status is None:
+        return True
+    return status
+
+
+def _extract_scope_probe(
+    clause: str,
+    pattern: re.Pattern[str],
+    *,
+    strip_pattern_from_full_clause: bool,
+) -> str | None:
+    """Extract the capability subject fragment targeted by a scope exclusion or future marker."""
+    if strip_pattern_from_full_clause:
+        return pattern.sub(" ", clause)
+    match = pattern.search(clause)
+    if match is None:
+        return None
+    return clause[: match.start()]
+
+
+def _has_applicable_scope_pattern(
+    item_title: str,
+    item_description: str,
+    passages: Sequence[str],
+    *,
+    confirmed_clause_text: str = "",
+    pattern: re.Pattern[str] = OUT_OF_CURRENT_SCOPE_RE,
+    strip_pattern_from_full_clause: bool = False,
+) -> bool:
+    """Return True only when an out-of-scope or future-phase clause targets this item rather than an unrelated feature."""
+    if pattern.search(item_title):
+        return True
+
+    base_sources = [
+        text.strip()
+        for text in (item_description, confirmed_clause_text)
+        if text and text.strip()
+    ]
+    unique_passages = list(
+        dict.fromkeys(text.strip() for text in passages if text and text.strip())
+    )
+    if not base_sources and not unique_passages:
+        return False
+
+    base_target_texts = [item_title]
+    matched_clauses: list[tuple[list[str], int, str]] = []
+
+    def _split_clauses(text: str) -> list[str]:
+        return [
+            clause.strip()
+            for clause in _SCOPE_CLAUSE_SPLIT_RE.split(text)
+            if clause and clause.strip()
+        ]
+
+    for text in dict.fromkeys(base_sources):
+        clause_list = _split_clauses(text)
+        for idx, clause in enumerate(clause_list):
+            if pattern.search(clause):
+                matched_clauses.append((clause_list, idx, clause))
+            if not (OUT_OF_CURRENT_SCOPE_RE.search(clause) or _FUTURE_CONSIDERATION_RE.search(clause)):
+                base_target_texts.append(clause)
+
+    base_tokens = _normalize_scope_capability_tokens(
+        " ".join(base_target_texts),
+        strip_wrapper_words=False,
+    )
+    specific_base = base_tokens - _GENERIC_CAPABILITY_ACTION_HEADS
+
+    attributable_passage_clauses: list[str] = []
+    passage_affirmative_clauses: list[tuple[str, frozenset[str]]] = []
+
+    for text in unique_passages:
+        clause_list = _split_clauses(text)
+        for idx, clause in enumerate(clause_list):
+            if pattern.search(clause):
+                matched_clauses.append((clause_list, idx, clause))
+            if OUT_OF_CURRENT_SCOPE_RE.search(clause) or _FUTURE_CONSIDERATION_RE.search(clause):
+                continue
+            clause_tokens = _normalize_scope_capability_tokens(clause, strip_wrapper_words=True)
+            clause_specific = clause_tokens - _GENERIC_CAPABILITY_ACTION_HEADS
+            if clause_tokens:
+                passage_affirmative_clauses.append((clause, clause_tokens))
+            if clause_specific & specific_base:
+                attributable_passage_clauses.append(clause)
+
+    if not matched_clauses:
+        return False
+
+    positive_tokens = _normalize_scope_capability_tokens(
+        " ".join([*base_target_texts, *attributable_passage_clauses]),
+        strip_wrapper_words=False,
+    )
+
+    probes: list[str] = []
+    for clause_list, idx, matched_clause in matched_clauses:
+        probe = _extract_scope_probe(
+            matched_clause,
+            pattern,
+            strip_pattern_from_full_clause=strip_pattern_from_full_clause,
+        )
+        if probe is None:
+            continue
+        probes.append(probe)
+        match_status = _clause_targets_positive_capability(probe, positive_tokens)
+        if match_status is True:
+            return True
+        if match_status is False:
+            continue
+        if idx == 0:
+            return True
+        prev_status = _clause_targets_positive_capability(clause_list[idx - 1], positive_tokens)
+        if prev_status is not False:
+            return True
+
+    # If the item uses an abstract label without literal passage token overlap (e.g.
+    # "Cross-device compatibility" backed solely by "Support desktop browsers. Desktop
+    # browser support is not part of the current scope."), check whether every
+    # affirmative passage clause is itself negated by an explicit exclusion probe
+    # without crossing distinct sibling modalities (e.g. Spreadsheet vs PDF Export).
+    if not attributable_passage_clauses and passage_affirmative_clauses and probes:
+        base_sibling_heads = base_tokens & _SIBLING_MODALITY_HEADS
+        eligible_probes: list[str] = []
+        for probe in probes:
+            probe_tokens = _normalize_scope_capability_tokens(probe, strip_wrapper_words=True)
+            probe_specific = probe_tokens - _GENERIC_CAPABILITY_ACTION_HEADS
+            sibling_mismatch = bool(
+                (probe_tokens & base_sibling_heads)
+                and specific_base
+                and not (probe_specific & specific_base)
+            )
+            if not sibling_mismatch:
+                eligible_probes.append(probe)
+
+        if eligible_probes and all(
+            any(
+                _clause_targets_positive_capability(probe, aff_tokens) is True
+                for probe in eligible_probes
+            )
+            for _, aff_tokens in passage_affirmative_clauses
+        ):
+            return True
+
+    return False
+
+
+def _is_scope_exclusion_applicable_to_text(
+    item_title: str,
+    item_description: str,
+    passages: Sequence[str],
+    confirmed_clause_text: str = "",
+) -> bool:
+    """Return True when title or an applicable clause in description, confirmed text, or passages excludes this item from scope."""
+    return _has_applicable_scope_pattern(
+        item_title,
+        item_description,
+        passages,
+        confirmed_clause_text=confirmed_clause_text,
+        pattern=OUT_OF_CURRENT_SCOPE_RE,
+        strip_pattern_from_full_clause=False,
+    )
+
+
+def _is_scope_exclusion_applicable_to_item(
+    item: RequirementItem,
+    confirmed_clause_text: str = "",
+) -> bool:
+    """Check whether a RequirementItem carries an applicable current-scope exclusion."""
+    return _is_scope_exclusion_applicable_to_text(
+        item.title,
+        item.description,
+        _candidate_item_quotes(item),
+        confirmed_clause_text=confirmed_clause_text,
+    )
+
+
 @dataclass(frozen=True)
 class QuoteVerificationResult:
-    """Result of verifying a candidate quotation against the original request."""
+    """Result of verifying a candidate quotation against a named source."""
 
     is_verified: bool
     matched_quote: str | None
     reason: str | None = None
+    start_offset: int | None = None
+    end_offset: int | None = None
+    source_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -183,25 +678,23 @@ def _has_word_boundaries(norm_source: str, start_idx: int, norm_quote: str) -> b
     return left_ok and right_ok
 
 
-def verify_quote(original_request: str, candidate_quote: str | None) -> QuoteVerificationResult:
-    """Verify deterministically that `candidate_quote` originates from `original_request`."""
+def find_all_quote_matches(
+    source_text: str,
+    candidate_quote: str | None,
+) -> list[tuple[int, int, str]]:
+    """Locate every non-overlapping whole-word match of `candidate_quote` in `source_text`."""
     if candidate_quote is None or not candidate_quote.strip():
-        return QuoteVerificationResult(
-            is_verified=False,
-            matched_quote=None,
-            reason="No supporting quotation was provided.",
-        )
+        return []
 
     norm_quote, _ = _normalize_with_spans(candidate_quote)
-    alnum_count = sum(1 for ch in norm_quote if ch.isalnum())
-    if alnum_count < _MIN_ALNUM_EVIDENCE_CHARS:
-        return QuoteVerificationResult(
-            is_verified=False,
-            matched_quote=None,
-            reason="Supporting quotation does not contain substantive text.",
-        )
+    if not _has_substantive_alnum_content(norm_quote):
+        return []
 
-    norm_source, source_spans = _normalize_with_spans(original_request)
+    norm_source, source_spans = _normalize_with_spans(source_text)
+    if len(norm_source) < len(norm_quote):
+        return []
+
+    matches: list[tuple[int, int, str]] = []
     search_from = 0
     while search_from <= len(norm_source) - len(norm_quote):
         pos = norm_source.find(norm_quote, search_from)
@@ -211,19 +704,118 @@ def verify_quote(original_request: str, candidate_quote: str | None) -> QuoteVer
         if _has_word_boundaries(norm_source, pos, norm_quote):
             orig_start = source_spans[pos][0]
             orig_end = source_spans[pos + len(norm_quote) - 1][1]
-            exact_slice = original_request[orig_start:orig_end]
-            return QuoteVerificationResult(
-                is_verified=True,
-                matched_quote=exact_slice,
-            )
+            matches.append((orig_start, orig_end, source_text[orig_start:orig_end]))
+            search_from = pos + len(norm_quote)
+        else:
+            search_from = pos + 1
 
-        search_from = pos + 1
+    return matches
 
+
+def verify_quote_in_sources(
+    sources: Mapping[str, str],
+    candidate_quote: str | None,
+    *,
+    source_id: str = EvidenceSourceId.ORIGINAL_REQUEST.value,
+    excluded_spans: set[tuple[str, int, int]] | None = None,
+) -> QuoteVerificationResult:
+    """Verify `candidate_quote` strictly against the named `source_id` without cross-source fallback."""
+    source_text = sources.get(source_id)
+    if source_text is None:
+        return QuoteVerificationResult(
+            is_verified=False,
+            matched_quote=None,
+            reason=f"Unknown evidence source '{source_id}'.",
+            source_id=source_id,
+        )
+
+    if candidate_quote is None or not candidate_quote.strip():
+        return QuoteVerificationResult(
+            is_verified=False,
+            matched_quote=None,
+            reason="No supporting quotation was provided.",
+            source_id=source_id,
+        )
+
+    norm_quote, _ = _normalize_with_spans(candidate_quote)
+    if not _has_substantive_alnum_content(norm_quote):
+        return QuoteVerificationResult(
+            is_verified=False,
+            matched_quote=None,
+            reason="Supporting quotation does not contain substantive text.",
+            source_id=source_id,
+        )
+
+    matches = find_all_quote_matches(source_text, candidate_quote)
+    if not matches:
+        missing_reason = (
+            "Supporting quotation could not be verified in the original request."
+            if source_id == EvidenceSourceId.ORIGINAL_REQUEST.value
+            else f"Supporting quotation could not be verified in source '{source_id}'."
+        )
+        return QuoteVerificationResult(
+            is_verified=False,
+            matched_quote=None,
+            reason=missing_reason,
+            source_id=source_id,
+        )
+
+    chosen = matches[0]
+    if excluded_spans:
+        for match in matches:
+            if (source_id, match[0], match[1]) not in excluded_spans:
+                chosen = match
+                break
+
+    orig_start, orig_end, exact_slice = chosen
     return QuoteVerificationResult(
-        is_verified=False,
-        matched_quote=None,
-        reason="Supporting quotation could not be verified in the original request.",
+        is_verified=True,
+        matched_quote=exact_slice,
+        start_offset=orig_start,
+        end_offset=orig_end,
+        source_id=source_id,
     )
+
+
+def verify_quote(original_request: str, candidate_quote: str | None) -> QuoteVerificationResult:
+    """Verify deterministically that `candidate_quote` originates from `original_request`."""
+    return verify_quote_in_sources(
+        {EvidenceSourceId.ORIGINAL_REQUEST.value: original_request},
+        candidate_quote,
+        source_id=EvidenceSourceId.ORIGINAL_REQUEST.value,
+    )
+
+
+def _find_quote_within_evidence_span(
+    original_request: str,
+    passage: EvidenceItem | None,
+    substring: str,
+) -> QuoteVerificationResult:
+    """Verify a matched split substring within its owning verified passage span when available."""
+    if (
+        passage is not None
+        and passage.source_id == EvidenceSourceId.ORIGINAL_REQUEST
+        and passage.start_offset is not None
+        and passage.end_offset is not None
+        and 0 <= passage.start_offset < passage.end_offset <= len(original_request)
+    ):
+        local_matches = find_all_quote_matches(
+            original_request[passage.start_offset : passage.end_offset],
+            substring,
+        )
+        if local_matches:
+            rel_start, rel_end, exact_slice = local_matches[0]
+            abs_start = passage.start_offset + rel_start
+            abs_end = passage.start_offset + rel_end
+            if original_request[abs_start:abs_end] == exact_slice:
+                return QuoteVerificationResult(
+                    is_verified=True,
+                    matched_quote=exact_slice,
+                    start_offset=abs_start,
+                    end_offset=abs_end,
+                    source_id=EvidenceSourceId.ORIGINAL_REQUEST.value,
+                )
+    return verify_quote(original_request, substring)
 
 
 def _resolve_unique_id(raw_id: str, index: int, used_ids: set[str]) -> str:
@@ -242,6 +834,202 @@ def _resolve_unique_id(raw_id: str, index: int, used_ids: set[str]) -> str:
     return generated
 
 
+def _build_verified_evidence_item(
+    result: QuoteVerificationResult,
+    *,
+    source_id: str = EvidenceSourceId.ORIGINAL_REQUEST.value,
+) -> EvidenceItem:
+    """Construct a verified EvidenceItem from a positive QuoteVerificationResult."""
+    resolved_source = result.source_id or source_id
+    assert result.matched_quote is not None
+    assert result.start_offset is not None and result.end_offset is not None
+    return EvidenceItem(
+        source_id=EvidenceSourceId(resolved_source),
+        quote=result.matched_quote,
+        start_offset=result.start_offset,
+        end_offset=result.end_offset,
+        verification_status=EvidenceStatus.VERIFIED,
+    )
+
+
+def _candidate_item_quotes(item: RequirementItem) -> list[str]:
+    """Return distinct non-blank quote texts associated with a RequirementItem."""
+    quotes: list[str] = []
+    seen: set[str] = set()
+    for raw in [item.evidence_quote, *(ev.quote for ev in item.evidence_items)]:
+        if raw and raw.strip() and raw not in seen:
+            seen.add(raw)
+            quotes.append(raw)
+    return quotes
+
+
+def _verify_candidate_passages(
+    sources: Mapping[str, str],
+    candidate: ExtractedRequirementCandidate,
+    *,
+    source_id: str = EvidenceSourceId.ORIGINAL_REQUEST.value,
+) -> tuple[list[EvidenceItem], list[str], str]:
+    """Verify all candidate quotes for one requirement and deduplicate spans."""
+    raw_quotes: list[str] = []
+    seen_raw: set[str] = set()
+    for raw in [candidate.evidence_quote, *candidate.evidence_quotes]:
+        if raw is None or not raw.strip():
+            continue
+        key = raw.strip()
+        if key not in seen_raw:
+            seen_raw.add(key)
+            raw_quotes.append(raw)
+
+    if not raw_quotes:
+        return [], [], "No supporting quotation was provided."
+
+    verified_items: list[EvidenceItem] = []
+    seen_spans: set[tuple[str, int, int]] = set()
+    rejection_reasons: list[str] = []
+
+    for raw_quote in raw_quotes:
+        res = verify_quote_in_sources(sources, raw_quote, source_id=source_id)
+        if res.is_verified and res.matched_quote is not None:
+            ev_item = _build_verified_evidence_item(res, source_id=source_id)
+            span_key = (ev_item.source_id.value, ev_item.start_offset or 0, ev_item.end_offset or 0)
+            if span_key not in seen_spans:
+                seen_spans.add(span_key)
+                verified_items.append(ev_item)
+        else:
+            rejection_reasons.append(
+                res.reason or "Supporting quotation could not be verified in the original request."
+            )
+
+    primary_failure = (
+        rejection_reasons[0]
+        if rejection_reasons
+        else "Supporting quotation could not be verified in the original request."
+    )
+    return verified_items, rejection_reasons, primary_failure
+
+
+def _evidence_spans_overlap(a: EvidenceItem, b: EvidenceItem) -> bool:
+    if a.source_id != b.source_id:
+        return False
+    if a.start_offset is None or a.end_offset is None or b.start_offset is None or b.end_offset is None:
+        return False
+    return max(a.start_offset, b.start_offset) < min(a.end_offset, b.end_offset)
+
+
+def _collect_additional_verified_passages(
+    item: RequirementItem,
+    primary_evidence: EvidenceItem,
+    split_source_passage: EvidenceItem | None,
+    *,
+    excluded_patterns: Sequence[re.Pattern[str]] = (),
+    sibling_evidence: EvidenceItem | None = None,
+) -> list[EvidenceItem]:
+    """Retain verified non-split supporting passages while excluding unrelated scope exclusions and sibling clauses."""
+    retained: list[EvidenceItem] = [primary_evidence]
+    seen_spans: set[tuple[str, int, int]] = {
+        (
+            primary_evidence.source_id.value,
+            primary_evidence.start_offset or 0,
+            primary_evidence.end_offset or 0,
+        )
+    }
+
+    for ev in item.evidence_items:
+        span_key = (ev.source_id.value, ev.start_offset or 0, ev.end_offset or 0)
+        if span_key in seen_spans:
+            continue
+        if _evidence_spans_overlap(ev, primary_evidence):
+            continue
+        if split_source_passage is not None and _evidence_spans_overlap(ev, split_source_passage):
+            continue
+        if sibling_evidence is not None and _evidence_spans_overlap(ev, sibling_evidence):
+            continue
+        if OUT_OF_CURRENT_SCOPE_RE.search(ev.quote):
+            continue
+        if any(pattern.search(ev.quote) for pattern in excluded_patterns):
+            continue
+        seen_spans.add(span_key)
+        retained.append(ev)
+    return retained
+
+
+def _build_split_unclear_children(
+    item: RequirementItem,
+    split_source_passage: EvidenceItem | None,
+    left_res: QuoteVerificationResult,
+    right_res: QuoteVerificationResult,
+    *,
+    confirmed_id: str,
+    confirmed_title: str,
+    confirmed_description: str,
+    unclear_title: str,
+    unclear_extra_exclusion_patterns: Sequence[re.Pattern[str]] = (),
+    confirmed_extra_exclusion_patterns: Sequence[re.Pattern[str]] = (),
+) -> list[RequirementItem]:
+    """Assemble CONFIRMED + UNCLEAR split items while preserving applicable verified extra passages."""
+    confirmed_primary = _build_verified_evidence_item(left_res)
+    unclear_primary = _build_verified_evidence_item(right_res)
+
+    confirmed_items = _collect_additional_verified_passages(
+        item,
+        confirmed_primary,
+        split_source_passage,
+        excluded_patterns=confirmed_extra_exclusion_patterns,
+        sibling_evidence=unclear_primary,
+    )
+    # Attach extra context to the unclear half only when it does not duplicate the confirmed half or confirmed items
+    confirmed_spans = {
+        (ev.source_id.value, ev.start_offset or 0, ev.end_offset or 0) for ev in confirmed_items
+    }
+    unclear_items = _collect_additional_verified_passages(
+        item,
+        unclear_primary,
+        split_source_passage,
+        excluded_patterns=unclear_extra_exclusion_patterns,
+        sibling_evidence=confirmed_primary,
+    )
+    unclear_items = [
+        unclear_items[0],
+        *[
+            ev
+            for ev in unclear_items[1:]
+            if (ev.source_id.value, ev.start_offset or 0, ev.end_offset or 0) not in confirmed_spans
+        ],
+    ]
+
+    return [
+        RequirementItem(
+            id=confirmed_id,
+            title=confirmed_title,
+            description=confirmed_description,
+            status=RequirementStatus.CONFIRMED,
+            evidence_quote=left_res.matched_quote,
+            evidence_status=EvidenceStatus.VERIFIED,
+            evidence_items=confirmed_items,
+        ),
+        RequirementItem(
+            id=item.id,
+            title=unclear_title,
+            description=item.description,
+            status=RequirementStatus.UNCLEAR,
+            evidence_quote=right_res.matched_quote,
+            evidence_status=EvidenceStatus.VERIFIED,
+            evidence_items=unclear_items,
+            evidence_note=item.evidence_note,
+        ),
+    ]
+
+
+_SUBJECTIVE_UI_HINT_RE = re.compile(
+    r"\b(?:clean|professional|modern|sleek|minimalist|premium|intuitive|attractive|user[- ]friendly|aesthetic|visual|animation|polish|ui)\b",
+    re.IGNORECASE,
+)
+_SCALING_HINT_RE = re.compile(
+    r"\b(?:scale|scaling|scalability|grow|growth|expand|expansion|future|phase\s*2)\b",
+    re.IGNORECASE,
+)
+
+
 def _split_mixed_unclear_item(
     original_request: str,
     item: RequirementItem,
@@ -249,78 +1037,85 @@ def _split_mixed_unclear_item(
     category_by_id: dict[str, str],
 ) -> list[RequirementItem] | None:
     """Split verified UNCLEAR items containing distinct concrete + subjective clauses."""
-    if (
-        item.status != RequirementStatus.UNCLEAR
-        or item.evidence_status != EvidenceStatus.VERIFIED
-        or not item.evidence_quote
-    ):
+    if item.status != RequirementStatus.UNCLEAR or item.evidence_status != EvidenceStatus.VERIFIED:
         return None
 
-    platform_match = _MIXED_PLATFORM_UI_RE.search(item.evidence_quote)
-    if platform_match is not None:
-        left_res = verify_quote(original_request, platform_match.group("left"))
-        right_res = verify_quote(original_request, platform_match.group("right"))
-        if (
-            left_res.is_verified
-            and left_res.matched_quote is not None
-            and right_res.is_verified
-            and right_res.matched_quote is not None
-        ):
-            confirmed_id = _resolve_unique_id(f"{item.id}-confirmed", len(used_ids), used_ids)
-            category_by_id.setdefault(confirmed_id, "functional_scope")
-            if item.id not in category_by_id:
-                category_by_id[item.id] = "design_ux"
-            return [
-                RequirementItem(
-                    id=confirmed_id,
-                    title="Responsive Desktop and Mobile Browser Support",
-                    description="Verified cross-device support explicitly stated in the client request.",
-                    status=RequirementStatus.CONFIRMED,
-                    evidence_quote=left_res.matched_quote,
-                    evidence_status=EvidenceStatus.VERIFIED,
-                ),
-                RequirementItem(
-                    id=item.id,
-                    title="Visual Design and Interface Polish",
-                    description=item.description,
-                    status=RequirementStatus.UNCLEAR,
-                    evidence_quote=right_res.matched_quote,
-                    evidence_status=EvidenceStatus.VERIFIED,
-                    evidence_note=item.evidence_note,
-                ),
-            ]
+    passage_pairs: list[tuple[str, EvidenceItem | None]] = (
+        [(ev.quote, ev) for ev in item.evidence_items]
+        if item.evidence_items
+        else [(q, None) for q in _candidate_item_quotes(item)]
+    )
+    if not passage_pairs:
+        return None
 
-    capacity_match = _MIXED_CAPACITY_SCALING_RE.search(item.evidence_quote)
-    if capacity_match is not None:
-        left_res = verify_quote(original_request, capacity_match.group("left"))
-        right_res = verify_quote(original_request, capacity_match.group("right"))
-        if (
-            left_res.is_verified
-            and left_res.matched_quote is not None
-            and right_res.is_verified
-            and right_res.matched_quote is not None
-        ):
-            confirmed_id = _resolve_unique_id(f"{item.id}-confirmed", len(used_ids), used_ids)
-            category_by_id.setdefault(confirmed_id, "functional_scope")
-            return [
-                RequirementItem(
-                    id=confirmed_id,
-                    title="Initial User Capacity",
-                    description="Concrete initial user capacity stated in the client request.",
-                    status=RequirementStatus.CONFIRMED,
-                    evidence_quote=left_res.matched_quote,
-                    evidence_status=EvidenceStatus.VERIFIED,
-                ),
-                RequirementItem(
-                    id=item.id,
-                    title="Future Scalability Expectations",
-                    description=item.description,
-                    status=RequirementStatus.UNCLEAR,
-                    evidence_quote=right_res.matched_quote,
-                    evidence_status=EvidenceStatus.VERIFIED,
-                    evidence_note=item.evidence_note,
-                ),
-            ]
+    for quote_text, split_passage in passage_pairs:
+        platform_match = _MIXED_PLATFORM_UI_RE.search(quote_text)
+        if platform_match is not None:
+            left_res = _find_quote_within_evidence_span(
+                original_request, split_passage, platform_match.group("left")
+            )
+            right_res = _find_quote_within_evidence_span(
+                original_request, split_passage, platform_match.group("right")
+            )
+            if (
+                left_res.is_verified
+                and left_res.matched_quote is not None
+                and right_res.is_verified
+                and right_res.matched_quote is not None
+            ):
+                if _is_scope_exclusion_applicable_to_item(
+                    item,
+                    confirmed_clause_text=left_res.matched_quote,
+                ):
+                    return None
+                confirmed_id = _resolve_unique_id(f"{item.id}-confirmed", len(used_ids), used_ids)
+                category_by_id.setdefault(confirmed_id, "functional_scope")
+                if item.id not in category_by_id:
+                    category_by_id[item.id] = "design_ux"
+                return _build_split_unclear_children(
+                    item,
+                    split_passage,
+                    left_res,
+                    right_res,
+                    confirmed_id=confirmed_id,
+                    confirmed_title="Responsive Desktop and Mobile Browser Support",
+                    confirmed_description="Verified cross-device support explicitly stated in the client request.",
+                    unclear_title="Visual Design and Interface Polish",
+                    confirmed_extra_exclusion_patterns=(_SUBJECTIVE_UI_HINT_RE,),
+                )
+
+        capacity_match = _MIXED_CAPACITY_SCALING_RE.search(quote_text)
+        if capacity_match is not None:
+            left_res = _find_quote_within_evidence_span(
+                original_request, split_passage, capacity_match.group("left")
+            )
+            right_res = _find_quote_within_evidence_span(
+                original_request, split_passage, capacity_match.group("right")
+            )
+            if (
+                left_res.is_verified
+                and left_res.matched_quote is not None
+                and right_res.is_verified
+                and right_res.matched_quote is not None
+            ):
+                if _is_scope_exclusion_applicable_to_item(
+                    item,
+                    confirmed_clause_text=left_res.matched_quote,
+                ):
+                    return None
+                confirmed_id = _resolve_unique_id(f"{item.id}-confirmed", len(used_ids), used_ids)
+                category_by_id.setdefault(confirmed_id, "functional_scope")
+                return _build_split_unclear_children(
+                    item,
+                    split_passage,
+                    left_res,
+                    right_res,
+                    confirmed_id=confirmed_id,
+                    confirmed_title="Initial User Capacity",
+                    confirmed_description="Concrete initial user capacity stated in the client request.",
+                    unclear_title="Future Scalability Expectations",
+                    confirmed_extra_exclusion_patterns=(_SCALING_HINT_RE,),
+                )
 
     return None
 
@@ -331,34 +1126,52 @@ def _split_mixed_domain_hosting_item(
     used_ids: set[str],
     category_by_id: dict[str, str],
 ) -> list[RequirementItem] | None:
-    """Split a verified item combining domain ownership with an undecided hosting provider in either order."""
-    if item.evidence_status != EvidenceStatus.VERIFIED or not item.evidence_quote:
+    """Split a verified item combining domain ownership with an undecided hosting provider across one or more passages."""
+    if item.evidence_status != EvidenceStatus.VERIFIED:
         return None
     if item.status not in (RequirementStatus.CONFIRMED, RequirementStatus.UNCLEAR):
         return None
 
-    segments = [
-        seg.strip()
-        for seg in _DOMAIN_HOSTING_SEGMENT_SPLIT_RE.split(item.evidence_quote)
-        if seg and seg.strip()
-    ]
+    passage_pairs: list[tuple[str, EvidenceItem | None]] = (
+        [(ev.quote, ev) for ev in item.evidence_items]
+        if item.evidence_items
+        else [(q, None) for q in _candidate_item_quotes(item)]
+    )
+    if not passage_pairs:
+        return None
+
     domain_quote: str | None = None
+    domain_passage: EvidenceItem | None = None
     hosting_quote: str | None = None
-    for seg in segments:
-        has_domain = _DOMAIN_OWNED_CLAUSE_RE.search(seg)
-        has_hosting = _HOSTING_UNDECIDED_CLAUSE_RE.search(seg)
-        if has_domain and not has_hosting and domain_quote is None:
-            domain_quote = has_domain.group(0)
-        elif has_hosting and hosting_quote is None:
-            hosting_quote = seg
-            if has_domain and domain_quote is None:
+    hosting_passage: EvidenceItem | None = None
+
+    for quote_text, source_passage in passage_pairs:
+        segments = [
+            seg.strip()
+            for seg in _DOMAIN_HOSTING_SEGMENT_SPLIT_RE.split(quote_text)
+            if seg and seg.strip()
+        ]
+        for seg in segments:
+            has_domain = (
+                None if _DOMAIN_NEGATED_CLAUSE_RE.search(seg) else _DOMAIN_OWNED_CLAUSE_RE.search(seg)
+            )
+            has_hosting = _HOSTING_UNDECIDED_CLAUSE_RE.search(seg)
+            if has_domain and not has_hosting and domain_quote is None:
                 domain_quote = has_domain.group(0)
+                domain_passage = source_passage
+            elif has_hosting:
+                if hosting_quote is None:
+                    hosting_quote = seg
+                    hosting_passage = source_passage
+                if has_domain and domain_quote is None:
+                    domain_quote = has_domain.group(0)
+                    domain_passage = source_passage
 
     if domain_quote is None or hosting_quote is None:
         return None
 
-    left_res = verify_quote(original_request, domain_quote)
-    right_res = verify_quote(original_request, hosting_quote)
+    left_res = _find_quote_within_evidence_span(original_request, domain_passage, domain_quote)
+    right_res = _find_quote_within_evidence_span(original_request, hosting_passage, hosting_quote)
     if (
         not left_res.is_verified
         or left_res.matched_quote is None
@@ -367,9 +1180,23 @@ def _split_mixed_domain_hosting_item(
     ):
         return None
 
+    if _is_scope_exclusion_applicable_to_item(
+        item,
+        confirmed_clause_text=left_res.matched_quote,
+    ):
+        return None
+
     domain_id = _resolve_unique_id(f"{item.id}-domain", len(used_ids), used_ids)
     category_by_id.setdefault(domain_id, "infrastructure_hosting")
     category_by_id[item.id] = "infrastructure_hosting"
+    domain_primary = _build_verified_evidence_item(left_res)
+    domain_evidence = _collect_additional_verified_passages(
+        item,
+        domain_primary,
+        domain_passage,
+        excluded_patterns=(_HOSTING_UNDECIDED_CLAUSE_RE,),
+        sibling_evidence=hosting_passage,
+    )
     return [
         RequirementItem(
             id=domain_id,
@@ -378,6 +1205,7 @@ def _split_mixed_domain_hosting_item(
             status=RequirementStatus.CONFIRMED,
             evidence_quote=left_res.matched_quote,
             evidence_status=EvidenceStatus.VERIFIED,
+            evidence_items=domain_evidence,
         ),
         RequirementItem(
             id=item.id,
@@ -386,6 +1214,7 @@ def _split_mixed_domain_hosting_item(
             status=RequirementStatus.MISSING,
             evidence_quote=None,
             evidence_status=EvidenceStatus.NOT_APPLICABLE,
+            evidence_items=[],
             evidence_note="Hosting provider is undecided in the original request; classified as MISSING without a quotation.",
         ),
     ]
@@ -424,6 +1253,7 @@ def verify_requirements(
     candidates: Sequence[ExtractedRequirementCandidate],
 ) -> VerificationOutcome:
     """Verify candidate requirements deterministically against `original_request`."""
+    sources = {EvidenceSourceId.ORIGINAL_REQUEST.value: original_request}
     verified_items: list[RequirementItem] = []
     id_mapping: dict[str, str] = {}
     category_by_id: dict[str, str] = {}
@@ -440,7 +1270,11 @@ def verify_requirements(
 
         if candidate.proposed_status == RequirementStatus.MISSING:
             note: str | None = None
-            if candidate.evidence_quote and candidate.evidence_quote.strip():
+            has_any_quote = bool(
+                (candidate.evidence_quote and candidate.evidence_quote.strip())
+                or any(q and q.strip() for q in candidate.evidence_quotes)
+            )
+            if has_any_quote:
                 note = "Stripped quotation from MISSING requirement: missing decisions have no source quote."
                 warnings.append(
                     f"Requirement '{candidate.title}' ({resolved_id}) is MISSING; removed unsupported quotation."
@@ -454,22 +1288,33 @@ def verify_requirements(
                     status=RequirementStatus.MISSING,
                     evidence_quote=None,
                     evidence_status=EvidenceStatus.NOT_APPLICABLE,
+                    evidence_items=[],
                     evidence_note=note,
                 )
             )
             continue
 
-        quote_result = verify_quote(original_request, candidate.evidence_quote)
+        verified_evidence_items, rejection_reasons, primary_failure = _verify_candidate_passages(
+            sources,
+            candidate,
+            source_id=EvidenceSourceId.ORIGINAL_REQUEST.value,
+        )
 
         if candidate.proposed_status == RequirementStatus.CONFIRMED:
-            if quote_result.is_verified and quote_result.matched_quote is not None:
+            if verified_evidence_items:
+                for rejected_reason in rejection_reasons:
+                    warnings.append(
+                        f"Rejected unverified extra quotation for '{candidate.title}' ({resolved_id}): {rejected_reason}"
+                    )
+                primary_quote = verified_evidence_items[0].quote
                 confirmed_item = RequirementItem(
                     id=resolved_id,
                     title=candidate.title,
                     description=candidate.description,
                     status=RequirementStatus.CONFIRMED,
-                    evidence_quote=quote_result.matched_quote,
+                    evidence_quote=primary_quote,
                     evidence_status=EvidenceStatus.VERIFIED,
+                    evidence_items=verified_evidence_items,
                 )
                 split_items = _split_mixed_domain_hosting_item(
                     original_request,
@@ -481,28 +1326,70 @@ def verify_requirements(
                     for split_item in split_items:
                         if not _is_duplicate_domain_ownership_item(split_item, verified_items):
                             verified_items.append(split_item)
-                elif OUT_OF_CURRENT_SCOPE_RE.search(
-                    f"{candidate.title} {candidate.description} {quote_result.matched_quote}"
-                ) and _FUTURE_CONSIDERATION_RE.search(
-                    f"{candidate.title} {candidate.description} {quote_result.matched_quote}"
-                ):
-                    verified_items.append(
-                        RequirementItem(
-                            id=resolved_id,
-                            title=candidate.title,
-                            description=candidate.description,
-                            status=RequirementStatus.UNCLEAR,
-                            evidence_quote=quote_result.matched_quote,
-                            evidence_status=EvidenceStatus.VERIFIED,
-                            evidence_note="Future-phase consideration explicitly excluded from the current project scope.",
-                        )
+                else:
+                    verified_quotes = [e.quote for e in verified_evidence_items]
+                    applicable_out_of_scope = _is_scope_exclusion_applicable_to_text(
+                        candidate.title,
+                        candidate.description,
+                        verified_quotes,
                     )
-                elif not _is_duplicate_domain_ownership_item(confirmed_item, verified_items):
-                    verified_items.append(confirmed_item)
+                    applicable_future_consideration = _has_applicable_scope_pattern(
+                        candidate.title,
+                        candidate.description,
+                        verified_quotes,
+                        pattern=_FUTURE_CONSIDERATION_RE,
+                        strip_pattern_from_full_clause=True,
+                    )
+                    if applicable_out_of_scope or applicable_future_consideration:
+                        note = (
+                            "Future-phase consideration explicitly excluded from the current project scope."
+                            if applicable_future_consideration
+                            else "Explicitly excluded from the current project scope."
+                        )
+                        verified_items.append(
+                            RequirementItem(
+                                id=resolved_id,
+                                title=candidate.title,
+                                description=candidate.description,
+                                status=RequirementStatus.UNCLEAR,
+                                evidence_quote=primary_quote,
+                                evidence_status=EvidenceStatus.VERIFIED,
+                                evidence_items=verified_evidence_items,
+                                evidence_note=note,
+                            )
+                        )
+                    elif any(_HOSTING_UNDECIDED_CLAUSE_RE.search(q) for q in verified_quotes) or (
+                        any(_DOMAIN_NEGATED_CLAUSE_RE.search(q) for q in verified_quotes)
+                        and not any(
+                            _DOMAIN_OWNED_CLAUSE_RE.search(q) and not _DOMAIN_NEGATED_CLAUSE_RE.search(q)
+                            for q in verified_quotes
+                        )
+                        and re.search(
+                            r"\b(?:domain\s+ownership|existing\s+domain|own(?:s|ed)?\s+(?:a\s+)?domain)\b",
+                            f"{candidate.title} {candidate.description}",
+                            re.IGNORECASE,
+                        )
+                    ):
+                        warnings.append(
+                            f"Downgraded '{candidate.title}' ({resolved_id}) from CONFIRMED to UNCLEAR: evidence indicates hosting is undecided or domain ownership is negated."
+                        )
+                        verified_items.append(
+                            RequirementItem(
+                                id=resolved_id,
+                                title=candidate.title,
+                                description=candidate.description,
+                                status=RequirementStatus.UNCLEAR,
+                                evidence_quote=primary_quote,
+                                evidence_status=EvidenceStatus.VERIFIED,
+                                evidence_items=verified_evidence_items,
+                                evidence_note="Downgraded from CONFIRMED: quote indicates undecided hosting or negated domain ownership.",
+                            )
+                        )
+                    elif not _is_duplicate_domain_ownership_item(confirmed_item, verified_items):
+                        verified_items.append(confirmed_item)
             else:
-                reason = quote_result.reason or "Supporting quotation could not be verified."
                 warnings.append(
-                    f"Downgraded '{candidate.title}' ({resolved_id}) from CONFIRMED to UNCLEAR: {reason}"
+                    f"Downgraded '{candidate.title}' ({resolved_id}) from CONFIRMED to UNCLEAR: {primary_failure}"
                 )
                 verified_items.append(
                     RequirementItem(
@@ -512,17 +1399,25 @@ def verify_requirements(
                         status=RequirementStatus.UNCLEAR,
                         evidence_quote=None,
                         evidence_status=EvidenceStatus.UNSUPPORTED,
-                        evidence_note=f"Downgraded from CONFIRMED: {reason}",
+                        evidence_items=[],
+                        evidence_note=f"Downgraded from CONFIRMED: {primary_failure}",
                     )
                 )
             continue
 
         # proposed_status == RequirementStatus.UNCLEAR
-        if quote_result.is_verified and quote_result.matched_quote is not None:
+        if verified_evidence_items:
+            for rejected_reason in rejection_reasons:
+                warnings.append(
+                    f"Rejected unverified extra quotation for '{candidate.title}' ({resolved_id}): {rejected_reason}"
+                )
+            primary_quote = verified_evidence_items[0].quote
             out_of_scope_note = (
                 "Future-phase consideration explicitly excluded from the current project scope."
-                if OUT_OF_CURRENT_SCOPE_RE.search(
-                    f"{candidate.title} {candidate.description} {quote_result.matched_quote}"
+                if _is_scope_exclusion_applicable_to_text(
+                    candidate.title,
+                    candidate.description,
+                    [e.quote for e in verified_evidence_items],
                 )
                 else None
             )
@@ -531,8 +1426,9 @@ def verify_requirements(
                 title=candidate.title,
                 description=candidate.description,
                 status=RequirementStatus.UNCLEAR,
-                evidence_quote=quote_result.matched_quote,
+                evidence_quote=primary_quote,
                 evidence_status=EvidenceStatus.VERIFIED,
+                evidence_items=verified_evidence_items,
                 evidence_note=out_of_scope_note,
             )
             split_items = _split_mixed_domain_hosting_item(
@@ -553,10 +1449,13 @@ def verify_requirements(
             else:
                 verified_items.append(unclear_item)
         else:
-            reason = quote_result.reason or "Supporting quotation could not be verified."
-            if candidate.evidence_quote and candidate.evidence_quote.strip():
+            has_candidate_quote = bool(
+                (candidate.evidence_quote and candidate.evidence_quote.strip())
+                or any(q and q.strip() for q in candidate.evidence_quotes)
+            )
+            if has_candidate_quote:
                 warnings.append(
-                    f"Rejected unverified quotation for UNCLEAR item '{candidate.title}' ({resolved_id}): {reason}"
+                    f"Rejected unverified quotation for UNCLEAR item '{candidate.title}' ({resolved_id}): {primary_failure}"
                 )
             verified_items.append(
                 RequirementItem(
@@ -566,7 +1465,8 @@ def verify_requirements(
                     status=RequirementStatus.UNCLEAR,
                     evidence_quote=None,
                     evidence_status=EvidenceStatus.UNSUPPORTED,
-                    evidence_note=reason,
+                    evidence_items=[],
+                    evidence_note=primary_failure,
                 )
             )
 
@@ -582,13 +1482,71 @@ def verify_reclassification(
     original_request: str,
     item: RequirementItem,
     target_status: RequirementStatus,
+    *,
+    sources: Mapping[str, str] | None = None,
 ) -> RequirementItem:
     """Reclassify a requirement while enforcing deterministic evidence verification."""
     request = ReclassificationRequest(item=item, target_status=target_status)
+    if target_status == RequirementStatus.MISSING:
+        return request.apply()
+
+    active_sources = sources or {EvidenceSourceId.ORIGINAL_REQUEST.value: original_request}
+    reverified_items: list[EvidenceItem] = []
+    seen_spans: set[tuple[str, int, int]] = set()
+    failure_reason: str | None = None
+
+    if item.evidence_items:
+        verified_by_index: dict[int, EvidenceItem] = {}
+        validated_duplicate_indices: set[int] = set()
+        for idx, ev in enumerate(item.evidence_items):
+            if _validate_existing_verified_evidence_item(active_sources, ev):
+                assert ev.start_offset is not None and ev.end_offset is not None
+                span_key = (ev.source_id.value, ev.start_offset, ev.end_offset)
+                if span_key not in seen_spans:
+                    seen_spans.add(span_key)
+                    verified_by_index[idx] = ev
+                else:
+                    validated_duplicate_indices.add(idx)
+
+        for idx, ev in enumerate(item.evidence_items):
+            if idx in verified_by_index or idx in validated_duplicate_indices:
+                continue
+            source_key = ev.source_id.value if isinstance(ev.source_id, EvidenceSourceId) else str(ev.source_id)
+            res = verify_quote_in_sources(
+                active_sources,
+                ev.quote,
+                source_id=source_key,
+                excluded_spans=seen_spans,
+            )
+            if res.is_verified and res.matched_quote is not None:
+                verified_ev = _build_verified_evidence_item(res, source_id=source_key)
+                span_key = (
+                    verified_ev.source_id.value,
+                    verified_ev.start_offset or 0,
+                    verified_ev.end_offset or 0,
+                )
+                if span_key not in seen_spans:
+                    seen_spans.add(span_key)
+                    verified_by_index[idx] = verified_ev
+            elif failure_reason is None:
+                failure_reason = res.reason
+
+        reverified_items = [verified_by_index[idx] for idx in sorted(verified_by_index)]
+    elif item.evidence_quote:
+        res = verify_quote_in_sources(
+            active_sources,
+            item.evidence_quote,
+            source_id=EvidenceSourceId.ORIGINAL_REQUEST.value,
+        )
+        if res.is_verified and res.matched_quote is not None:
+            reverified_items.append(_build_verified_evidence_item(res))
+        else:
+            failure_reason = res.reason
+    else:
+        failure_reason = "No supporting quotation was provided."
 
     if target_status == RequirementStatus.CONFIRMED:
-        quote_result = verify_quote(original_request, item.evidence_quote)
-        if not quote_result.is_verified or quote_result.matched_quote is None:
+        if not reverified_items:
             raise ValueError(
                 "Unsupported or unverified evidence cannot be reclassified to CONFIRMED."
             )
@@ -597,31 +1555,32 @@ def verify_reclassification(
             title=item.title,
             description=item.description,
             status=RequirementStatus.CONFIRMED,
-            evidence_quote=quote_result.matched_quote,
+            evidence_quote=reverified_items[0].quote,
             evidence_status=EvidenceStatus.VERIFIED,
+            evidence_items=reverified_items,
             evidence_note=item.evidence_note,
         )
 
-    if target_status == RequirementStatus.UNCLEAR:
-        quote_result = verify_quote(original_request, item.evidence_quote)
-        if quote_result.is_verified and quote_result.matched_quote is not None:
-            return RequirementItem(
-                id=item.id,
-                title=item.title,
-                description=item.description,
-                status=RequirementStatus.UNCLEAR,
-                evidence_quote=quote_result.matched_quote,
-                evidence_status=EvidenceStatus.VERIFIED,
-                evidence_note=item.evidence_note,
-            )
+    # target_status == RequirementStatus.UNCLEAR
+    if reverified_items:
         return RequirementItem(
             id=item.id,
             title=item.title,
             description=item.description,
             status=RequirementStatus.UNCLEAR,
-            evidence_quote=None,
-            evidence_status=EvidenceStatus.UNSUPPORTED,
-            evidence_note=quote_result.reason or item.evidence_note,
+            evidence_quote=reverified_items[0].quote,
+            evidence_status=EvidenceStatus.VERIFIED,
+            evidence_items=reverified_items,
+            evidence_note=item.evidence_note,
         )
 
-    return request.apply()
+    return RequirementItem(
+        id=item.id,
+        title=item.title,
+        description=item.description,
+        status=RequirementStatus.UNCLEAR,
+        evidence_quote=None,
+        evidence_status=EvidenceStatus.UNSUPPORTED,
+        evidence_items=[],
+        evidence_note=failure_reason or item.evidence_note,
+    )
