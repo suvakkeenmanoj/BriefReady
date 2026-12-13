@@ -42,9 +42,12 @@ export function OriginalRequestPanel({
   highlightedEvidence,
   onClearHighlight,
 }: OriginalRequestPanelProps) {
-  const isClarificationSource =
+  const isLatestClarificationSource =
     highlightedEvidence !== null &&
-    highlightedEvidence.source_id !== "original_request";
+    highlightedEvidence.source_id === "latest_clarification_response";
+  const isPreviousStageSource =
+    highlightedEvidence !== null &&
+    highlightedEvidence.source_id === "previous_accepted_stage";
 
   return (
     <aside
@@ -81,11 +84,24 @@ export function OriginalRequestPanel({
           ) : null}
         </div>
 
-        {isClarificationSource ? (
+        {isLatestClarificationSource ? (
           <p className="mb-2.5 rounded-md border border-amber-200 bg-amber-50/70 px-3 py-2 text-xs text-amber-900">
-            Selected evidence originates from &ldquo;
-            {formatEvidenceSourceLabel(highlightedEvidence.source_id)}
-            &rdquo; rather than the original request.
+            Selected evidence comes from the latest client clarification rather than the
+            immutable baseline request. View the highlighted passage in the{" "}
+            <a
+              href="#clarification-response-panel"
+              className="font-semibold underline hover:text-amber-950"
+            >
+              Latest clarification response
+            </a>{" "}
+            panel.
+          </p>
+        ) : null}
+
+        {isPreviousStageSource ? (
+          <p className="mb-2.5 rounded-md border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-700">
+            Selected evidence is retained as provenance from a previous accepted stage
+            rather than the current verbatim baseline or latest clarification text.
           </p>
         ) : null}
 

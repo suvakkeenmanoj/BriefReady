@@ -5,7 +5,12 @@ from dataclasses import dataclass, field
 import re
 from typing import Literal
 
-from app.schemas.brief import EvidenceStatus, RequirementItem, RequirementStatus
+from app.schemas.brief import (
+    EvidenceSourceId,
+    EvidenceStatus,
+    RequirementItem,
+    RequirementStatus,
+)
 from app.services.evidence_verifier import OUT_OF_CURRENT_SCOPE_RE
 
 # --- Domain & Context Applicability Patterns ---
@@ -188,6 +193,24 @@ _VAGUE_BUDGET_RE = re.compile(
     r"\b(affordable|cheap|low[- ]cost|budget[- ]friendly|inexpensive|reasonable\s+(?:price|cost|budget))\b",
     re.IGNORECASE,
 )
+
+_ORDER_THRESHOLD_BUDGET_EXCLUDE_RE = re.compile(
+    r"(?:"
+    r"\b(?:for\s+)?orders?\s+(?:valued\s+|totaling\s+)?(?:below|under|above|over|exceeding|less\s+than|more\s+than|at\s+least|at\s+most|up\s+to|of)\s*(?:₹|\$|€|£|\b(?:inr|usd|eur|gbp|rs\.?)\b)?\s*\d[\d,]*(?:\.\d+)?(?:\s*[kKlLmM]\b|\s*(?:lakhs?|crores?|thousand|million)\b)?(?:\s*(?:₹|\$|€|£|\b(?:inr|usd|eur|gbp|rs\.?)\b))?"
+    r"|\b(?:cash\s+on\s+delivery|\bcod\b|free\s+shipping|shipping|delivery|handling(?:\s+(?:fee|charge))?|surcharge|minimum\s+order|cart\s+value)\b(?![^.;\n]{0,20}\b(?:budget|cap|spend\s+limit|funding)\b)[^.;\n]{0,45}?\b(?:below|under|above|over|at\s+least|at\s+most|up\s+to|of|is|costs?|charge|fee)\s*(?:₹|\$|€|£|\b(?:inr|usd|eur|gbp|rs\.?)\b)?\s*\d[\d,]*(?:\.\d+)?(?:\s*[kKlLmM]\b|\s*(?:lakhs?|crores?|thousand|million)\b)?(?:\s*(?:₹|\$|€|£|\b(?:inr|usd|eur|gbp|rs\.?)\b))?"
+    r"|(?:₹|\$|€|£|\b(?:inr|usd|eur|gbp|rs\.?)\b)\s*\d[\d,]*(?:\.\d+)?\s*(?:shipping|delivery|handling|fee|charge|surcharge|per\s+order)\b"
+    r"|\b\d[\d,]*(?:\.\d+)?\s*(?:₹|\$|€|£|\b(?:inr|usd|eur|gbp|rs\.?)\b)\s*(?:shipping|delivery|handling|fee|charge|surcharge|per\s+order)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _has_concrete_project_budget(text: str) -> bool:
+    """Return True when text specifies a concrete project budget rather than an order/COD/shipping threshold."""
+    if not text or not text.strip():
+        return False
+    cleaned = _ORDER_THRESHOLD_BUDGET_EXCLUDE_RE.sub(" ", text)
+    return bool(_CONCRETE_BUDGET_RE.search(cleaned))
 
 _INDECISION_OR_DEFERRAL_RE = re.compile(
     r"\b("
@@ -1060,11 +1083,11 @@ def _budget_covered(
             if (
                 item.status == RequirementStatus.CONFIRMED
                 and (_VAGUE_BUDGET_RE.search(text) or _INDECISION_OR_DEFERRAL_RE.search(text))
-                and not _CONCRETE_BUDGET_RE.search(text)
+                and not _has_concrete_project_budget(text)
             ):
                 continue
             return True
-    return bool(_CONCRETE_BUDGET_RE.search(original_request))
+    return _has_concrete_project_budget(original_request)
 
 
 def _timeline_covered(
@@ -1204,6 +1227,26 @@ def _hosting_covered(
     requirements: Sequence[RequirementItem],
     category_by_id: Mapping[str, str],
 ) -> bool:
+    for item in requirements:
+        if item.status != RequirementStatus.CONFIRMED:
+            continue
+        if any(
+            ev.source_id
+            in {
+                EvidenceSourceId.LATEST_CLARIFICATION_RESPONSE,
+                EvidenceSourceId.PREVIOUS_ACCEPTED_STAGE,
+            }
+            for ev in item.evidence_items
+        ):
+            cleaned_clar = _strip_comparative_references(_combined_req_text(item))
+            if (
+                (_CONCRETE_HOSTING_RE.search(cleaned_clar) or _HOSTING_REQ_RE.search(cleaned_clar))
+                and not _HOSTING_INDECISION_RE.search(cleaned_clar)
+                and not _INDECISION_OR_DEFERRAL_RE.search(cleaned_clar)
+                and not _is_domain_only_text(cleaned_clar)
+            ):
+                return True
+
     cleaned_request = _strip_comparative_references(original_request)
     if _HOSTING_INDECISION_RE.search(cleaned_request):
         for item in requirements:
@@ -1812,7 +1855,7 @@ def infer_requirement_subfacet(
                 return "customer_role"
         return cat
 
-    if _BUDGET_REQ_RE.search(text) or _CONCRETE_BUDGET_RE.search(text) or _VAGUE_BUDGET_RE.search(text):
+    if _BUDGET_REQ_RE.search(text) or _has_concrete_project_budget(text) or _VAGUE_BUDGET_RE.search(text):
         return "budget"
     if _TIMELINE_REQ_RE.search(text) or _CONCRETE_TIMELINE_RE.search(text):
         return "timeline_constraints"
@@ -1899,7 +1942,7 @@ def resolved_confirmed_subfacets(
         for item in confirmed:
             if infer_requirement_subfacet(item, resolved_cats) == "budget":
                 text = _combined_req_text(item)
-                if _CONCRETE_BUDGET_RE.search(text) and not (
+                if _has_concrete_project_budget(text) and not (
                     _VAGUE_BUDGET_RE.search(text) or _INDECISION_OR_DEFERRAL_RE.search(text)
                 ):
                     resolved.add("budget")
@@ -2362,7 +2405,7 @@ def _confirmed_evidence_answers_missing_decision(
                 uncontested and _budget_commercial_subtopics_answered(item_text, budget_confirmed_text)
             )
         has_confirmed_budget = any(
-            _CONCRETE_BUDGET_RE.search(_combined_req_text(r))
+            _has_concrete_project_budget(_combined_req_text(r))
             and not _INDECISION_OR_DEFERRAL_RE.search(_combined_req_text(r))
             for r in confirmed_items
             if infer_requirement_dimension(r, resolved_categories) == "budget"
@@ -2372,7 +2415,7 @@ def _confirmed_evidence_answers_missing_decision(
         if not uncontested or _confirmed_items_for_dimension("budget", requirements, resolved_categories):
             return False
         return any(
-            _CONCRETE_BUDGET_RE.search(clause) and not _INDECISION_OR_DEFERRAL_RE.search(clause)
+            _has_concrete_project_budget(clause) and not _INDECISION_OR_DEFERRAL_RE.search(clause)
             for clause in re.split(r"[.!?\n;]+", original_request)
             if clause.strip()
         )
@@ -2680,21 +2723,28 @@ def evaluate_completeness(
     original_request: str,
     verified_requirements: Sequence[RequirementItem],
     category_by_id: Mapping[str, str] | None = None,
+    *,
+    additional_source_text: str | None = None,
 ) -> CompletenessOutcome:
     """Identify uncovered applicable software project dimensions as synthetic MISSING items."""
     resolved_categories = category_by_id or {}
+    combined_source_text = (
+        f"{original_request}\n{additional_source_text}".strip()
+        if additional_source_text and additional_source_text.strip()
+        else original_request
+    )
     context_profile = build_project_context_profile(
-        original_request,
+        combined_source_text,
         verified_requirements,
         category_by_id=resolved_categories,
     )
     inapplicable_dims = {
         dimension.id
         for dimension in COMPLETENESS_DIMENSIONS
-        if not dimension.is_applicable(original_request, verified_requirements)
+        if not dimension.is_applicable(combined_source_text, verified_requirements)
     }
     explicitly_excluded_dims = _explicitly_excluded_dimensions(
-        original_request,
+        combined_source_text,
         verified_requirements,
         inapplicable_dims,
     )
@@ -2705,7 +2755,7 @@ def evaluate_completeness(
             item,
             resolved_categories,
             explicitly_excluded_dims,
-            original_request,
+            combined_source_text,
             verified_requirements,
         )
     ]
@@ -2730,7 +2780,7 @@ def evaluate_completeness(
             continue
 
         dimension_question = (
-            dimension.question_builder(original_request, base_requirements)
+            dimension.question_builder(combined_source_text, base_requirements)
             if dimension.question_builder is not None
             else (dimension.default_question, dimension.rationale)
         )
@@ -2764,7 +2814,7 @@ def evaluate_completeness(
                     suggested_questions.setdefault(existing.id, dimension_question)
                     primary_assigned = True
 
-        if dimension.is_covered(original_request, base_requirements, resolved_categories):
+        if dimension.is_covered(combined_source_text, base_requirements, resolved_categories):
             if any(req.status == RequirementStatus.MISSING for req in matching_reqs):
                 dim_status: Literal["CONFIRMED", "UNCLEAR", "MISSING", "NOT_APPLICABLE"] = "MISSING"
             elif any(req.status == RequirementStatus.UNCLEAR for req in matching_reqs):

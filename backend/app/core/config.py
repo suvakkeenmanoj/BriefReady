@@ -41,6 +41,7 @@ class Settings(BaseSettings):
     min_request_chars: int = Field(default=10, ge=1)
     max_request_chars: int = Field(default=15000, ge=100, le=100000)
     max_body_bytes: int = Field(default=65536, ge=1024, le=1048576)
+    max_clarify_body_bytes: int = Field(default=524288, ge=1024, le=2097152)
 
     gemini_api_key: SecretStr | None = None
     gemini_model: str = ""

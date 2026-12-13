@@ -16,6 +16,7 @@ interface RequestInputFormProps {
   errorMessage: string | null;
   errorDetails: string[];
   hasAnalysis: boolean;
+  isBaselineLocked?: boolean;
 }
 
 export function RequestInputForm({
@@ -27,11 +28,12 @@ export function RequestInputForm({
   errorMessage,
   errorDetails,
   hasAnalysis,
+  isBaselineLocked = false,
 }: RequestInputFormProps) {
   const validationError = value.length > 0 ? validateClientRequest(value) : null;
   const charCount = value.length;
   const isOverLimit = charCount > MAX_CLIENT_REQUEST_CHARS;
-  const canSubmit = !isLoading && validateClientRequest(value) === null;
+  const canSubmit = !isLoading && !isBaselineLocked && validateClientRequest(value) === null;
 
   function handleFormSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -67,7 +69,11 @@ export function RequestInputForm({
             Paste the client&apos;s email, chat transcript, or project notes exactly as received.
           </p>
         </div>
-        {hasAnalysis ? (
+        {isBaselineLocked ? (
+          <span className="inline-flex items-center rounded-md border border-slate-200 bg-slate-100 px-2.5 py-0.5 text-xs font-medium text-slate-700">
+            Locked baseline request
+          </span>
+        ) : hasAnalysis ? (
           <span className="text-xs font-medium text-slate-500">
             Edit and re-run anytime
           </span>
@@ -84,7 +90,12 @@ export function RequestInputForm({
             name="client_request"
             rows={hasAnalysis ? 5 : 8}
             value={value}
-            onChange={(event) => onChange(event.target.value)}
+            readOnly={isBaselineLocked}
+            onChange={(event) => {
+              if (!isBaselineLocked) {
+                onChange(event.target.value);
+              }
+            }}
             onKeyDown={handleTextareaKeyDown}
             disabled={isLoading}
             placeholder={
@@ -92,7 +103,11 @@ export function RequestInputForm({
             }
             aria-invalid={validationError !== null || errorMessage !== null}
             aria-describedby="request-input-meta"
-            className="block w-full resize-y rounded-lg border border-slate-300 bg-slate-50/40 px-3.5 py-3 text-sm leading-relaxed text-slate-900 placeholder:text-slate-400 focus:border-indigo-600 focus:bg-white focus:outline-none focus:ring-2 focus:ring-indigo-600/20 disabled:cursor-not-allowed disabled:opacity-60"
+            className={`block w-full resize-y rounded-lg border px-3.5 py-3 text-sm leading-relaxed text-slate-900 placeholder:text-slate-400 focus:outline-none disabled:cursor-not-allowed disabled:opacity-60 ${
+              isBaselineLocked
+                ? "border-slate-200 bg-slate-100/80 text-slate-700"
+                : "border-slate-300 bg-slate-50/40 focus:border-indigo-600 focus:bg-white focus:ring-2 focus:ring-indigo-600/20"
+            }`}
           />
 
           <div
@@ -131,43 +146,67 @@ export function RequestInputForm({
           </div>
         ) : null}
 
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5">
-            <button
-              type="submit"
-              disabled={!canSubmit}
-              aria-busy={isLoading}
-              className="inline-flex items-center justify-center gap-2 rounded-lg bg-indigo-700 px-4 py-2.5 text-sm font-medium text-white shadow-xs transition-colors hover:bg-indigo-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 disabled:cursor-not-allowed disabled:bg-slate-300 disabled:text-slate-600"
-            >
-              {isLoading ? (
-                <>
-                  <span
-                    className="h-4 w-4 rounded-full border-2 border-white/30 border-t-white animate-spin motion-reduce:animate-none"
-                    aria-hidden="true"
-                  />
-                  Analyzing request...
-                </>
-              ) : (
-                "Analyze request"
-              )}
-            </button>
-
-            {value.length > 0 ? (
+        {isBaselineLocked ? (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs text-slate-600">
+            <span>
+              Baseline text is immutable so earlier evidence offsets stay accurate. Submit a
+              clarification in{" "}
+              <a
+                href="#clarification-response-panel"
+                className="font-semibold text-indigo-700 underline hover:text-indigo-900"
+              >
+                Latest clarification response
+              </a>{" "}
+              or create a{" "}
               <button
                 type="button"
                 onClick={onClear}
-                disabled={isLoading}
-                className="inline-flex items-center justify-center rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm font-medium text-slate-700 transition-colors hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 disabled:cursor-not-allowed disabled:opacity-50"
+                className="font-semibold text-indigo-700 underline hover:text-indigo-900"
               >
-                Clear
+                New project draft
               </button>
-            ) : null}
+              .
+            </span>
           </div>
+        ) : (
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5">
+              <button
+                type="submit"
+                disabled={!canSubmit}
+                aria-busy={isLoading}
+                className="inline-flex items-center justify-center gap-2 rounded-lg bg-indigo-700 px-4 py-2.5 text-sm font-medium text-white shadow-xs transition-colors hover:bg-indigo-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 disabled:cursor-not-allowed disabled:bg-slate-300 disabled:text-slate-600"
+              >
+                {isLoading ? (
+                  <>
+                    <span
+                      className="h-4 w-4 rounded-full border-2 border-white/30 border-t-white animate-spin motion-reduce:animate-none"
+                      aria-hidden="true"
+                    />
+                    Analyzing request...
+                  </>
+                ) : (
+                  "Analyze request"
+                )}
+              </button>
 
-          <p className="text-xs text-slate-500">
-            Every confirmed requirement is deterministically checked against your exact text.
-          </p>
-        </div>
+              {value.length > 0 ? (
+                <button
+                  type="button"
+                  onClick={onClear}
+                  disabled={isLoading}
+                  className="inline-flex items-center justify-center rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm font-medium text-slate-700 transition-colors hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  Clear
+                </button>
+              ) : null}
+            </div>
+
+            <p className="text-xs text-slate-500">
+              Every confirmed requirement is deterministically checked against your exact text.
+            </p>
+          </div>
+        )}
       </form>
     </section>
   );

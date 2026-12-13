@@ -15,6 +15,7 @@ from app.schemas.brief import (
     ExtractedAnalysisPayload,
     ExtractedClarificationCandidate,
     ProjectBrief,
+    RequirementChangeStatus,
     RequirementItem,
     RequirementStatus,
 )
@@ -986,6 +987,8 @@ def is_deliverable_eligible(
 
     if _has_applicable_scope_exclusion(item) or _NEGATED_TITLE_EXCLUSION_RE.search(title):
         return False
+    if item.change_status == RequirementChangeStatus.SUPERSEDED:
+        return False
 
     non_deliverable_title = bool(_SCOPE_CONSTRAINT_TITLE_RE.search(title) or not _FEATURE_NOUN_GUARD_RE.search(title))
     if _PAYMENT_EXCLUSION_IN_ITEM_RE.search(combined) and (
@@ -1032,6 +1035,7 @@ def _render_brief_markdown(
     confirmed_scope: Sequence[str],
     unresolved_decisions: Sequence[str],
     deliverables: Sequence[DeliverableItem],
+    superseded_scope: Sequence[str] = (),
 ) -> str:
     """Render deterministic Markdown for the confirmed-only project brief."""
     lines: list[str] = [
@@ -1047,6 +1051,10 @@ def _render_brief_markdown(
         lines.extend(f"- {entry}" for entry in confirmed_scope)
     else:
         lines.append("- [To be confirmed] No verified requirements have been confirmed yet.")
+
+    if superseded_scope:
+        lines.extend(["", "## Superseded / Removed from Scope"])
+        lines.extend(f"- {entry}" for entry in superseded_scope)
 
     lines.extend(["", "## Unresolved Decisions"])
     if unresolved_decisions:
@@ -1068,10 +1076,26 @@ def build_project_brief(
     category_by_id: Mapping[str, str] | None = None,
 ) -> ProjectBrief:
     """Assemble a confirmed-only ProjectBrief with `[To be confirmed]` unresolved markers."""
-    confirmed_items = [item for item in requirements if item.status == RequirementStatus.CONFIRMED]
-    unresolved_items = [item for item in requirements if item.status != RequirementStatus.CONFIRMED]
+    confirmed_items = [
+        item
+        for item in requirements
+        if item.status == RequirementStatus.CONFIRMED
+        and item.change_status != RequirementChangeStatus.SUPERSEDED
+    ]
+    superseded_items = [
+        item
+        for item in requirements
+        if item.change_status == RequirementChangeStatus.SUPERSEDED
+    ]
+    unresolved_items = [
+        item
+        for item in requirements
+        if item.status != RequirementStatus.CONFIRMED
+        and item.change_status != RequirementChangeStatus.SUPERSEDED
+    ]
 
     confirmed_scope = [f"{item.title}: {item.description}" for item in confirmed_items]
+    superseded_scope = [f"{item.title}: {item.description}" for item in superseded_items]
     unresolved_decisions = [
         f"{item.title} — [To be confirmed]: {item.description}" for item in unresolved_items
     ]
@@ -1100,6 +1124,7 @@ def build_project_brief(
         confirmed_scope=confirmed_scope,
         unresolved_decisions=unresolved_decisions,
         deliverables=deliverables,
+        superseded_scope=superseded_scope,
     )
 
     return ProjectBrief(

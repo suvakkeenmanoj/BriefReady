@@ -347,11 +347,22 @@ def _validate_existing_verified_evidence_item(
         return False
 
     source_text = sources.get(resolved_source.value)
-    if source_text is None:
-        return False
-
     if ev.start_offset is None or ev.end_offset is None:
         return False
+
+    if source_text is None:
+        # Sequential refinements carry prior-stage clarification quotes without archiving full chat transcripts.
+        if resolved_source != EvidenceSourceId.PREVIOUS_ACCEPTED_STAGE:
+            return False
+        if not (0 <= ev.start_offset < ev.end_offset):
+            return False
+        if (ev.end_offset - ev.start_offset) != len(ev.quote):
+            return False
+        if unicodedata.combining(ev.quote[0]) != 0:
+            return False
+        norm_quote, _ = _normalize_with_spans(ev.quote)
+        return _has_substantive_alnum_content(norm_quote)
+
     if not (0 <= ev.start_offset < ev.end_offset <= len(source_text)):
         return False
     if source_text[ev.start_offset : ev.end_offset] != ev.quote:
@@ -784,6 +795,57 @@ def verify_quote(original_request: str, candidate_quote: str | None) -> QuoteVer
         candidate_quote,
         source_id=EvidenceSourceId.ORIGINAL_REQUEST.value,
     )
+
+
+def verify_candidate_evidence_across_sources(
+    sources: Mapping[str, str],
+    quote_candidates: Sequence[tuple[str, str]],
+    *,
+    excluded_spans: set[tuple[str, int, int]] | None = None,
+) -> tuple[list[EvidenceItem], list[str]]:
+    """Verify source-tagged quote candidates strictly against active named sources without cross-source fallback."""
+    verified_items: list[EvidenceItem] = []
+    failure_reasons: list[str] = []
+    seen_spans: set[tuple[str, int, int]] = set(excluded_spans or ())
+
+    for raw_source_id, candidate_quote in quote_candidates:
+        normalized_source = raw_source_id.strip() if isinstance(raw_source_id, str) else ""
+        if normalized_source == EvidenceSourceId.PREVIOUS_ACCEPTED_STAGE.value:
+            failure_reasons.append(
+                "Evidence source 'previous_accepted_stage' cannot be verified as new extraction evidence."
+            )
+            continue
+
+        try:
+            source_enum = EvidenceSourceId(normalized_source)
+        except ValueError:
+            failure_reasons.append(f"Unknown evidence source '{raw_source_id}'.")
+            continue
+
+        res = verify_quote_in_sources(
+            sources,
+            candidate_quote,
+            source_id=source_enum.value,
+            excluded_spans=seen_spans,
+        )
+        if not res.is_verified or res.matched_quote is None:
+            failure_reasons.append(
+                res.reason or f"Supporting quotation could not be verified in source '{source_enum.value}'."
+            )
+            continue
+
+        verified_item = _build_verified_evidence_item(res, source_id=source_enum.value)
+        span_key = (
+            verified_item.source_id.value,
+            verified_item.start_offset or 0,
+            verified_item.end_offset or 0,
+        )
+        if span_key in seen_spans:
+            continue
+        seen_spans.add(span_key)
+        verified_items.append(verified_item)
+
+    return verified_items, failure_reasons
 
 
 def _find_quote_within_evidence_span(
@@ -1559,6 +1621,7 @@ def verify_reclassification(
             evidence_status=EvidenceStatus.VERIFIED,
             evidence_items=reverified_items,
             evidence_note=item.evidence_note,
+            change_status=item.change_status,
         )
 
     # target_status == RequirementStatus.UNCLEAR
@@ -1572,6 +1635,7 @@ def verify_reclassification(
             evidence_status=EvidenceStatus.VERIFIED,
             evidence_items=reverified_items,
             evidence_note=item.evidence_note,
+            change_status=item.change_status,
         )
 
     return RequirementItem(
@@ -1583,4 +1647,5 @@ def verify_reclassification(
         evidence_status=EvidenceStatus.UNSUPPORTED,
         evidence_items=[],
         evidence_note=failure_reason or item.evidence_note,
+        change_status=item.change_status,
     )

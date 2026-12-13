@@ -3384,3 +3384,43 @@ def test_l2_context_grounded_explanations_differ_by_domain_and_preserve_three_st
     assert port_assess["delivery_fulfillment"].status == "NOT_APPLICABLE"
     assert port_assess["security_privacy"].status == "NOT_APPLICABLE"
     assert port_assess["functional_scope"].status == "CONFIRMED"
+
+
+def test_cod_order_threshold_below_2000_does_not_satisfy_project_budget() -> None:
+    """COD order threshold ('below ₹2,000') must never mark total project budget covered."""
+    from app.services.completeness import _budget_covered, _has_concrete_project_budget, resolved_confirmed_subfacets
+
+    cod_quote = "Cash on delivery should remain available only for orders below ₹2,000."
+    assert _has_concrete_project_budget(cod_quote) is False
+    assert _has_concrete_project_budget("Shipping costs ₹50 for orders below ₹2,000.") is False
+    assert _has_concrete_project_budget("Project budget up to ₹50,000 for MVP delivery.") is True
+    assert _has_concrete_project_budget("Total budget is $15,000 and COD is limited below $50.") is True
+
+    cod_item = RequirementItem(
+        id="req-cod-cond",
+        title="Conditional Cash on Delivery",
+        description="Cash on delivery only for orders below ₹2,000.",
+        status=RequirementStatus.CONFIRMED,
+        evidence_quote=cod_quote,
+        evidence_status=EvidenceStatus.VERIFIED,
+        evidence_items=[
+            EvidenceItem(
+                source_id=EvidenceSourceId.LATEST_CLARIFICATION_RESPONSE,
+                quote=cod_quote,
+                start_offset=0,
+                end_offset=len(cod_quote),
+                verification_status=EvidenceStatus.VERIFIED,
+            )
+        ],
+    )
+    assert infer_requirement_subfacet(cod_item) == "payments"
+    assert _budget_covered("Build an online store.", [cod_item], {"req-cod-cond": "payments"}) is False
+    assert "budget" not in resolved_confirmed_subfacets([cod_item], {"req-cod-cond": "payments"})
+
+    outcome = evaluate_completeness(
+        "Build an online store supporting online payments and cash on delivery.",
+        [cod_item],
+        {"req-cod-cond": "payments"},
+        additional_source_text=cod_quote,
+    )
+    assert "req-gap-budget" in {item.id for item in outcome.requirements}

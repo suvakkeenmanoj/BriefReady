@@ -1,5 +1,9 @@
 import { RequirementCard } from "@/components/RequirementCard";
-import type { HighlightTarget, RequirementItem } from "@/types/brief";
+import type {
+  HighlightTarget,
+  RequirementItem,
+  RequirementStatus,
+} from "@/types/brief";
 
 interface RequirementsBoardProps {
   confirmed: RequirementItem[];
@@ -7,6 +11,8 @@ interface RequirementsBoardProps {
   missing: RequirementItem[];
   highlightedRequirementId: string | null;
   onHighlightEvidence: (target: HighlightTarget) => void;
+  onReclassifyRequirement?: (requirementId: string, targetStatus: RequirementStatus) => void;
+  reclassifyingRequirementId?: string | null;
 }
 
 interface RequirementGroupProps {
@@ -17,6 +23,8 @@ interface RequirementGroupProps {
   accentClassName: string;
   highlightedRequirementId: string | null;
   onHighlightEvidence: (target: HighlightTarget) => void;
+  onReclassifyRequirement?: (requirementId: string, targetStatus: RequirementStatus) => void;
+  reclassifyingRequirementId?: string | null;
 }
 
 function RequirementGroup({
@@ -27,6 +35,8 @@ function RequirementGroup({
   accentClassName,
   highlightedRequirementId,
   onHighlightEvidence,
+  onReclassifyRequirement,
+  reclassifyingRequirementId,
 }: RequirementGroupProps) {
   return (
     <section className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs">
@@ -54,6 +64,8 @@ function RequirementGroup({
               item={item}
               isHighlighted={highlightedRequirementId === item.id}
               onHighlightEvidence={onHighlightEvidence}
+              onReclassify={onReclassifyRequirement}
+              isReclassifying={reclassifyingRequirementId === item.id}
             />
           ))}
         </div>
@@ -72,6 +84,8 @@ export function RequirementsBoard({
   missing,
   highlightedRequirementId,
   onHighlightEvidence,
+  onReclassifyRequirement,
+  reclassifyingRequirementId = null,
 }: RequirementsBoardProps) {
   return (
     <div id="requirements-board" className="space-y-5">
@@ -83,6 +97,8 @@ export function RequirementsBoard({
         accentClassName="bg-emerald-600"
         highlightedRequirementId={highlightedRequirementId}
         onHighlightEvidence={onHighlightEvidence}
+        onReclassifyRequirement={onReclassifyRequirement}
+        reclassifyingRequirementId={reclassifyingRequirementId}
       />
 
       <RequirementGroup
@@ -93,6 +109,8 @@ export function RequirementsBoard({
         accentClassName="bg-amber-500"
         highlightedRequirementId={highlightedRequirementId}
         onHighlightEvidence={onHighlightEvidence}
+        onReclassifyRequirement={onReclassifyRequirement}
+        reclassifyingRequirementId={reclassifyingRequirementId}
       />
 
       <RequirementGroup
@@ -103,6 +121,8 @@ export function RequirementsBoard({
         accentClassName="bg-slate-400"
         highlightedRequirementId={highlightedRequirementId}
         onHighlightEvidence={onHighlightEvidence}
+        onReclassifyRequirement={onReclassifyRequirement}
+        reclassifyingRequirementId={reclassifyingRequirementId}
       />
     </div>
   );

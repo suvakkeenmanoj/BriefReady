@@ -14,6 +14,7 @@ from app.schemas.brief import (
     EvidenceStatus,
     ExtractedConflictCandidate,
     ExtractedConflictEvidenceCandidate,
+    RequirementChangeStatus,
     RequirementItem,
     RequirementStatus,
 )
@@ -132,7 +133,7 @@ _CLAUSE_PAYMENT_NEGATION_RE = re.compile(
 
 _COD_EXCL_RE = re.compile(
     r"(?:"
-    r"\b(?:not\s+offer(?:ing)?|no\s+longer\s+offer(?:ing)?|disable|remove|discontinue)\s+(?:cash\s+on\s+delivery|\bcod\b)"
+    r"\b(?:not\s+to\s+offer|not\s+offer(?:ing)?|decided\s+against(?:\s+offering)?|no\s+longer\s+offer(?:ing)?|disable|remove|discontinue)\s+(?:cash\s+on\s+delivery|\bcod\b)"
     r"|\bno\s+(?:cash\s+on\s+delivery|\bcod\b)\b"
     r"|\b(?:cash\s+on\s+delivery|\bcod\b)\s+(?:is|are|will\s+be)?\s*(?:not\s+(?:offered|available|supported|allowed)|excluded|disabled)\b"
     r"|\bonline\s+payments?\s+only\b|\bmust\s+pay\s+online\s+only\b"
@@ -529,6 +530,8 @@ def _verify_candidate_conflict_passages(
 def _verify_selected_spans(
     sources: Mapping[str, str],
     candidates: Sequence[_SelectedSpan | _Clause | tuple[str, str]],
+    *,
+    preserved_stage_spans: Mapping[tuple[str, int, int, str], EvidenceItem] | None = None,
 ) -> list[EvidenceItem]:
     """Verify deterministic conflict passages while preserving exact pre-selected source offsets."""
     _validate_sources_contract(sources)
@@ -542,7 +545,28 @@ def _verify_selected_spans(
         else:
             span = _SelectedSpan(source_id=raw_candidate[0], text=raw_candidate[1])
 
-        if span.source_id not in _VALID_SOURCE_IDS or span.source_id not in sources:
+        if span.source_id not in _VALID_SOURCE_IDS:
+            continue
+
+        if span.source_id not in sources:
+            if (
+                span.source_id == EvidenceSourceId.PREVIOUS_ACCEPTED_STAGE.value
+                and preserved_stage_spans
+                and span.start_offset is not None
+                and span.end_offset is not None
+            ):
+                preserved_ev = preserved_stage_spans.get(
+                    (span.source_id, span.start_offset, span.end_offset, span.text)
+                )
+                if preserved_ev is not None:
+                    span_key = (
+                        preserved_ev.source_id.value,
+                        preserved_ev.start_offset or 0,
+                        preserved_ev.end_offset or 0,
+                    )
+                    if span_key not in used_spans:
+                        used_spans.add(span_key)
+                        verified.append(preserved_ev)
             continue
 
         source_text = sources[span.source_id]
@@ -819,7 +843,12 @@ def _is_conditional_exception_guardrail_hit(quotes: Sequence[str]) -> bool:
     if scoped_count >= 2:
         return True
     has_orthogonal_exception = any(_ORTHOGONAL_CONDITION_RE.search(q) for q in quotes)
-    return scoped_count >= 1 and has_orthogonal_exception
+    if scoped_count >= 1 and has_orthogonal_exception:
+        return True
+    # Single-threshold conditional refinement on COD (e.g., 'Cash on delivery' vs 'only for orders below ₹2,000')
+    has_cod_inclusion = any(_COD_INCL_RE.search(q) for q in quotes)
+    has_cod_exclusion = any(_COD_EXCL_RE.search(q) for q in quotes)
+    return scoped_count >= 1 and has_cod_inclusion and not has_cod_exclusion
 
 
 _CANDIDATE_NEG_OR_EXCL_RE = re.compile(
@@ -1444,11 +1473,6 @@ def _resolve_overlap_with_existing(
     weaker_ids: list[str] = []
     new_priority = _RELATIONSHIP_PRIORITY[relationship]
     for existing in existing_conflicts:
-        if {existing.relationship, relationship} == {
-            ConflictRelationship.CONTRADICTION,
-            ConflictRelationship.CONDITIONAL_OVERLAP,
-        }:
-            continue
         matched_candidate_count = sum(
             1
             for ev in candidate_evidence
@@ -1461,6 +1485,13 @@ def _resolve_overlap_with_existing(
             if _spans_overlap(ev, ex_ev)
         }
         if matched_candidate_count < 2 or len(matched_existing_indices) < 2:
+            continue
+        if existing.resolution_status == ConflictResolutionStatus.RESOLVED:
+            return True, []
+        if {existing.relationship, relationship} == {
+            ConflictRelationship.CONTRADICTION,
+            ConflictRelationship.CONDITIONAL_OVERLAP,
+        }:
             continue
         existing_priority = _RELATIONSHIP_PRIORITY[existing.relationship]
         if new_priority <= existing_priority:
@@ -1709,6 +1740,28 @@ def _detect_deterministic_conflicts(
     """Run conservative deterministic checks when extracted conflicts omit real contradictions or overlaps."""
     _validate_sources_contract(sources)
     clauses = _extract_clauses(sources)
+    preserved_stage_spans: dict[tuple[str, int, int, str], EvidenceItem] = {}
+    for req in requirements:
+        if req.status == RequirementStatus.MISSING or req.change_status == RequirementChangeStatus.SUPERSEDED:
+            continue
+        for ev in req.evidence_items:
+            if (
+                ev.source_id == EvidenceSourceId.PREVIOUS_ACCEPTED_STAGE
+                and ev.verification_status == EvidenceStatus.VERIFIED
+                and ev.start_offset is not None
+                and ev.end_offset is not None
+            ):
+                key = (ev.source_id.value, ev.start_offset, ev.end_offset, ev.quote)
+                if key not in preserved_stage_spans:
+                    preserved_stage_spans[key] = ev
+                    clauses.append(
+                        _Clause(
+                            source_id=ev.source_id.value,
+                            text=ev.quote,
+                            start_offset=ev.start_offset,
+                            end_offset=ev.end_offset,
+                        )
+                    )
     detected: list[ConflictItem] = []
     local_superseded: set[str] = set()
 
@@ -1721,7 +1774,11 @@ def _detect_deterministic_conflicts(
         evidence_spans: Sequence[_SelectedSpan | _Clause | tuple[str, str]],
     ) -> None:
         all_active = [c for c in [*existing_conflicts, *detected] if c.conflict_id not in local_superseded]
-        ev_items = _verify_selected_spans(sources, evidence_spans)
+        ev_items = _verify_selected_spans(
+            sources,
+            evidence_spans,
+            preserved_stage_spans=preserved_stage_spans,
+        )
         if len(ev_items) < 2:
             return
         should_suppress, weaker_ids = _resolve_overlap_with_existing(ev_items, all_active, relationship)
@@ -1787,6 +1844,17 @@ def _detect_deterministic_conflicts(
         and not _CLAUSE_PAYMENT_NEGATION_RE.search(c.text)
         and not _PHASE_FUTURE_RE.search(c.text)
     ]
+    resolved_cod_sources = {
+        ev.source_id.value
+        for existing in existing_conflicts
+        if existing.resolution_status == ConflictResolutionStatus.RESOLVED
+        and any(_COD_EXCL_RE.search(ev.quote) for ev in existing.evidence_items)
+        and any(_COD_INCL_RE.search(ev.quote) for ev in existing.evidence_items)
+        for ev in existing.evidence_items
+    }
+    if resolved_cod_sources:
+        cod_excl = [c for c in cod_excl if c.source_id not in resolved_cod_sources]
+        cod_incl = [c for c in cod_incl if c.source_id not in resolved_cod_sources]
     if cod_excl and cod_incl:
         _add_conflict(
             title="Conflicting Cash on Delivery Policy",
@@ -2135,6 +2203,7 @@ def analyze_conflicts(
     candidate_conflicts: Sequence[ExtractedConflictCandidate] = (),
     id_mapping: Mapping[str, str] | None = None,
     category_by_id: Mapping[str, str] | None = None,
+    pre_resolved_conflicts: Sequence[ConflictItem] = (),
 ) -> ConflictAnalysisOutcome:
     """Verify candidate conflicts deterministically, apply safety-net checks, and downgrade contradicted CONFIRMED scope."""
     _validate_sources_contract(sources)
@@ -2144,6 +2213,23 @@ def analyze_conflicts(
     accepted_conflicts: list[ConflictItem] = []
     candidate_question_by_conflict_id: dict[str, str] = {}
     warnings: list[str] = []
+
+    for pre_conflict in pre_resolved_conflicts:
+        conf_id = _resolve_conflict_id(pre_conflict.conflict_id, len(used_conflict_ids), used_conflict_ids)
+        sanitized_involved = [
+            rid
+            for rid in pre_conflict.involved_requirement_ids
+            if (item := reqs_by_id.get(rid)) is not None and item.status != RequirementStatus.MISSING
+        ]
+        accepted_conflicts.append(
+            pre_conflict.model_copy(
+                update={
+                    "conflict_id": conf_id,
+                    "involved_requirement_ids": sanitized_involved,
+                    "linked_question_id": None,
+                }
+            )
+        )
 
     for idx, candidate in enumerate(candidate_conflicts):
         raw_involved = [
@@ -2312,6 +2398,7 @@ def analyze_conflicts(
                     evidence_status=req.evidence_status,
                     evidence_items=list(req.evidence_items),
                     evidence_note=merged_note,
+                    change_status=req.change_status,
                 )
             )
         else:

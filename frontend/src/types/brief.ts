@@ -2,7 +2,23 @@ export type RequirementStatus = "CONFIRMED" | "UNCLEAR" | "MISSING";
 
 export type EvidenceStatus = "VERIFIED" | "UNSUPPORTED" | "NOT_APPLICABLE";
 
-export type EvidenceSourceId = "original_request" | "latest_clarification_response";
+export type EvidenceSourceId =
+  | "original_request"
+  | "latest_clarification_response"
+  | "previous_accepted_stage";
+
+export type ClarificationResolutionStatus =
+  | "ANSWERED"
+  | "PARTIALLY_ANSWERED"
+  | "UNANSWERED"
+  | "SUPERSEDED";
+
+export type RequirementChangeStatus =
+  | "UNCHANGED"
+  | "NEW"
+  | "CHANGED"
+  | "SUPERSEDED"
+  | "CONFLICTED";
 
 export interface EvidenceItem {
   source_id: EvidenceSourceId;
@@ -83,6 +99,7 @@ export interface RequirementItem {
   impact_level?: ImpactLevel | null;
   impact_reason?: string | null;
   risk_if_unresolved?: string | null;
+  change_status?: RequirementChangeStatus | null;
 }
 
 export interface ClarificationQuestion {
@@ -114,6 +131,37 @@ export interface ProjectBrief {
   rendered_markdown: string;
 }
 
+export interface QuestionResolutionRecord {
+  question_id: string;
+  previous_question: string;
+  target_item_id: string;
+  resolution_status: ClarificationResolutionStatus;
+  evidence_items: EvidenceItem[];
+  explanation: string;
+}
+
+export interface RequirementChangeRecord {
+  requirement_id: string;
+  title: string;
+  change_status: RequirementChangeStatus;
+  previous_status: RequirementStatus | null;
+  current_status: RequirementStatus | null;
+  summary: string;
+}
+
+export interface ClarificationSummary {
+  answered_count: number;
+  partially_answered_count: number;
+  unanswered_count: number;
+  superseded_count: number;
+  new_requirements: string[];
+  changed_requirements: string[];
+  superseded_requirements: string[];
+  question_resolutions: QuestionResolutionRecord[];
+  requirement_changes: RequirementChangeRecord[];
+  concise_summary: string;
+}
+
 export interface AnalysisResponse {
   original_request: string;
   requirements: RequirementItem[];
@@ -122,6 +170,54 @@ export interface AnalysisResponse {
   prioritized_decisions?: PrioritizedDecision[];
   project_brief: ProjectBrief;
   warnings: string[];
+  latest_clarification_response?: string | null;
+  clarification_summary?: ClarificationSummary | null;
+}
+
+export interface ClarifyRequest {
+  original_request: string;
+  latest_clarification_response: string;
+  previous_analysis: AnalysisResponse;
+}
+
+export interface ReclassifyApiRequest {
+  original_request: string;
+  latest_clarification_response?: string | null;
+  current_analysis: AnalysisResponse;
+  requirement_id: string;
+  target_status: RequirementStatus;
+}
+
+export interface CustomChecklistItem {
+  id: string;
+  title: string;
+  description: string;
+  completed: boolean;
+  created_at: string;
+}
+
+export interface ProjectSnapshotState {
+  analysis: AnalysisResponse;
+  brief_draft: string;
+  deliverable_checks_by_req_id: Record<string, boolean>;
+}
+
+export interface StoredProjectRecord {
+  project_id: string;
+  name: string;
+  schema_version: number;
+  updated_at: string;
+  original_request: string;
+  latest_clarification_response: string | null;
+  previous_project_snapshot: ProjectSnapshotState | null;
+  current_project_snapshot: ProjectSnapshotState | null;
+  change_summary: ClarificationSummary | null;
+  custom_tasks: CustomChecklistItem[];
+}
+
+export interface ExportedProjectEnvelope extends StoredProjectRecord {
+  exported_at: string;
+  storage_notice: string;
 }
 
 export interface ErrorResponse {

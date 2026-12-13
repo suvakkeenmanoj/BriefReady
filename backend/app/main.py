@@ -18,6 +18,16 @@ from app.services.gemini_client import GeminiIntegrationError
 
 logger = logging.getLogger(__name__)
 
+_CLARIFY_BODY_LIMIT_PATHS = frozenset({"/api/clarify", "/api/reclassify"})
+
+
+def get_max_body_bytes_for_path(path: str, settings: Settings) -> int:
+    """Return the configured request size cap for an API route path."""
+    normalized_path = path.rstrip("/") or "/"
+    if normalized_path in _CLARIFY_BODY_LIMIT_PATHS:
+        return settings.max_clarify_body_bytes
+    return settings.max_body_bytes
+
 
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
@@ -50,7 +60,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.middleware("http")
     async def enforce_max_body_size(request: Request, call_next):
-        max_bytes = resolved_settings.max_body_bytes
+        max_bytes = get_max_body_bytes_for_path(request.url.path, resolved_settings)
         content_length = request.headers.get("content-length")
         if content_length is not None:
             try:

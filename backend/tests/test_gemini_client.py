@@ -12,7 +12,12 @@ import pytest
 
 from app.core.config import Settings
 from app.schemas import RequirementStatus
-from app.schemas.brief import ExtractedAnalysisPayload
+from app.schemas.brief import (
+    ClarificationResolutionStatus,
+    ExtractedAnalysisPayload,
+    ExtractedClarificationPayload,
+    RequirementChangeStatus,
+)
 from app.services.gemini_client import (
     VERIFIED_STRUCTURED_MODEL_ORDER,
     GeminiIntegrationError,
@@ -1002,3 +1007,194 @@ def test_extract_discards_malformed_optional_conflicts_while_preserving_valid_re
         )
     assert exc_info.value.status_code == 502
     assert exc_info.value.error_code == "ai_response_invalid"
+
+
+def test_extract_clarification_uses_single_call_wraps_sources_and_drops_bad_conflicts(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """extract_clarification runs in a single call, delimits sources, sanitizes logs, and drops bad conflicts."""
+    secret_orig = "CONFIDENTIAL_ORIG: Build store with UPI and Cash on delivery."
+    secret_clar = "CONFIDENTIAL_CLAR: Decided not to offer cash on delivery. Customers must pay online only."
+    clar_payload = {
+        "requirements": [
+            {
+                "id": "req-pay-online",
+                "title": "Online Payments Only",
+                "description": "Accept online payments without COD.",
+                "proposed_status": "CONFIRMED",
+                "source_id": "latest_clarification_response",
+                "evidence_quote": "Customers must pay online only.",
+                "evidence_passages": [
+                    {
+                        "source_id": "latest_clarification_response",
+                        "quote": "Customers must pay online only.",
+                    }
+                ],
+                "proposed_change_status": "CHANGED",
+                "replaces_requirement_id": "req-cod",
+            }
+        ],
+        "question_updates": [
+            {
+                "previous_question_id": "q-cod",
+                "target_item_id": "req-cod",
+                "proposed_resolution": "SUPERSEDED",
+                "evidence_quote": "Decided not to offer cash on delivery.",
+                "explanation": "Client dropped cash on delivery.",
+            }
+        ],
+        "clarification_questions": [],
+        "conflicts": [
+            {"id": "stub-missing-explanation", "title": "Blank stub", "proposed_relationship": "CONTRADICTION"},
+            {
+                "id": "conf-cod",
+                "title": "COD Removed",
+                "involved_requirement_ids": ["req-pay-online"],
+                "proposed_relationship": "CONTRADICTION",
+                "explanation": "Latest clarification removes baseline COD.",
+                "evidence_passages": [
+                    {"source_id": "original_request", "quote": "Cash on delivery"},
+                    {"source_id": "latest_clarification_response", "quote": "Decided not to offer cash on delivery."},
+                ],
+            },
+        ],
+    }
+
+    async def fake_generate(**_):
+        return SimpleNamespace(text=json.dumps(clar_payload))
+
+    fake_client = _make_fake_client(fake_generate)
+    extractor = GeminiRequirementExtractor(_settings(), client_factory=lambda _: fake_client)
+
+    with caplog.at_level(logging.INFO):
+        result = asyncio.run(
+            extractor.extract_clarification(
+                original_request=secret_orig,
+                latest_clarification_response=secret_clar,
+                previous_summary="req-cod (CONFIRMED): Cash on delivery\nq-cod: Keep COD?",
+                request_id="clar-test-1",
+            )
+        )
+
+    assert len(fake_client.calls) == 1
+    call = fake_client.calls[0]
+    assert call["config"].response_schema is ExtractedClarificationPayload
+    assert "<original_request>" in call["contents"]
+    assert "<previous_analysis_summary>" in call["contents"]
+    assert "<latest_clarification_response>" in call["contents"]
+    assert len(result.requirements) == 1
+    assert result.requirements[0].proposed_change_status == RequirementChangeStatus.CHANGED
+    assert result.question_updates[0].proposed_resolution == ClarificationResolutionStatus.SUPERSEDED
+    assert len(result.conflicts) == 1
+    assert result.conflicts[0].id == "conf-cod"
+    assert "CONFIDENTIAL_ORIG" not in caplog.text
+    assert "CONFIDENTIAL_CLAR" not in caplog.text
+    assert "super-secret-gemini-key" not in caplog.text
+
+
+def test_extract_clarification_reuses_cooldown_fallback_timeout_and_bad_json() -> None:
+    """extract_clarification reuses ModelCooldownRegistry, fallback budget, 504 timeout, and 502 schema mapping."""
+    now = 100.0
+    cooldowns = ModelCooldownRegistry(clock=lambda: now)
+    valid_json = json.dumps(
+        {
+            "requirements": [],
+            "question_updates": [],
+            "clarification_questions": [],
+            "conflicts": [],
+        }
+    )
+
+    async def rate_limit_then_ok(model: str, **_):
+        if model == "gemini-3.5-flash-lite":
+            raise genai_errors.APIError(
+                429,
+                {"error": {"message": "Quota exceeded", "status": "RESOURCE_EXHAUSTED"}},
+                None,
+            )
+        return SimpleNamespace(text=valid_json)
+
+    models_seen: list[str] = []
+
+    def client_factory(_settings_arg):
+        async def handler(**kwargs):
+            models_seen.append(kwargs["model"])
+            return await rate_limit_then_ok(**kwargs)
+
+        return _make_fake_client(handler)
+
+    settings = _settings(
+        gemini_models=["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"],
+        gemini_timeout_seconds=10.0,
+        gemini_model_cooldown_seconds=60.0,
+    )
+    extractor = GeminiRequirementExtractor(
+        settings,
+        client_factory=client_factory,
+        max_transient_retries=0,
+        cooldown_registry=cooldowns,
+    )
+
+    first = asyncio.run(
+        extractor.extract_clarification(
+            original_request="Build online store.",
+            latest_clarification_response="No COD",
+            previous_summary="req-1: COD",
+        )
+    )
+    assert isinstance(first, ExtractedClarificationPayload)
+    assert models_seen == ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
+    assert extractor.last_extraction_info is not None
+    assert extractor.last_extraction_info.fallback_used is True
+    assert extractor.last_extraction_info.selected_model == "gemini-3.1-flash-lite"
+
+    # Subsequent extract_clarification skips cooled primary model immediately
+    models_seen.clear()
+    asyncio.run(
+        extractor.extract_clarification(
+            original_request="Build online store.",
+            latest_clarification_response="Use AWS",
+            previous_summary="req-1: Hosting",
+        )
+    )
+    assert models_seen == ["gemini-3.1-flash-lite"]
+
+    # Timeout maps cleanly to 504 ai_timeout
+    async def raise_timeout(**_):
+        raise httpx.ReadTimeout("Timed out")
+
+    timeout_extractor = GeminiRequirementExtractor(
+        _settings(gemini_timeout_seconds=2.0),
+        client_factory=lambda _: _make_fake_client(raise_timeout),
+        max_transient_retries=0,
+    )
+    with pytest.raises(GeminiIntegrationError) as timeout_exc:
+        asyncio.run(
+            timeout_extractor.extract_clarification(
+                original_request="Build online store.",
+                latest_clarification_response="No COD",
+                previous_summary="summary",
+            )
+        )
+    assert timeout_exc.value.status_code == 504
+    assert timeout_exc.value.error_code == "ai_timeout"
+
+    # Malformed JSON maps cleanly to 502 ai_response_invalid
+    async def bad_json(**_):
+        return SimpleNamespace(text="{not-json")
+
+    bad_json_extractor = GeminiRequirementExtractor(
+        _settings(),
+        client_factory=lambda _: _make_fake_client(bad_json),
+        max_transient_retries=0,
+    )
+    with pytest.raises(GeminiIntegrationError) as bad_json_exc:
+        asyncio.run(
+            bad_json_extractor.extract_clarification(
+                original_request="Build online store.",
+                latest_clarification_response="No COD",
+                previous_summary="summary",
+            )
+        )
+    assert bad_json_exc.value.status_code == 502
+    assert bad_json_exc.value.error_code == "ai_response_invalid"

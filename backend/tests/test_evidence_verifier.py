@@ -7,11 +7,13 @@ from app.schemas import (
     EvidenceSourceId,
     EvidenceStatus,
     ExtractedRequirementCandidate,
+    RequirementChangeStatus,
     RequirementItem,
     RequirementStatus,
 )
 from app.services import (
     find_all_quote_matches,
+    verify_candidate_evidence_across_sources,
     verify_quote,
     verify_quote_in_sources,
     verify_reclassification,
@@ -1430,3 +1432,126 @@ def test_reclassification_rejects_stored_spans_splitting_combining_sequences() -
     assert [(ev.start_offset, ev.end_offset, ev.quote) for ev in res_valid.evidence_items] == [
         (second_start, second_start + len("cafe\u0301"), "cafe\u0301")
     ]
+
+
+def test_verify_candidate_evidence_across_sources_enforces_strict_source_isolation() -> None:
+    """Clarification quotes never falsely match original_request and track source-specific spans."""
+    original = "Deliver in 5 days with UPI support. Accept UPI."
+    clarification = "Update: Deliver in 5 days using online payments only. Deploy on AWS."
+    sources = {
+        EvidenceSourceId.ORIGINAL_REQUEST.value: original,
+        EvidenceSourceId.LATEST_CLARIFICATION_RESPONSE.value: clarification,
+    }
+
+    # Misattributed clarification quote tagged original_request fails cleanly
+    wrong_source_items, wrong_reasons = verify_candidate_evidence_across_sources(
+        sources,
+        [(EvidenceSourceId.ORIGINAL_REQUEST.value, "Deploy on AWS")],
+    )
+    assert wrong_source_items == []
+    assert wrong_reasons == ["Supporting quotation could not be verified in the original request."]
+
+    # Non-active provenance and unknown source IDs cannot be forged by extraction candidates
+    invalid_items, invalid_reasons = verify_candidate_evidence_across_sources(
+        sources,
+        [
+            (EvidenceSourceId.PREVIOUS_ACCEPTED_STAGE.value, "Deploy on AWS"),
+            ("chat_archive", "Deploy on AWS"),
+        ],
+    )
+    assert invalid_items == []
+    assert len(invalid_reasons) == 2
+
+    # Same phrase occurring at different offsets in both sources resolves independently per source
+    multi_items, multi_reasons = verify_candidate_evidence_across_sources(
+        sources,
+        [
+            (EvidenceSourceId.ORIGINAL_REQUEST.value, "Deliver in 5 days"),
+            (EvidenceSourceId.LATEST_CLARIFICATION_RESPONSE.value, "Deliver in 5 days"),
+            (EvidenceSourceId.LATEST_CLARIFICATION_RESPONSE.value, "Deploy on AWS"),
+        ],
+    )
+    assert multi_reasons == []
+    assert len(multi_items) == 3
+    assert multi_items[0].source_id == EvidenceSourceId.ORIGINAL_REQUEST
+    assert original[multi_items[0].start_offset : multi_items[0].end_offset] == "Deliver in 5 days"
+    assert multi_items[1].source_id == EvidenceSourceId.LATEST_CLARIFICATION_RESPONSE
+    assert clarification[multi_items[1].start_offset : multi_items[1].end_offset] == "Deliver in 5 days"
+    assert multi_items[0].start_offset != multi_items[1].start_offset
+    assert multi_items[2].source_id == EvidenceSourceId.LATEST_CLARIFICATION_RESPONSE
+    assert clarification[multi_items[2].start_offset : multi_items[2].end_offset] == "Deploy on AWS"
+
+
+def test_reclassification_preserves_change_status_and_valid_previous_accepted_stage() -> None:
+    """Reclassification keeps change_status across all paths and preserves valid Stage-2 provenance."""
+    original = "Build an ecommerce web portal."
+    latest = "No new hosting change."
+    active_sources = {
+        EvidenceSourceId.ORIGINAL_REQUEST.value: original,
+        EvidenceSourceId.LATEST_CLARIFICATION_RESPONSE.value: latest,
+    }
+    valid_prev = EvidenceItem(
+        source_id=EvidenceSourceId.PREVIOUS_ACCEPTED_STAGE,
+        quote="Host on AWS Mumbai",
+        start_offset=12,
+        end_offset=30,
+        verification_status=EvidenceStatus.VERIFIED,
+    )
+    carried_item = RequirementItem(
+        id="req-host-prev",
+        title="AWS Hosting",
+        description="Deploy app on AWS Mumbai.",
+        status=RequirementStatus.UNCLEAR,
+        evidence_quote="Host on AWS Mumbai",
+        evidence_status=EvidenceStatus.VERIFIED,
+        evidence_items=[valid_prev],
+        change_status=RequirementChangeStatus.CHANGED,
+    )
+
+    confirmed = verify_reclassification(
+        original, carried_item, RequirementStatus.CONFIRMED, sources=active_sources
+    )
+    assert confirmed.status == RequirementStatus.CONFIRMED
+    assert confirmed.change_status == RequirementChangeStatus.CHANGED
+    assert confirmed.evidence_items == [valid_prev]
+
+    unclear_verified = verify_reclassification(
+        original, confirmed, RequirementStatus.UNCLEAR, sources=active_sources
+    )
+    assert unclear_verified.change_status == RequirementChangeStatus.CHANGED
+
+    missing_item = verify_reclassification(
+        original, confirmed, RequirementStatus.MISSING, sources=active_sources
+    )
+    assert missing_item.status == RequirementStatus.MISSING
+    assert missing_item.change_status == RequirementChangeStatus.CHANGED
+    assert missing_item.evidence_items == []
+
+    # Invalid PREVIOUS_ACCEPTED_STAGE offsets or unsupported quote fail confirmation cleanly
+    tampered_item = RequirementItem(
+        id="req-host-bad",
+        title="Tampered span",
+        description="Mismatched span length.",
+        status=RequirementStatus.UNCLEAR,
+        evidence_quote="Host on AWS",
+        evidence_status=EvidenceStatus.VERIFIED,
+        evidence_items=[
+            EvidenceItem(
+                source_id=EvidenceSourceId.PREVIOUS_ACCEPTED_STAGE,
+                quote="Host on AWS",
+                start_offset=0,
+                end_offset=99,
+                verification_status=EvidenceStatus.VERIFIED,
+            )
+        ],
+        change_status=RequirementChangeStatus.NEW,
+    )
+    with pytest.raises(ValueError, match="Unsupported or unverified evidence"):
+        verify_reclassification(
+            original, tampered_item, RequirementStatus.CONFIRMED, sources=active_sources
+        )
+    unclear_unsupported = verify_reclassification(
+        original, tampered_item, RequirementStatus.UNCLEAR, sources=active_sources
+    )
+    assert unclear_unsupported.evidence_status == EvidenceStatus.UNSUPPORTED
+    assert unclear_unsupported.change_status == RequirementChangeStatus.NEW

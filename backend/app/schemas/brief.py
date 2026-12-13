@@ -6,6 +6,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 MIN_CLIENT_REQUEST_CHARS = 10
+MIN_CLARIFICATION_RESPONSE_PRINTABLE_CHARS = 2
 MAX_CLIENT_REQUEST_CHARS = 15000
 
 
@@ -30,6 +31,7 @@ class EvidenceSourceId(StrEnum):
 
     ORIGINAL_REQUEST = "original_request"
     LATEST_CLARIFICATION_RESPONSE = "latest_clarification_response"
+    PREVIOUS_ACCEPTED_STAGE = "previous_accepted_stage"
 
 
 class ConflictRelationship(StrEnum):
@@ -54,6 +56,25 @@ class ImpactLevel(StrEnum):
     HIGH = "HIGH"
     MEDIUM = "MEDIUM"
     LOW = "LOW"
+
+
+class ClarificationResolutionStatus(StrEnum):
+    """Resolution state tracked for prior clarification questions after M3 reconciliation."""
+
+    ANSWERED = "ANSWERED"
+    PARTIALLY_ANSWERED = "PARTIALLY_ANSWERED"
+    UNANSWERED = "UNANSWERED"
+    SUPERSEDED = "SUPERSEDED"
+
+
+class RequirementChangeStatus(StrEnum):
+    """Lifecycle change indicator relative to the immediately previous accepted snapshot."""
+
+    UNCHANGED = "UNCHANGED"
+    NEW = "NEW"
+    CHANGED = "CHANGED"
+    SUPERSEDED = "SUPERSEDED"
+    CONFLICTED = "CONFLICTED"
 
 
 class ImpactFactorScores(BaseModel):
@@ -127,6 +148,59 @@ def _require_non_blank(value: str, field_name: str) -> str:
     return value.strip()
 
 
+def _validate_full_request_text(value: str, field_name: str = "client_request") -> str:
+    """Validate an initial client request while preserving exact text and offsets."""
+    if "\x00" in value:
+        raise ValueError(f"{field_name} contains invalid null bytes.")
+
+    stripped = value.strip()
+    if not stripped:
+        raise ValueError(f"{field_name} must not be empty or whitespace-only.")
+
+    if len(stripped) < MIN_CLIENT_REQUEST_CHARS:
+        raise ValueError(
+            f"{field_name} must contain at least {MIN_CLIENT_REQUEST_CHARS} non-whitespace characters."
+        )
+
+    if len(value) > MAX_CLIENT_REQUEST_CHARS:
+        raise ValueError(
+            f"{field_name} exceeds maximum length of {MAX_CLIENT_REQUEST_CHARS} characters."
+        )
+
+    printable_chars = sum(1 for ch in stripped if ch.isprintable() and not ch.isspace())
+    if printable_chars < 5:
+        raise ValueError(f"{field_name} must contain readable requirement text.")
+
+    return value
+
+
+def _validate_clarification_text(
+    value: str,
+    field_name: str = "latest_clarification_response",
+) -> str:
+    """Validate a concise latest-stage clarification response while preserving exact text."""
+    if "\x00" in value:
+        raise ValueError(f"{field_name} contains invalid null bytes.")
+
+    stripped = value.strip()
+    if not stripped:
+        raise ValueError(f"{field_name} must not be empty or whitespace-only.")
+
+    if len(value) > MAX_CLIENT_REQUEST_CHARS:
+        raise ValueError(
+            f"{field_name} exceeds maximum length of {MAX_CLIENT_REQUEST_CHARS} characters."
+        )
+
+    printable_chars = sum(1 for ch in stripped if ch.isprintable() and not ch.isspace())
+    if printable_chars < MIN_CLARIFICATION_RESPONSE_PRINTABLE_CHARS:
+        raise ValueError(
+            f"{field_name} must contain at least {MIN_CLARIFICATION_RESPONSE_PRINTABLE_CHARS} "
+            "printable non-whitespace characters."
+        )
+
+    return value
+
+
 class AnalysisRequest(BaseModel):
     """Client request payload submitted for analysis.
 
@@ -143,28 +217,7 @@ class AnalysisRequest(BaseModel):
     @field_validator("client_request")
     @classmethod
     def validate_client_request(cls, value: str) -> str:
-        if "\x00" in value:
-            raise ValueError("client_request contains invalid null bytes.")
-
-        stripped = value.strip()
-        if not stripped:
-            raise ValueError("client_request must not be empty or whitespace-only.")
-
-        if len(stripped) < MIN_CLIENT_REQUEST_CHARS:
-            raise ValueError(
-                f"client_request must contain at least {MIN_CLIENT_REQUEST_CHARS} non-whitespace characters."
-            )
-
-        if len(value) > MAX_CLIENT_REQUEST_CHARS:
-            raise ValueError(
-                f"client_request exceeds maximum length of {MAX_CLIENT_REQUEST_CHARS} characters."
-            )
-
-        printable_chars = sum(1 for ch in stripped if ch.isprintable() and not ch.isspace())
-        if printable_chars < 5:
-            raise ValueError("client_request must contain readable requirement text.")
-
-        return value
+        return _validate_full_request_text(value, "client_request")
 
 
 class RequirementItem(BaseModel):
@@ -183,6 +236,7 @@ class RequirementItem(BaseModel):
     impact_level: ImpactLevel | None = None
     impact_reason: str | None = None
     risk_if_unresolved: str | None = None
+    change_status: RequirementChangeStatus | None = None
 
     @field_validator("id", "title", "description")
     @classmethod
@@ -302,6 +356,7 @@ class ReclassificationRequest(BaseModel):
                 evidence_status=EvidenceStatus.NOT_APPLICABLE,
                 evidence_items=[],
                 evidence_note=self.item.evidence_note,
+                change_status=self.item.change_status,
             )
 
         return RequirementItem(
@@ -322,6 +377,7 @@ class ReclassificationRequest(BaseModel):
             risk_if_unresolved=None
             if self.target_status == RequirementStatus.CONFIRMED
             else self.item.risk_if_unresolved,
+            change_status=self.item.change_status,
         )
 
 
@@ -511,6 +567,75 @@ class PrioritizedDecision(BaseModel):
         return self
 
 
+class QuestionResolutionRecord(BaseModel):
+    """Latest-stage resolution record for a single prior clarification question."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    question_id: str
+    previous_question: str
+    target_item_id: str
+    resolution_status: ClarificationResolutionStatus
+    evidence_items: list[EvidenceItem] = Field(default_factory=list)
+    explanation: str
+
+    @field_validator("question_id", "previous_question", "target_item_id", "explanation")
+    @classmethod
+    def validate_required_fields(cls, value: str, info) -> str:
+        return _require_non_blank(value, info.field_name)
+
+    @model_validator(mode="after")
+    def enforce_verified_evidence(self) -> "QuestionResolutionRecord":
+        if any(ev.verification_status != EvidenceStatus.VERIFIED for ev in self.evidence_items):
+            raise ValueError("QuestionResolutionRecord.evidence_items may contain only VERIFIED items.")
+        return self
+
+
+class RequirementChangeRecord(BaseModel):
+    """Concise diff record describing how a requirement changed at the latest clarification stage."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    requirement_id: str
+    title: str
+    change_status: RequirementChangeStatus
+    previous_status: RequirementStatus | None = None
+    current_status: RequirementStatus | None = None
+    summary: str
+
+    @field_validator("requirement_id", "title", "summary")
+    @classmethod
+    def validate_required_fields(cls, value: str, info) -> str:
+        return _require_non_blank(value, info.field_name)
+
+
+class ClarificationSummary(BaseModel):
+    """Concise summary of the latest-stage clarification reconciliation without chat-history logs."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    answered_count: int = Field(ge=0)
+    partially_answered_count: int = Field(ge=0)
+    unanswered_count: int = Field(ge=0)
+    superseded_count: int = Field(ge=0)
+    new_requirements: list[str] = Field(default_factory=list)
+    changed_requirements: list[str] = Field(default_factory=list)
+    superseded_requirements: list[str] = Field(default_factory=list)
+    question_resolutions: list[QuestionResolutionRecord] = Field(default_factory=list)
+    requirement_changes: list[RequirementChangeRecord] = Field(default_factory=list)
+    concise_summary: str
+
+    @field_validator("concise_summary")
+    @classmethod
+    def validate_concise_summary(cls, value: str) -> str:
+        return _require_non_blank(value, "concise_summary")
+
+    @field_validator("new_requirements", "changed_requirements", "superseded_requirements")
+    @classmethod
+    def validate_requirement_labels(cls, values: list[str], info) -> list[str]:
+        return [_require_non_blank(item, info.field_name) for item in values]
+
+
 class AnalysisResponse(BaseModel):
     """Complete Round 2/3 analysis payload returned to the client workspace."""
 
@@ -523,6 +648,15 @@ class AnalysisResponse(BaseModel):
     prioritized_decisions: list[PrioritizedDecision] = Field(default_factory=list)
     project_brief: ProjectBrief
     warnings: list[str] = Field(default_factory=list)
+    latest_clarification_response: str | None = None
+    clarification_summary: ClarificationSummary | None = None
+
+    @field_validator("latest_clarification_response")
+    @classmethod
+    def validate_optional_clarification_response(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return _validate_clarification_text(value, "latest_clarification_response")
 
     @model_validator(mode="after")
     def enforce_cross_references(self) -> "AnalysisResponse":
@@ -667,6 +801,71 @@ class AnalysisResponse(BaseModel):
         return self
 
 
+class ClarifyRequest(BaseModel):
+    """Stateless latest-stage clarification reconciliation request (no conversation transcript archive)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    original_request: str
+    latest_clarification_response: str
+    previous_analysis: AnalysisResponse
+
+    @field_validator("original_request")
+    @classmethod
+    def validate_original_request(cls, value: str) -> str:
+        return _validate_full_request_text(value, "original_request")
+
+    @field_validator("latest_clarification_response")
+    @classmethod
+    def validate_latest_clarification_response(cls, value: str) -> str:
+        return _validate_clarification_text(value, "latest_clarification_response")
+
+    @model_validator(mode="after")
+    def enforce_baseline_match(self) -> "ClarifyRequest":
+        if self.previous_analysis.original_request != self.original_request:
+            raise ValueError(
+                "original_request must match previous_analysis.original_request."
+            )
+        return self
+
+
+class ReclassifyApiRequest(BaseModel):
+    """Stateless human requirement reclassification request against the active analysis snapshot."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    original_request: str
+    latest_clarification_response: str | None = None
+    current_analysis: AnalysisResponse
+    requirement_id: str
+    target_status: RequirementStatus
+
+    @field_validator("original_request")
+    @classmethod
+    def validate_original_request(cls, value: str) -> str:
+        return _validate_full_request_text(value, "original_request")
+
+    @field_validator("latest_clarification_response")
+    @classmethod
+    def validate_optional_latest_clarification(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return _validate_clarification_text(value, "latest_clarification_response")
+
+    @field_validator("requirement_id")
+    @classmethod
+    def validate_requirement_id(cls, value: str) -> str:
+        return _require_non_blank(value, "requirement_id")
+
+    @model_validator(mode="after")
+    def enforce_baseline_match(self) -> "ReclassifyApiRequest":
+        if self.current_analysis.original_request != self.original_request:
+            raise ValueError(
+                "original_request must match current_analysis.original_request."
+            )
+        return self
+
+
 class HealthResponse(BaseModel):
     """Health check response payload."""
 
@@ -794,6 +993,75 @@ class ExtractedAnalysisPayload(BaseModel):
     @field_validator("conflicts", mode="before")
     @classmethod
     def normalize_conflicts(cls, value: object) -> object:
+        if value is None:
+            return []
+        return value
+
+
+class ExtractedSourceEvidenceCandidate(BaseModel):
+    """Untrusted source-tagged supporting passage proposed by clarification extraction."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    source_id: str = EvidenceSourceId.LATEST_CLARIFICATION_RESPONSE.value
+    quote: str
+
+    @field_validator("source_id", mode="before")
+    @classmethod
+    def normalize_source_id(cls, value: object) -> str:
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+        return EvidenceSourceId.LATEST_CLARIFICATION_RESPONSE.value
+
+
+class ExtractedClarificationRequirementCandidate(ExtractedRequirementCandidate):
+    """Untrusted requirement update or addition extracted during clarification reconciliation."""
+
+    source_id: str = EvidenceSourceId.LATEST_CLARIFICATION_RESPONSE.value
+    evidence_passages: list[ExtractedSourceEvidenceCandidate] = Field(default_factory=list)
+    proposed_change_status: RequirementChangeStatus | None = None
+    replaces_requirement_id: str | None = None
+
+    @field_validator("source_id", mode="before")
+    @classmethod
+    def normalize_source_id(cls, value: object) -> str:
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+        return EvidenceSourceId.LATEST_CLARIFICATION_RESPONSE.value
+
+    @field_validator("evidence_passages", mode="before")
+    @classmethod
+    def normalize_evidence_passages(cls, value: object) -> object:
+        if value is None:
+            return []
+        return value
+
+
+class ExtractedClarificationUpdateCandidate(BaseModel):
+    """Untrusted candidate update proposing resolution status for an existing question."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    previous_question_id: str = ""
+    target_item_id: str = ""
+    proposed_resolution: ClarificationResolutionStatus
+    evidence_quote: str | None = None
+    explanation: str = ""
+
+
+class ExtractedClarificationPayload(BaseModel):
+    """Untrusted clarification extraction container prior to deterministic verification."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    requirements: list[ExtractedClarificationRequirementCandidate] = Field(default_factory=list)
+    question_updates: list[ExtractedClarificationUpdateCandidate] = Field(default_factory=list)
+    clarification_questions: list[ExtractedClarificationCandidate] = Field(default_factory=list)
+    conflicts: list[ExtractedConflictCandidate] = Field(default_factory=list)
+
+    @field_validator("question_updates", "conflicts", mode="before")
+    @classmethod
+    def normalize_optional_lists(cls, value: object) -> object:
         if value is None:
             return []
         return value

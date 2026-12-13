@@ -4,9 +4,40 @@ import type {
   EvidenceStatus,
   HighlightTarget,
   ImpactLevel,
+  RequirementChangeStatus,
   RequirementItem,
   RequirementStatus,
 } from "@/types/brief";
+
+const CHANGE_STATUS_BADGE_STYLES: Partial<
+  Record<RequirementChangeStatus, { label: string; className: string }>
+> = {
+  NEW: {
+    label: "New",
+    className: "border-emerald-200 bg-emerald-50 text-emerald-800",
+  },
+  CHANGED: {
+    label: "Changed",
+    className: "border-indigo-200 bg-indigo-50 text-indigo-800",
+  },
+  SUPERSEDED: {
+    label: "Superseded",
+    className: "border-slate-300 bg-slate-100 text-slate-700",
+  },
+  CONFLICTED: {
+    label: "Conflicted",
+    className: "border-rose-200 bg-rose-50 text-rose-800",
+  },
+};
+
+const RECLASSIFICATION_TARGETS: readonly {
+  status: RequirementStatus;
+  label: string;
+}[] = [
+  { status: "CONFIRMED", label: "Mark Confirmed" },
+  { status: "UNCLEAR", label: "Mark Unclear" },
+  { status: "MISSING", label: "Mark Missing" },
+];
 
 const IMPACT_BADGE_STYLES: Record<
   ImpactLevel,
@@ -30,6 +61,8 @@ interface RequirementCardProps {
   item: RequirementItem;
   isHighlighted: boolean;
   onHighlightEvidence: (target: HighlightTarget) => void;
+  onReclassify?: (requirementId: string, targetStatus: RequirementStatus) => void;
+  isReclassifying?: boolean;
 }
 
 const STATUS_BADGE_STYLES: Record<
@@ -72,9 +105,14 @@ export function RequirementCard({
   item,
   isHighlighted,
   onHighlightEvidence,
+  onReclassify,
+  isReclassifying = false,
 }: RequirementCardProps) {
   const statusBadge = STATUS_BADGE_STYLES[item.status];
   const evidenceBadge = EVIDENCE_BADGE_STYLES[item.evidence_status];
+  const changeStatusBadge = item.change_status
+    ? CHANGE_STATUS_BADGE_STYLES[item.change_status] ?? null
+    : null;
   const impactBadge =
     item.status !== "CONFIRMED" && item.impact_level
       ? IMPACT_BADGE_STYLES[item.impact_level]
@@ -117,6 +155,13 @@ export function RequirementCard({
           >
             {evidenceBadge.label}
           </span>
+          {changeStatusBadge ? (
+            <span
+              className={`inline-flex items-center rounded-md border px-2 py-0.5 text-xs font-medium ${changeStatusBadge.className}`}
+            >
+              {changeStatusBadge.label}
+            </span>
+          ) : null}
           {impactBadge ? (
             <span
               className={`inline-flex items-center rounded-md border px-2 py-0.5 text-xs font-medium ${impactBadge.className}`}
@@ -151,6 +196,12 @@ export function RequirementCard({
                 </div>
                 <button
                   type="button"
+                  disabled={passage.source_id === "previous_accepted_stage"}
+                  title={
+                    passage.source_id === "previous_accepted_stage"
+                      ? "Retained provenance from an earlier accepted stage; raw source highlight applies to baseline or latest clarification."
+                      : undefined
+                  }
                   onClick={() =>
                     onHighlightEvidence({
                       source_id: passage.source_id,
@@ -159,9 +210,9 @@ export function RequirementCard({
                       end_offset: passage.end_offset,
                     })
                   }
-                  className="text-xs font-medium text-indigo-700 hover:text-indigo-900 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
+                  className="text-xs font-medium text-indigo-700 hover:text-indigo-900 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 disabled:cursor-not-allowed disabled:text-slate-400"
                 >
-                  Highlight in request
+                  Highlight in source
                 </button>
               </div>
               <blockquote className="mt-1.5 max-w-prose text-sm italic text-slate-800 whitespace-pre-wrap break-words">
@@ -183,6 +234,36 @@ export function RequirementCard({
           <span className="font-medium text-slate-900">Risk if unresolved: </span>
           {item.risk_if_unresolved}
         </p>
+      ) : null}
+
+      {onReclassify ? (
+        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-2.5">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="text-[11px] font-medium text-slate-500">Reclassify:</span>
+            {RECLASSIFICATION_TARGETS.filter(
+              (target) => target.status !== item.status
+            ).map((target) => {
+              const confirmBlocked =
+                target.status === "CONFIRMED" && item.evidence_status !== "VERIFIED";
+              return (
+                <button
+                  key={target.status}
+                  type="button"
+                  disabled={isReclassifying || confirmBlocked}
+                  onClick={() => onReclassify(item.id, target.status)}
+                  className="rounded border border-slate-300 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 disabled:cursor-not-allowed disabled:bg-slate-50 disabled:text-slate-400"
+                >
+                  {isReclassifying ? "Updating…" : target.label}
+                </button>
+              );
+            })}
+          </div>
+          {item.status !== "CONFIRMED" && item.evidence_status !== "VERIFIED" ? (
+            <span className="text-[11px] text-slate-500">
+              Verified source quote required to mark Confirmed.
+            </span>
+          ) : null}
+        </div>
       ) : null}
     </article>
   );

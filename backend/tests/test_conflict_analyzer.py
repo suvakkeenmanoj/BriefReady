@@ -1597,3 +1597,161 @@ def test_three_same_scope_incompatible_budgets_all_attributed_without_early_brea
         "req-b2": RequirementStatus.UNCLEAR,
         "req-b3": RequirementStatus.UNCLEAR,
     }
+
+
+def test_conditional_cod_threshold_and_pre_resolved_supersession_and_previous_stage() -> None:
+    """Conditional COD classifies as CONDITIONAL_OVERLAP, pre-resolved overrides stay resolved, and stage-2 evidence participates."""
+    orig = "Build an e-commerce store that supports online payments and cash on delivery."
+    cond_clar = "Cash on delivery should remain available only for orders below ₹2,000."
+    req_cod = RequirementItem(
+        id="req-cod",
+        title="Conditional Cash on Delivery",
+        description="Cash on delivery for orders below ₹2,000.",
+        status=RequirementStatus.CONFIRMED,
+        evidence_quote="cash on delivery",
+        evidence_status=EvidenceStatus.VERIFIED,
+        evidence_items=[
+            EvidenceItem(
+                source_id=EvidenceSourceId.ORIGINAL_REQUEST,
+                quote="cash on delivery",
+                start_offset=59,
+                end_offset=75,
+                verification_status=EvidenceStatus.VERIFIED,
+            ),
+            EvidenceItem(
+                source_id=EvidenceSourceId.LATEST_CLARIFICATION_RESPONSE,
+                quote=cond_clar,
+                start_offset=0,
+                end_offset=len(cond_clar),
+                verification_status=EvidenceStatus.VERIFIED,
+            ),
+        ],
+    )
+    cond_cand = ExtractedConflictCandidate(
+        id="cand-cod-cond",
+        title="COD Order Threshold Rule",
+        involved_requirement_ids=["req-cod"],
+        proposed_relationship=ConflictRelationship.CONTRADICTION,
+        explanation="Clarification narrows COD to orders below ₹2,000.",
+        evidence_passages=[
+            ExtractedConflictEvidenceCandidate(
+                source_id=EvidenceSourceId.ORIGINAL_REQUEST,
+                quote="cash on delivery",
+            ),
+            ExtractedConflictEvidenceCandidate(
+                source_id=EvidenceSourceId.LATEST_CLARIFICATION_RESPONSE,
+                quote=cond_clar,
+            ),
+        ],
+    )
+    cond_outcome = analyze_conflicts(
+        {
+            EvidenceSourceId.ORIGINAL_REQUEST.value: orig,
+            EvidenceSourceId.LATEST_CLARIFICATION_RESPONSE.value: cond_clar,
+        },
+        [req_cod],
+        candidate_conflicts=[cond_cand],
+    )
+    assert len(cond_outcome.conflicts) == 1
+    assert cond_outcome.conflicts[0].relationship == ConflictRelationship.CONDITIONAL_OVERLAP
+    assert cond_outcome.conflicts[0].resolution_status == ConflictResolutionStatus.NEEDS_REVIEW
+    assert cond_outcome.requirements[0].status == RequirementStatus.CONFIRMED
+
+    # Explicit supersession passed via pre_resolved_conflicts suppresses duplicate UNRESOLVED contradictions
+    excl_clar = "We have decided not to offer cash on delivery. Customers must pay online only."
+    req_online = RequirementItem(
+        id="req-online",
+        title="Online Payments",
+        description="Customers pay online.",
+        status=RequirementStatus.CONFIRMED,
+        evidence_quote="online payments",
+        evidence_status=EvidenceStatus.VERIFIED,
+        evidence_items=[
+            EvidenceItem(
+                source_id=EvidenceSourceId.ORIGINAL_REQUEST,
+                quote="online payments",
+                start_offset=39,
+                end_offset=54,
+                verification_status=EvidenceStatus.VERIFIED,
+            )
+        ],
+    )
+    pre_resolved = ConflictItem(
+        conflict_id="conf-cod-override",
+        title="Cash on Delivery Removed by Clarification",
+        involved_requirement_ids=["req-online"],
+        relationship=ConflictRelationship.CONTRADICTION,
+        explanation="Resolved in favor of online payments only.",
+        evidence_items=[
+            EvidenceItem(
+                source_id=EvidenceSourceId.ORIGINAL_REQUEST,
+                quote="cash on delivery",
+                start_offset=59,
+                end_offset=75,
+                verification_status=EvidenceStatus.VERIFIED,
+            ),
+            EvidenceItem(
+                source_id=EvidenceSourceId.LATEST_CLARIFICATION_RESPONSE,
+                quote="We have decided not to offer cash on delivery.",
+                start_offset=0,
+                end_offset=46,
+                verification_status=EvidenceStatus.VERIFIED,
+            ),
+        ],
+        resolution_status=ConflictResolutionStatus.RESOLVED,
+    )
+    resolved_outcome = analyze_conflicts(
+        {
+            EvidenceSourceId.ORIGINAL_REQUEST.value: orig,
+            EvidenceSourceId.LATEST_CLARIFICATION_RESPONSE.value: excl_clar,
+        },
+        [req_online],
+        candidate_conflicts=[
+            ExtractedConflictCandidate(
+                id="dup-cand",
+                title="Duplicate COD conflict",
+                involved_requirement_ids=["req-online"],
+                proposed_relationship=ConflictRelationship.CONTRADICTION,
+                explanation="Duplicate warning.",
+                evidence_passages=[
+                    ExtractedConflictEvidenceCandidate(source_id=EvidenceSourceId.ORIGINAL_REQUEST, quote="cash on delivery"),
+                    ExtractedConflictEvidenceCandidate(source_id=EvidenceSourceId.LATEST_CLARIFICATION_RESPONSE, quote="We have decided not to offer cash on delivery."),
+                ],
+            )
+        ],
+        pre_resolved_conflicts=[pre_resolved],
+    )
+    assert len(resolved_outcome.conflicts) == 1
+    assert resolved_outcome.conflicts[0].resolution_status == ConflictResolutionStatus.RESOLVED
+    assert resolved_outcome.requirements[0].status == RequirementStatus.CONFIRMED
+
+    # Cross-stage PREVIOUS_ACCEPTED_STAGE vs LATEST_CLARIFICATION_RESPONSE deterministic conflict detection
+    req_aws_stage2 = RequirementItem(
+        id="req-host",
+        title="Cloud Hosting",
+        description="Host on AWS.",
+        status=RequirementStatus.CONFIRMED,
+        evidence_quote="Host on AWS",
+        evidence_status=EvidenceStatus.VERIFIED,
+        evidence_items=[
+            EvidenceItem(
+                source_id=EvidenceSourceId.PREVIOUS_ACCEPTED_STAGE,
+                quote="Host on AWS",
+                start_offset=0,
+                end_offset=11,
+                verification_status=EvidenceStatus.VERIFIED,
+            )
+        ],
+    )
+    cross_stage_out = analyze_conflicts(
+        {
+            EvidenceSourceId.ORIGINAL_REQUEST.value: "Build an internal portal.",
+            EvidenceSourceId.LATEST_CLARIFICATION_RESPONSE.value: "Strictly on-premise servers only.",
+        },
+        [req_aws_stage2],
+        category_by_id={"req-host": "infrastructure_hosting"},
+    )
+    assert len(cross_stage_out.conflicts) == 1
+    assert cross_stage_out.conflicts[0].relationship == ConflictRelationship.CONTRADICTION
+    assert cross_stage_out.conflicts[0].resolution_status == ConflictResolutionStatus.UNRESOLVED
+    assert cross_stage_out.requirements[0].status == RequirementStatus.UNCLEAR

@@ -7,12 +7,16 @@ import {
   DELIVERABLES_EXPORT_MIME_TYPE,
   QUESTIONS_EXPORT_FILENAME,
   QUESTIONS_EXPORT_MIME_TYPE,
+  WORKSPACE_EXPORT_MD_FILENAME,
+  WORKSPACE_EXPORT_TXT_FILENAME,
   calculateChecklistProgress,
   copyTextToClipboard,
   downloadTextFile,
   formatBriefMarkdownForExport,
   formatClarificationQuestionsText,
   formatDeliverablesText,
+  formatWorkspaceExportMarkdown,
+  formatWorkspaceExportText,
   isBriefEdited,
   toggleDeliverableById,
   validateBriefDraft,
@@ -215,4 +219,110 @@ test("export metadata uses expected filenames and MIME types and handles non-bro
   const nonBrowserResult = downloadTextFile("# Brief", BRIEF_EXPORT_FILENAME, BRIEF_EXPORT_MIME_TYPE);
   assert.equal(nonBrowserResult.ok, false);
   assert.match(nonBrowserResult.error, /unavailable/i);
+});
+
+test("M3 custom tasks and synchronized Markdown/plain-text workspace exports work accurately", () => {
+  assert.equal(WORKSPACE_EXPORT_MD_FILENAME, "briefready-workspace-summary.md");
+  assert.equal(WORKSPACE_EXPORT_TXT_FILENAME, "briefready-workspace-summary.txt");
+
+  const customTasks = [
+    {
+      id: "task-1",
+      title: "Confirm staging DNS TTL",
+      description: "Verify TTL drop 24h pre-launch.",
+      completed: true,
+      created_at: "2026-12-12T10:00:00.000Z",
+    },
+    {
+      id: "task-2",
+      title: "Review GST invoice footer",
+      description: "",
+      completed: false,
+      created_at: "2026-12-12T10:05:00.000Z",
+    },
+  ];
+
+  // Zero deliverables + non-empty custom tasks still formats custom tasks cleanly
+  const customOnlyText = formatDeliverablesText([], SAMPLE_REQUIREMENTS, customTasks);
+  assert.match(customOnlyText, /Progress: 1 of 2 checked/);
+  assert.match(customOnlyText, /Custom Workspace Tasks/);
+  assert.match(customOnlyText, /\[x\] C1\. Confirm staging DNS TTL/);
+  assert.match(customOnlyText, /\[ \] C2\. Review GST invoice footer/);
+
+  const projectRecord = {
+    project_id: "proj-ecom",
+    name: "E-Commerce Portal",
+    schema_version: 1,
+    updated_at: "2026-12-12T12:00:00.000Z",
+    original_request: "Build an e-commerce store with online payments and cash on delivery.",
+    latest_clarification_response: "We decided not to offer cash on delivery. Customers must pay online only.",
+    previous_project_snapshot: null,
+    current_project_snapshot: {
+      analysis: {
+        original_request: "Build an e-commerce store with online payments and cash on delivery.",
+        requirements: [
+          SAMPLE_REQUIREMENTS.get("req-1"),
+          SAMPLE_REQUIREMENTS.get("req-3"),
+        ],
+        clarification_questions: [
+          {
+            id: "q-host",
+            question: "Where should the portal be hosted?",
+            target_item_id: "req-3",
+            target_status: "MISSING",
+            rationale: null,
+          },
+        ],
+        conflicts: [],
+        prioritized_decisions: [],
+        project_brief: {
+          summary: "Confirmed online payments.",
+          confirmed_scope: ["Booking portal: Patients book appointments online."],
+          unresolved_decisions: ["Hosting provider — [To be confirmed]: Client has not specified hosting."],
+          deliverables: [
+            {
+              id: "del-1",
+              title: "Booking portal",
+              description: "Build booking.",
+              source_requirement_id: "req-1",
+              completed: true,
+            },
+          ],
+          rendered_markdown: "# Project Brief\n\n## Confirmed Scope\n- Booking portal",
+        },
+        warnings: [],
+        latest_clarification_response: "We decided not to offer cash on delivery. Customers must pay online only.",
+      },
+      brief_draft: "# Custom Brief Draft\n\n- Edited confirmed scope item",
+      deliverable_checks_by_req_id: { "req-1": true },
+    },
+    change_summary: {
+      answered_count: 0,
+      partially_answered_count: 0,
+      unanswered_count: 1,
+      superseded_count: 1,
+      new_requirements: [],
+      changed_requirements: ["Online Payments"],
+      superseded_requirements: ["Cash on Delivery"],
+      question_resolutions: [],
+      requirement_changes: [],
+      concise_summary: "Cash on Delivery superseded; Online Payments updated.",
+    },
+    custom_tasks: customTasks,
+  };
+
+  const md = formatWorkspaceExportMarkdown(projectRecord);
+  assert.match(md, /# E-Commerce Portal — BriefReady Workspace Export/);
+  assert.match(md, /not a cloud backup or security boundary/i);
+  assert.match(md, /We decided not to offer cash on delivery/);
+  assert.match(md, /Cash on Delivery superseded; Online Payments updated\./);
+  assert.match(md, /# Custom Brief Draft/);
+  assert.match(md, /Progress: 2 of 3 checked/);
+  assert.match(md, /Confirm staging DNS TTL/);
+
+  const txt = formatWorkspaceExportText(projectRecord);
+  assert.match(txt, /E-Commerce Portal — BriefReady Workspace Summary/);
+  assert.match(txt, /Hosting provider — \[To be confirmed\]/);
+  assert.match(txt, /Where should the portal be hosted\?/);
+  assert.match(txt, /Confirm staging DNS TTL/);
 });

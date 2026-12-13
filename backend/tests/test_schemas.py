@@ -3,20 +3,30 @@
 from pydantic import ValidationError
 import pytest
 
+from app.core.config import Settings
+from app.main import get_max_body_bytes_for_path
 from app.schemas import (
     AnalysisRequest,
     AnalysisResponse,
     ClarificationQuestion,
+    ClarificationResolutionStatus,
+    ClarificationSummary,
+    ClarifyRequest,
     DeliverableItem,
     EvidenceItem,
     EvidenceSourceId,
     EvidenceStatus,
+    ExtractedClarificationPayload,
     ExtractedRequirementCandidate,
     ImpactFactorScores,
     ImpactLevel,
     PrioritizedDecision,
     ProjectBrief,
+    QuestionResolutionRecord,
     ReclassificationRequest,
+    ReclassifyApiRequest,
+    RequirementChangeRecord,
+    RequirementChangeStatus,
     RequirementItem,
     RequirementStatus,
 )
@@ -662,3 +672,269 @@ def test_prioritized_decision_and_confirmed_exclusion_invariants() -> None:
         warnings=[],
     )
     assert legacy_resp.prioritized_decisions == []
+    assert legacy_resp.latest_clarification_response is None
+    assert legacy_resp.clarification_summary is None
+    dumped = legacy_resp.model_dump()
+    assert "change_history" not in dumped
+    assert "conversation_history" not in dumped
+
+
+def test_clarify_request_and_summary() -> None:
+    """ClarifyRequest permits concise valid responses while blocking history bloat and mismatches."""
+    original_request = "  Build an online shop with UPI and Cash on delivery.  "
+    req_upi = RequirementItem(
+        id="req-1",
+        title="Online UPI Payments",
+        description="Accept UPI.",
+        status=RequirementStatus.CONFIRMED,
+        evidence_quote="UPI",
+        evidence_status=EvidenceStatus.VERIFIED,
+        evidence_items=[
+            EvidenceItem(
+                source_id=EvidenceSourceId.ORIGINAL_REQUEST,
+                quote="UPI",
+                start_offset=31,
+                end_offset=34,
+                verification_status=EvidenceStatus.VERIFIED,
+            )
+        ],
+        change_status=RequirementChangeStatus.UNCHANGED,
+    )
+    req_missing = RequirementItem(
+        id="req-gap-budget",
+        title="Total project budget",
+        description="Clarify total budget.",
+        status=RequirementStatus.MISSING,
+    )
+    brief = ProjectBrief(
+        summary="Summary",
+        confirmed_scope=["Online UPI Payments: Accept UPI."],
+        unresolved_decisions=["Total project budget — [To be confirmed]: Clarify total budget."],
+        deliverables=[
+            DeliverableItem(
+                id="del-1",
+                title="Online UPI Payments",
+                description="Accept UPI.",
+                source_requirement_id="req-1",
+            )
+        ],
+        rendered_markdown="# Brief",
+    )
+    prev_resp = AnalysisResponse(
+        original_request=original_request,
+        requirements=[req_upi, req_missing],
+        clarification_questions=[
+            ClarificationQuestion(
+                id="q-budget",
+                question="What is your target budget?",
+                target_item_id="req-gap-budget",
+                target_status=RequirementStatus.MISSING,
+            )
+        ],
+        project_brief=brief,
+    )
+
+    for concise in ("No COD", "AWS", "Use UPI", "₹50,000", "  No  "):
+        clarify_req = ClarifyRequest(
+            original_request=original_request,
+            latest_clarification_response=concise,
+            previous_analysis=prev_resp,
+        )
+        assert clarify_req.latest_clarification_response == concise
+
+    for invalid_reply in ("", "   ", "a", "?", "abc\x00def", "x" * 15001):
+        with pytest.raises(ValidationError):
+            ClarifyRequest(
+                original_request=original_request,
+                latest_clarification_response=invalid_reply,
+                previous_analysis=prev_resp,
+            )
+
+    with pytest.raises(ValidationError, match="original_request must match"):
+        ClarifyRequest(
+            original_request="Build a completely different request.",
+            latest_clarification_response="No COD",
+            previous_analysis=prev_resp,
+        )
+
+    with pytest.raises(ValidationError):
+        ClarifyRequest.model_validate(
+            {
+                "original_request": original_request,
+                "latest_clarification_response": "No COD",
+                "previous_analysis": prev_resp.model_dump(),
+                "conversation_history": [{"role": "user", "text": "No COD"}],
+            }
+        )
+
+    clarification_ev = EvidenceItem(
+        source_id=EvidenceSourceId.LATEST_CLARIFICATION_RESPONSE,
+        quote="No COD",
+        start_offset=0,
+        end_offset=6,
+        verification_status=EvidenceStatus.VERIFIED,
+    )
+    summary = ClarificationSummary(
+        answered_count=1,
+        partially_answered_count=0,
+        unanswered_count=1,
+        superseded_count=1,
+        new_requirements=["AWS hosting"],
+        changed_requirements=["Payment policy"],
+        superseded_requirements=["Cash on delivery"],
+        question_resolutions=[
+            QuestionResolutionRecord(
+                question_id="q-cod",
+                previous_question="Keep COD?",
+                target_item_id="req-cod",
+                resolution_status=ClarificationResolutionStatus.SUPERSEDED,
+                evidence_items=[clarification_ev],
+                explanation="Client removed Cash on delivery.",
+            )
+        ],
+        requirement_changes=[
+            RequirementChangeRecord(
+                requirement_id="req-cod",
+                title="Cash on delivery",
+                change_status=RequirementChangeStatus.SUPERSEDED,
+                previous_status=RequirementStatus.CONFIRMED,
+                current_status=RequirementStatus.CONFIRMED,
+                summary="Explicitly excluded at latest stage.",
+            )
+        ],
+        concise_summary="COD removed per client clarification; 1 open question remains.",
+    )
+    clarified_resp = AnalysisResponse(
+        original_request=original_request,
+        requirements=[req_upi, req_missing],
+        clarification_questions=prev_resp.clarification_questions,
+        project_brief=brief,
+        latest_clarification_response="No COD",
+        clarification_summary=summary,
+    )
+    assert clarified_resp.clarification_summary is not None
+    assert clarified_resp.clarification_summary.superseded_count == 1
+    assert "change_history" not in clarified_resp.model_dump()
+
+    with pytest.raises(ValidationError, match="VERIFIED items"):
+        QuestionResolutionRecord(
+            question_id="q-1",
+            previous_question="What budget?",
+            target_item_id="req-gap-budget",
+            resolution_status=ClarificationResolutionStatus.ANSWERED,
+            evidence_items=[
+                EvidenceItem(
+                    source_id=EvidenceSourceId.ORIGINAL_REQUEST,
+                    quote="bad",
+                    verification_status=EvidenceStatus.UNSUPPORTED,
+                )
+            ],
+            explanation="Invalid evidence.",
+        )
+
+
+def test_reclassify_api_request_and_extracted_clarification_payload() -> None:
+    """ReclassifyApiRequest, PREVIOUS_ACCEPTED_STAGE, and ExtractedClarificationPayload validate cleanly."""
+    original_request = "Build an online shop with Stripe and PostgreSQL."
+    prev_ev = EvidenceItem(
+        source_id=EvidenceSourceId.PREVIOUS_ACCEPTED_STAGE,
+        quote="Prefer PostgreSQL 16",
+        start_offset=0,
+        end_offset=20,
+        verification_status=EvidenceStatus.VERIFIED,
+    )
+    item = RequirementItem(
+        id="req-db",
+        title="PostgreSQL database",
+        description="Use PostgreSQL 16.",
+        status=RequirementStatus.UNCLEAR,
+        evidence_quote="Prefer PostgreSQL 16",
+        evidence_status=EvidenceStatus.VERIFIED,
+        evidence_items=[prev_ev],
+        change_status=RequirementChangeStatus.CHANGED,
+    )
+    reclassified_conf = ReclassificationRequest(
+        item=item,
+        target_status=RequirementStatus.CONFIRMED,
+    ).apply()
+    assert reclassified_conf.change_status == RequirementChangeStatus.CHANGED
+    reclassified_missing = ReclassificationRequest(
+        item=item,
+        target_status=RequirementStatus.MISSING,
+    ).apply()
+    assert reclassified_missing.change_status == RequirementChangeStatus.CHANGED
+
+    analysis = AnalysisResponse(
+        original_request=original_request,
+        requirements=[item],
+        project_brief=ProjectBrief(
+            summary="Summary",
+            confirmed_scope=[],
+            unresolved_decisions=["PostgreSQL database — [To be confirmed]: Use PostgreSQL 16."],
+            deliverables=[],
+            rendered_markdown="# Brief",
+        ),
+    )
+    api_req = ReclassifyApiRequest(
+        original_request=original_request,
+        current_analysis=analysis,
+        requirement_id="req-db",
+        target_status=RequirementStatus.CONFIRMED,
+    )
+    assert api_req.target_status == RequirementStatus.CONFIRMED
+
+    with pytest.raises(ValidationError, match="current_analysis.original_request"):
+        ReclassifyApiRequest(
+            original_request="Different baseline text cleanly failing.",
+            current_analysis=analysis,
+            requirement_id="req-db",
+            target_status=RequirementStatus.CONFIRMED,
+        )
+
+    with pytest.raises(ValidationError, match="requirement_id"):
+        ReclassifyApiRequest(
+            original_request=original_request,
+            current_analysis=analysis,
+            requirement_id="   ",
+            target_status=RequirementStatus.CONFIRMED,
+        )
+
+    extracted = ExtractedClarificationPayload.model_validate(
+        {
+            "requirements": [
+                {
+                    "id": "req-pay",
+                    "title": "Online payments only",
+                    "description": "Drop cash on delivery.",
+                    "proposed_status": "CONFIRMED",
+                    "evidence_quote": "online only",
+                    "evidence_passages": [{"quote": "online only"}],
+                    "proposed_change_status": "CHANGED",
+                    "replaces_requirement_id": "req-cod",
+                    "ignored_ai_extra": "stripped",
+                }
+            ],
+            "question_updates": None,
+            "conflicts": None,
+            "unexpected_top_level": "ignored",
+        }
+    )
+    assert extracted.question_updates == []
+    assert extracted.conflicts == []
+    assert extracted.requirements[0].source_id == EvidenceSourceId.LATEST_CLARIFICATION_RESPONSE.value
+    assert extracted.requirements[0].evidence_passages[0].source_id == (
+        EvidenceSourceId.LATEST_CLARIFICATION_RESPONSE.value
+    )
+
+
+def test_max_clarify_body_bytes_settings_and_route_limits() -> None:
+    """Clarification routes use max_clarify_body_bytes while /api/analyze keeps max_body_bytes."""
+    settings = Settings(_env_file=None)
+    assert settings.max_body_bytes == 65536
+    assert settings.max_clarify_body_bytes == 524288
+
+    custom = Settings(_env_file=None, max_body_bytes=1024, max_clarify_body_bytes=262144)
+    assert get_max_body_bytes_for_path("/api/analyze", custom) == 1024
+    assert get_max_body_bytes_for_path("/api/clarify", custom) == 262144
+    assert get_max_body_bytes_for_path("/api/clarify/", custom) == 262144
+    assert get_max_body_bytes_for_path("/api/reclassify", custom) == 262144

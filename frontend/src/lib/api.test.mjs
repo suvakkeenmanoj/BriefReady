@@ -1,14 +1,18 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  clarifyClientProject,
   extractHighlightSegments,
   formatEvidenceSourceLabel,
   isAnalysisResponse,
+  isClarificationSummary,
   isConflictItem,
   isEvidenceItem,
   isImpactFactorScores,
   isImpactLevel,
   isPrioritizedDecision,
+  reclassifyRequirement,
+  validateClarificationResponse,
 } from "./api.ts";
 
 function makeBaseBrief() {
@@ -442,4 +446,163 @@ test("isPrioritizedDecision and isAnalysisResponse validate M2 priorities and re
     },
   ];
   assert.equal(isAnalysisResponse(leakedRankPayload), false);
+});
+
+test("M3 clarification validators, source labels, and /api/clarify + /api/reclassify clients", async () => {
+  assert.equal(formatEvidenceSourceLabel("previous_accepted_stage"), "Previous accepted stage");
+
+  for (const okReply of ["No", "No COD", "AWS", "Use UPI", "₹50,000"]) {
+    assert.equal(validateClarificationResponse(okReply), null);
+  }
+  for (const badReply of ["", "   ", "?", "a", "bad\u0000text", "x".repeat(15001)]) {
+    assert.notEqual(validateClarificationResponse(badReply), null);
+  }
+
+  const m3Payload = {
+    original_request: "Build an online shop with online payments and cash on delivery.",
+    requirements: [
+      {
+        id: "req-online",
+        title: "Online Payments Only",
+        description: "Customers pay online.",
+        status: "CONFIRMED",
+        evidence_quote: "online payments",
+        evidence_status: "VERIFIED",
+        evidence_items: [
+          {
+            source_id: "original_request",
+            quote: "online payments",
+            start_offset: 26,
+            end_offset: 41,
+            verification_status: "VERIFIED",
+          },
+          {
+            source_id: "previous_accepted_stage",
+            quote: "Customers must pay online only.",
+            start_offset: 0,
+            end_offset: 31,
+            verification_status: "VERIFIED",
+          },
+        ],
+        evidence_note: null,
+        change_status: "CHANGED",
+      },
+    ],
+    clarification_questions: [],
+    conflicts: [],
+    prioritized_decisions: [],
+    project_brief: {
+      summary: "Confirmed online payments.",
+      confirmed_scope: ["Online Payments Only: Customers pay online."],
+      unresolved_decisions: [],
+      deliverables: [
+        {
+          id: "del-1",
+          title: "Online Payments Only",
+          description: "Customers pay online.",
+          source_requirement_id: "req-online",
+          completed: false,
+        },
+      ],
+      rendered_markdown: "# Brief",
+    },
+    warnings: [],
+    latest_clarification_response: "Customers must pay online only.",
+    clarification_summary: {
+      answered_count: 1,
+      partially_answered_count: 0,
+      unanswered_count: 0,
+      superseded_count: 1,
+      new_requirements: [],
+      changed_requirements: ["Online Payments Only"],
+      superseded_requirements: ["Cash on Delivery"],
+      question_resolutions: [
+        {
+          question_id: "q-cod",
+          previous_question: "Keep COD?",
+          target_item_id: "req-cod",
+          resolution_status: "SUPERSEDED",
+          evidence_items: [
+            {
+              source_id: "latest_clarification_response",
+              quote: "Customers must pay online only.",
+              start_offset: 0,
+              end_offset: 31,
+              verification_status: "VERIFIED",
+            },
+          ],
+          explanation: "COD removed by online-only instruction.",
+        },
+      ],
+      requirement_changes: [
+        {
+          requirement_id: "req-online",
+          title: "Online Payments Only",
+          change_status: "CHANGED",
+          previous_status: "CONFIRMED",
+          current_status: "CONFIRMED",
+          summary: "Updated per clarification.",
+        },
+      ],
+      concise_summary: "COD superseded; Online Payments updated.",
+    },
+  };
+  assert.equal(isClarificationSummary(m3Payload.clarification_summary), true);
+  assert.equal(isAnalysisResponse(m3Payload), true);
+
+  const originalFetch = globalThis.fetch;
+  try {
+    const requestedUrls = [];
+    globalThis.fetch = async (url, init) => {
+      requestedUrls.push({ url: String(url), method: init?.method });
+      return new Response(JSON.stringify(m3Payload), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    };
+
+    const clarified = await clarifyClientProject({
+      original_request: m3Payload.original_request,
+      latest_clarification_response: "No COD",
+      previous_analysis: m3Payload,
+    });
+    assert.equal(clarified.latest_clarification_response, "Customers must pay online only.");
+    assert.equal(requestedUrls[0].url.endsWith("/api/clarify"), true);
+
+    const reclassified = await reclassifyRequirement({
+      original_request: m3Payload.original_request,
+      current_analysis: m3Payload,
+      requirement_id: "req-online",
+      target_status: "UNCLEAR",
+    });
+    assert.equal(reclassified.requirements[0].id, "req-online");
+    assert.equal(requestedUrls[1].url.endsWith("/api/reclassify"), true);
+
+    await assert.rejects(
+      () =>
+        clarifyClientProject({
+          original_request: m3Payload.original_request,
+          latest_clarification_response: "?",
+          previous_analysis: m3Payload,
+        }),
+      (err) => err.status === 422 && err.errorCode === "client_validation_error"
+    );
+
+    globalThis.fetch = async () =>
+      new Response(
+        JSON.stringify({ error_code: "rate_limited", message: "Quota limit hit", details: [] }),
+        { status: 429, headers: { "Content-Type": "application/json" } }
+      );
+    await assert.rejects(
+      () =>
+        clarifyClientProject({
+          original_request: m3Payload.original_request,
+          latest_clarification_response: "Use AWS",
+          previous_analysis: m3Payload,
+        }),
+      (err) => err.status === 429 && err.errorCode === "rate_limited"
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });

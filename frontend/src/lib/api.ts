@@ -2,9 +2,13 @@ import type {
   AnalysisRequest,
   AnalysisResponse,
   ClarificationQuestion,
+  ClarificationResolutionStatus,
+  ClarificationSummary,
+  ClarifyRequest,
   ConflictItem,
   ConflictRelationship,
   ConflictResolutionStatus,
+  CustomChecklistItem,
   DeliverableItem,
   ErrorResponse,
   EvidenceItem,
@@ -15,11 +19,16 @@ import type {
   ImpactLevel,
   PrioritizedDecision,
   ProjectBrief,
+  QuestionResolutionRecord,
+  ReclassifyApiRequest,
+  RequirementChangeRecord,
+  RequirementChangeStatus,
   RequirementItem,
   RequirementStatus,
 } from "@/types/brief";
 
 export const MIN_CLIENT_REQUEST_CHARS = 10;
+export const MIN_CLARIFICATION_RESPONSE_PRINTABLE_CHARS = 2;
 export const MAX_CLIENT_REQUEST_CHARS = 15000;
 
 const DEFAULT_LOCAL_API_BASE_URL = "http://127.0.0.1:8000";
@@ -40,6 +49,22 @@ const VALID_EVIDENCE_STATUSES = new Set<EvidenceStatus>([
 const VALID_EVIDENCE_SOURCE_IDS = new Set<EvidenceSourceId>([
   "original_request",
   "latest_clarification_response",
+  "previous_accepted_stage",
+]);
+
+const VALID_CLARIFICATION_RESOLUTION_STATUSES = new Set<ClarificationResolutionStatus>([
+  "ANSWERED",
+  "PARTIALLY_ANSWERED",
+  "UNANSWERED",
+  "SUPERSEDED",
+]);
+
+const VALID_REQUIREMENT_CHANGE_STATUSES = new Set<RequirementChangeStatus>([
+  "UNCHANGED",
+  "NEW",
+  "CHANGED",
+  "SUPERSEDED",
+  "CONFLICTED",
 ]);
 
 const VALID_CONFLICT_RELATIONSHIPS = new Set<ConflictRelationship>([
@@ -104,6 +129,34 @@ export function validateClientRequest(value: string): string | null {
   const nonSpaceChars = trimmed.replace(/\s+/g, "").length;
   if (nonSpaceChars < 5) {
     return "Provide readable requirement text before analyzing.";
+  }
+
+  return null;
+}
+
+export function validateClarificationResponse(value: string): string | null {
+  if (value.includes("\u0000")) {
+    return "The clarification response contains invalid null characters.";
+  }
+
+  const trimmed = value.trim();
+  if (!trimmed) {
+    return "Enter a clarification response before reconciling.";
+  }
+
+  if (value.length > MAX_CLIENT_REQUEST_CHARS) {
+    return `Clarification response exceeds the ${MAX_CLIENT_REQUEST_CHARS.toLocaleString()} character limit.`;
+  }
+
+  let printableNonSpace = 0;
+  for (const ch of trimmed) {
+    const code = ch.codePointAt(0) ?? 0;
+    if (!/\s/.test(ch) && !((code >= 0 && code <= 0x1f) || (code >= 0x7f && code <= 0x9f))) {
+      printableNonSpace += 1;
+    }
+  }
+  if (printableNonSpace < MIN_CLARIFICATION_RESPONSE_PRINTABLE_CHARS) {
+    return `Enter at least ${MIN_CLARIFICATION_RESPONSE_PRINTABLE_CHARS} readable characters.`;
   }
 
   return null;
@@ -252,9 +305,13 @@ export function isPrioritizedDecision(value: unknown): value is PrioritizedDecis
 }
 
 export function formatEvidenceSourceLabel(sourceId: EvidenceSourceId): string {
-  return sourceId === "latest_clarification_response"
-    ? "Latest clarification"
-    : "Original request";
+  if (sourceId === "latest_clarification_response") {
+    return "Latest clarification";
+  }
+  if (sourceId === "previous_accepted_stage") {
+    return "Previous accepted stage";
+  }
+  return "Original request";
 }
 
 export function extractHighlightSegments(
@@ -300,6 +357,90 @@ export function extractHighlightSegments(
   };
 }
 
+export function isClarificationResolutionStatus(
+  value: unknown
+): value is ClarificationResolutionStatus {
+  return (
+    typeof value === "string" &&
+    VALID_CLARIFICATION_RESOLUTION_STATUSES.has(value as ClarificationResolutionStatus)
+  );
+}
+
+export function isRequirementChangeStatus(value: unknown): value is RequirementChangeStatus {
+  return (
+    typeof value === "string" &&
+    VALID_REQUIREMENT_CHANGE_STATUSES.has(value as RequirementChangeStatus)
+  );
+}
+
+export function isQuestionResolutionRecord(value: unknown): value is QuestionResolutionRecord {
+  if (!isRecord(value)) return false;
+  return (
+    isNonBlankString(value.question_id) &&
+    isNonBlankString(value.previous_question) &&
+    isNonBlankString(value.target_item_id) &&
+    isClarificationResolutionStatus(value.resolution_status) &&
+    Array.isArray(value.evidence_items) &&
+    value.evidence_items.every(
+      (entry) => isEvidenceItem(entry) && entry.verification_status === "VERIFIED"
+    ) &&
+    isNonBlankString(value.explanation)
+  );
+}
+
+export function isRequirementChangeRecord(value: unknown): value is RequirementChangeRecord {
+  if (!isRecord(value)) return false;
+  return (
+    isNonBlankString(value.requirement_id) &&
+    isNonBlankString(value.title) &&
+    isRequirementChangeStatus(value.change_status) &&
+    (value.previous_status === null ||
+      (typeof value.previous_status === "string" &&
+        VALID_REQUIREMENT_STATUSES.has(value.previous_status as RequirementStatus))) &&
+    (value.current_status === null ||
+      (typeof value.current_status === "string" &&
+        VALID_REQUIREMENT_STATUSES.has(value.current_status as RequirementStatus))) &&
+    isNonBlankString(value.summary)
+  );
+}
+
+export function isClarificationSummary(value: unknown): value is ClarificationSummary {
+  if (!isRecord(value)) return false;
+  return (
+    typeof value.answered_count === "number" &&
+    Number.isInteger(value.answered_count) &&
+    value.answered_count >= 0 &&
+    typeof value.partially_answered_count === "number" &&
+    Number.isInteger(value.partially_answered_count) &&
+    value.partially_answered_count >= 0 &&
+    typeof value.unanswered_count === "number" &&
+    Number.isInteger(value.unanswered_count) &&
+    value.unanswered_count >= 0 &&
+    typeof value.superseded_count === "number" &&
+    Number.isInteger(value.superseded_count) &&
+    value.superseded_count >= 0 &&
+    isStringArray(value.new_requirements) &&
+    isStringArray(value.changed_requirements) &&
+    isStringArray(value.superseded_requirements) &&
+    Array.isArray(value.question_resolutions) &&
+    value.question_resolutions.every(isQuestionResolutionRecord) &&
+    Array.isArray(value.requirement_changes) &&
+    value.requirement_changes.every(isRequirementChangeRecord) &&
+    isNonBlankString(value.concise_summary)
+  );
+}
+
+export function isCustomChecklistItem(value: unknown): value is CustomChecklistItem {
+  if (!isRecord(value)) return false;
+  return (
+    isNonBlankString(value.id) &&
+    isNonBlankString(value.title) &&
+    typeof value.description === "string" &&
+    typeof value.completed === "boolean" &&
+    isNonBlankString(value.created_at)
+  );
+}
+
 function isRequirementItem(value: unknown): value is RequirementItem {
   if (!isRecord(value)) return false;
   const baseValid =
@@ -322,7 +463,10 @@ function isRequirementItem(value: unknown): value is RequirementItem {
       typeof value.impact_reason === "string") &&
     (value.risk_if_unresolved === undefined ||
       value.risk_if_unresolved === null ||
-      typeof value.risk_if_unresolved === "string");
+      typeof value.risk_if_unresolved === "string") &&
+    (value.change_status === undefined ||
+      value.change_status === null ||
+      isRequirementChangeStatus(value.change_status));
 
   if (!baseValid) return false;
   if (
@@ -401,7 +545,13 @@ export function isAnalysisResponse(value: unknown): value is AnalysisResponse {
       (!Array.isArray(value.prioritized_decisions) ||
         !value.prioritized_decisions.every(isPrioritizedDecision))) ||
     !isProjectBrief(value.project_brief) ||
-    !isStringArray(value.warnings)
+    !isStringArray(value.warnings) ||
+    (value.latest_clarification_response !== undefined &&
+      value.latest_clarification_response !== null &&
+      typeof value.latest_clarification_response !== "string") ||
+    (value.clarification_summary !== undefined &&
+      value.clarification_summary !== null &&
+      !isClarificationSummary(value.clarification_summary))
   ) {
     return false;
   }
@@ -435,6 +585,9 @@ function isErrorResponse(value: unknown): value is ErrorResponse {
 }
 
 function mapStatusFallbackMessage(status: number): string {
+  if (status === 404) {
+    return "The selected requirement could not be found in the active snapshot.";
+  }
   if (status === 413) {
     return "The request payload is too large for the analysis server.";
   }
@@ -453,18 +606,11 @@ function mapStatusFallbackMessage(status: number): string {
   return "The analysis server returned an unexpected error.";
 }
 
-export async function analyzeClientRequest(
-  clientRequest: string,
+async function postAnalysisEndpoint<TBody>(
+  path: string,
+  payload: TBody,
   signal?: AbortSignal
 ): Promise<AnalysisResponse> {
-  const validationError = validateClientRequest(clientRequest);
-  if (validationError) {
-    throw new ApiClientError(validationError, {
-      status: 422,
-      errorCode: "client_validation_error",
-    });
-  }
-
   const controller = new AbortController();
   const onExternalAbort = () => controller.abort();
   if (signal) {
@@ -477,12 +623,8 @@ export async function analyzeClientRequest(
 
   const timeoutId = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
 
-  const payload: AnalysisRequest = {
-    client_request: clientRequest,
-  };
-
   try {
-    const response = await fetch(`${getApiBaseUrl()}/api/analyze`, {
+    const response = await fetch(`${getApiBaseUrl()}${path}`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -550,4 +692,75 @@ export async function analyzeClientRequest(
     clearTimeout(timeoutId);
     signal?.removeEventListener("abort", onExternalAbort);
   }
+}
+
+export async function analyzeClientRequest(
+  clientRequest: string,
+  signal?: AbortSignal
+): Promise<AnalysisResponse> {
+  const validationError = validateClientRequest(clientRequest);
+  if (validationError) {
+    throw new ApiClientError(validationError, {
+      status: 422,
+      errorCode: "client_validation_error",
+    });
+  }
+
+  const payload: AnalysisRequest = {
+    client_request: clientRequest,
+  };
+  return postAnalysisEndpoint("/api/analyze", payload, signal);
+}
+
+export async function clarifyClientProject(
+  payload: ClarifyRequest,
+  signal?: AbortSignal
+): Promise<AnalysisResponse> {
+  const baselineError = validateClientRequest(payload.original_request);
+  if (baselineError) {
+    throw new ApiClientError(baselineError, {
+      status: 422,
+      errorCode: "client_validation_error",
+    });
+  }
+  const clarError = validateClarificationResponse(payload.latest_clarification_response);
+  if (clarError) {
+    throw new ApiClientError(clarError, {
+      status: 422,
+      errorCode: "client_validation_error",
+    });
+  }
+  return postAnalysisEndpoint("/api/clarify", payload, signal);
+}
+
+export async function reclassifyRequirement(
+  payload: ReclassifyApiRequest,
+  signal?: AbortSignal
+): Promise<AnalysisResponse> {
+  const baselineError = validateClientRequest(payload.original_request);
+  if (baselineError) {
+    throw new ApiClientError(baselineError, {
+      status: 422,
+      errorCode: "client_validation_error",
+    });
+  }
+  if (!payload.requirement_id || !payload.requirement_id.trim()) {
+    throw new ApiClientError("Requirement ID is required for reclassification.", {
+      status: 422,
+      errorCode: "client_validation_error",
+    });
+  }
+  if (
+    payload.latest_clarification_response !== undefined &&
+    payload.latest_clarification_response !== null
+  ) {
+    const clarError = validateClarificationResponse(payload.latest_clarification_response);
+    if (clarError) {
+      throw new ApiClientError(clarError, {
+        status: 422,
+        errorCode: "client_validation_error",
+      });
+    }
+  }
+  return postAnalysisEndpoint("/api/reclassify", payload, signal);
 }
