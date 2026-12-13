@@ -333,3 +333,24 @@ test("IndexedDbProjectDriver commits across ['projects', 'meta'] atomically and 
   assert.equal(finalStores.projects.has(p1.project_id), false);
   assert.equal(finalStores.meta.get("active_project_id"), p2.project_id);
 });
+
+test("commitAnalysisSnapshot preserves user-edited briefDraft when provided and refreshes unedited draft otherwise", async () => {
+  const repo = createProjectRepository({ driver: new MemoryProjectStorageDriver() });
+  const proj = await repo.createProject("FactoryFlow", "Build an internal plant portal.");
+  await repo.commitAnalysisSnapshot(proj.project_id, makeAnalysis(proj.original_request, { markdown: "# Generated v1" }));
+
+  // 1) User has custom edited draft -> explicit briefDraft preserves edits across clarification
+  const withCustom = await repo.commitAnalysisSnapshot(
+    proj.project_id,
+    makeAnalysis(proj.original_request, { markdown: "# Generated v2", latestClarification: "Use office PCs." }),
+    { briefDraft: "# My Custom Edited Brief" }
+  );
+  assert.equal(withCustom.current_project_snapshot?.brief_draft, "# My Custom Edited Brief");
+
+  // 2) No custom briefDraft passed -> auto-updates brief_draft to latest generated Markdown
+  const refreshed = await repo.commitAnalysisSnapshot(
+    proj.project_id,
+    makeAnalysis(proj.original_request, { markdown: "# Generated v3", latestClarification: "Add audit log." })
+  );
+  assert.equal(refreshed.current_project_snapshot?.brief_draft, "# Generated v3");
+});

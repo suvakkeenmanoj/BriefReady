@@ -373,6 +373,8 @@ def test_sparse_metadata_conflict_deduplication_conditional_overlap_and_out_of_s
 
     out_reqs = {r.id: r for r in outcome.requirements}
     assert out_reqs["req-ga"].impact_level == ImpactLevel.LOW
+    assert out_reqs["req-ga"].is_future_phase is True
+    assert "req-ga" not in {d.related_requirement_id for d in outcome.prioritized_decisions}
     assert out_reqs["req-a"].impact_level is None
     assert out_reqs["req-b"].impact_level is None
 
@@ -448,3 +450,68 @@ def test_prioritizer_retains_developer_decisions_and_client_conflicts_with_owner
     assert by_id["prio-req-db-arch"].decision_owner == DecisionOwner.DEVELOPER
     assert by_id["prio-req-db-arch"].linked_question_id is None
     assert by_id["prio-req-db-arch"].score >= 0
+
+
+def test_performance_risk_explanations_are_domain_aware_without_visual_styling_leak() -> None:
+    """Unclear performance requirements get domain-grounded operational risks across domains, never visual styling boilerplate."""
+    scenarios = [
+        (
+            "manufacturing",
+            "Build an internal manufacturing shop-floor operations dashboard for plant operators and supervisors to monitor work orders.",
+            "production delays",
+            {"visual", "aesthetic", "styling", "e-commerce", "storefront"},
+        ),
+        (
+            "healthcare",
+            "Build a clinic patient scheduling and intake workflow portal for clinicians and receptionists.",
+            "delayed patient workflows",
+            {"visual", "aesthetic", "styling", "e-commerce", "storefront"},
+        ),
+        (
+            "ecommerce",
+            "Build an online store selling handmade ceramic mugs with customer checkout and UPI payments.",
+            "slower shopping",
+            {"visual", "aesthetic", "styling", "production delays"},
+        ),
+        (
+            "education",
+            "Build a university learning portal for students to submit assignments and instructors to grade courses.",
+            "disrupted learning",
+            {"visual", "aesthetic", "styling", "e-commerce", "storefront"},
+        ),
+        (
+            "general_low_conf",
+            "Build a web tool where team members upload quarterly status notes.",
+            "sluggish workflows",
+            {"visual", "aesthetic", "styling", "e-commerce", "storefront", "manufacturing"},
+        ),
+    ]
+
+    for label, prompt, expected_risk_sub, forbidden_terms in scenarios:
+        perf_req = _unclear(
+            "req-perf",
+            "System Performance and Responsiveness",
+            "Clarify speed, latency, and load targets under normal and peak usage.",
+            "work orders" if "work orders" in prompt else prompt[:25],
+        )
+        q_perf = _question(
+            "q-perf",
+            "req-perf",
+            RequirementStatus.UNCLEAR,
+            "What response-time target is required under peak usage?",
+        )
+        # Deliberately pass category='design_ux' to ensure line 311 bug cannot force visual styling boilerplate.
+        profile = build_project_context_profile(prompt, [perf_req], {"req-perf": "design_ux"})
+        out = prioritize_decisions(
+            prompt,
+            [perf_req],
+            [q_perf],
+            [],
+            context_profile=profile,
+            category_by_id={"req-perf": "design_ux"},
+        )
+        decision = out.prioritized_decisions[0]
+        combined_text = f"{decision.reason} {decision.risk_if_unresolved}".casefold()
+        assert expected_risk_sub in decision.risk_if_unresolved.casefold(), (label, combined_text)
+        for bad in forbidden_terms:
+            assert bad not in combined_text, (label, bad, combined_text)

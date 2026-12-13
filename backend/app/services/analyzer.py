@@ -100,6 +100,7 @@ async def analyze_client_request(
     brief = build_project_brief(
         prioritization.requirements,
         category_by_id=verification.category_by_id,
+        clarification_questions=prioritization.clarification_questions,
     )
 
     elapsed_ms = max(0, round((time.perf_counter() - started_at) * 1000))

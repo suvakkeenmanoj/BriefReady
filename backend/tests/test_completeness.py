@@ -3542,3 +3542,277 @@ def test_decision_ownership_classification_separates_developer_from_client_and_r
         assert "authentication protocol" not in lowered
         assert "authorization mechanism" not in lowered
         assert "environment configuration" not in lowered
+
+
+def test_madeline_chocolates_explicit_integration_answers_and_future_shipping_deferral() -> None:
+    """Madeline Chocolates regression: confirmed launch email + excluded SMS/accounting + deferred shipping settle integrations."""
+    orig = "Build an online store for Madeline Chocolates to sell artisan chocolates online."
+    clar = (
+        "Order confirmation emails are required at launch. "
+        "SMS notifications are not required. "
+        "Accounting software integration is not required. "
+        "Shipping-provider integration is deferred to a future phase."
+    )
+    verified = [
+        RequirementItem(
+            id="req-email",
+            title="Order confirmation emails",
+            description="Send order confirmation emails at launch.",
+            status=RequirementStatus.CONFIRMED,
+            evidence_quote="Order confirmation emails are required at launch.",
+            evidence_status=EvidenceStatus.VERIFIED,
+        ),
+        RequirementItem(
+            id="req-ship-future",
+            title="Shipping-provider integration",
+            description="Shipping-provider integration deferred to a future phase.",
+            status=RequirementStatus.UNCLEAR,
+            evidence_quote="Shipping-provider integration is deferred to a future phase.",
+            evidence_status=EvidenceStatus.VERIFIED,
+            evidence_note="Future-phase consideration explicitly excluded from the current project scope.",
+        ),
+    ]
+
+    outcome = evaluate_completeness(
+        orig,
+        verified,
+        category_by_id={
+            "req-email": "integrations",
+            "req-ship-future": "integrations",
+        },
+        additional_source_text=clar,
+    )
+    req_ids = {r.id for r in outcome.requirements}
+    assert "req-gap-integrations" not in req_ids
+
+    by_dim = {a.dimension_id: a for a in outcome.dimension_assessments}
+    assert by_dim["integrations"].status == "CONFIRMED"
+
+
+def test_manufacturing_and_internal_ops_avoid_ecommerce_labels_and_branding_noise() -> None:
+    """Manufacturing/internal ops requests do not get mislabeled ecommerce or asked for consumer logos/brand colors."""
+    # 1) Manufacturing request with finished goods / shipping schedule + specified operator devices
+    mfg_with_devices = (
+        "Build a shop-floor manufacturing operations portal for plant operators and line supervisors "
+        "to track production work orders, equipment downtime, quality inspections, finished products, "
+        "and outbound shipment schedules on shop-floor tablets and desktop terminals."
+    )
+    req_mfg = RequirementItem(
+        id="req-mfg-1",
+        title="Shop-floor work orders and shipment tracking",
+        description="Operators and supervisors track production work orders, inspections, and outbound shipment schedules.",
+        status=RequirementStatus.CONFIRMED,
+        evidence_quote="track production work orders, equipment downtime, quality inspections, finished products, and outbound shipment schedules",
+        evidence_status=EvidenceStatus.VERIFIED,
+    )
+    out_with_devices = evaluate_completeness(
+        mfg_with_devices,
+        [req_mfg],
+        category_by_id={"req-mfg-1": "functional_scope"},
+    )
+    assert out_with_devices.context_profile is not None
+    assert out_with_devices.context_profile.domain == "internal_tool"
+    assert out_with_devices.context_profile.industry_sector == "manufacturing"
+    assert out_with_devices.context_profile.domain_confidence == "HIGH"
+    assert out_with_devices.context_profile.operating_environment_specified is True
+
+    gap_ids_1 = {item.id for item in out_with_devices.requirements}
+    assert "req-gap-delivery_fulfillment" not in gap_ids_1
+    assert "req-gap-payments" not in gap_ids_1
+    # Target devices already confirmed for an internal manufacturing tool -> NO marketing branding gap
+    assert "req-gap-design_ux" not in gap_ids_1
+    for reason in out_with_devices.dimension_reasons.values():
+        lowered = reason.casefold()
+        assert "e-commerce" not in lowered
+        assert "storefront" not in lowered
+        assert "manufacturing operations system" in lowered
+
+    # 2) Manufacturing request WITHOUT target devices asks operating-environment devices, NOT logos/brand colors
+    mfg_without_devices = (
+        "Build an internal factory operations system for plant operators and supervisors "
+        "to manage assembly line work orders and shift handovers."
+    )
+    out_no_devices = evaluate_completeness(mfg_without_devices, [])
+    ux_gap = next(item for item in out_no_devices.requirements if item.id == "req-gap-design_ux")
+    assert ux_gap.title == "Target devices and operating environment"
+    ux_question, _ = out_no_devices.suggested_questions["req-gap-design_ux"]
+    assert "logo" not in ux_question.casefold()
+    assert "brand colors" not in ux_question.casefold()
+    assert (
+        "office desktop computers" in ux_question.casefold()
+        or "factory-floor terminals" in ux_question.casefold()
+        or "devices" in ux_question.casefold()
+    )
+
+    # 3) Low-confidence neutral request falls back to neutral 'software project' wording
+    neutral_req = "Build a team KPI review portal where quarterly notes are organized by department."
+    out_neutral = evaluate_completeness(neutral_req, [])
+    assert out_neutral.context_profile is not None
+    assert out_neutral.context_profile.domain == "general"
+    assert out_neutral.context_profile.domain_confidence == "LOW"
+    for reason in out_neutral.dimension_reasons.values():
+        assert "e-commerce" not in reason.casefold()
+        assert "software project" in reason.casefold()
+
+
+def test_context_aware_security_clarification_by_domain_and_answered_rules() -> None:
+    """Issue 2: Security clarification adapts to domain/app context, never pushing GDPR/DPDP/technical items onto internal ops."""
+    from app.schemas import DecisionOwner
+
+    # 1) Manufacturing internal portal -> company security policies & shared terminals, no GDPR/DPDP/verification codes
+    mfg_request = (
+        "Build FactoryFlow, an internal factory operations portal for machine operators and "
+        "line supervisors to track work orders, downtime logs, and shift handovers."
+    )
+    out_mfg = evaluate_completeness(mfg_request, [])
+    sec_q_mfg, sec_reason_mfg = out_mfg.suggested_questions["req-gap-security_privacy"]
+    lowered_mfg = sec_q_mfg.casefold()
+    assert "gdpr" not in lowered_mfg
+    assert "dpdp" not in lowered_mfg
+    assert "verification code" not in lowered_mfg
+    assert "company security policies" in lowered_mfg
+    assert "factory-floor" in lowered_mfg or "shared-terminal" in lowered_mfg or "employee" in lowered_mfg
+    assert "company security rules" in sec_reason_mfg.casefold()
+    assert "operational data" in sec_reason_mfg.casefold()
+    assert "without unnecessary external compliance" in sec_reason_mfg.casefold()
+
+    # 2) Healthcare portal -> patient privacy / clinical access
+    hc_request = (
+        "Build a clinic patient intake and doctor appointment scheduling portal for "
+        "nurses, physicians, and reception staff."
+    )
+    out_hc = evaluate_completeness(hc_request, [])
+    sec_q_hc, _ = out_hc.suggested_questions["req-gap-security_privacy"]
+    assert "patient" in sec_q_hc.casefold()
+    assert "hipaa" in sec_q_hc.casefold() or "clinic" in sec_q_hc.casefold()
+    assert "dpdp" not in sec_q_hc.casefold()
+
+    # 3) Education portal -> student records / institutional policies
+    edu_request = (
+        "Build a university student coursework portal where professors grade assignments "
+        "and students review feedback."
+    )
+    out_edu = evaluate_completeness(edu_request, [])
+    sec_q_edu, _ = out_edu.suggested_questions["req-gap-security_privacy"]
+    assert "student" in sec_q_edu.casefold()
+    assert "ferpa" in sec_q_edu.casefold() or "institutional" in sec_q_edu.casefold()
+
+    # 4) E-commerce store -> customer personal data / payment privacy
+    shop_request = (
+        "Build an online store for customers to browse handmade ceramics, manage shopping carts, "
+        "and pay at checkout with card or UPI."
+    )
+    out_shop = evaluate_completeness(shop_request, [])
+    sec_q_shop, _ = out_shop.suggested_questions["req-gap-security_privacy"]
+    assert "customer" in sec_q_shop.casefold() or "payment" in sec_q_shop.casefold()
+
+    # 5) Already-answered security policies -> no duplicate security_privacy gap
+    answered_mfg = (
+        f"{mfg_request} Access follows company IT security policy with employee SSO only."
+    )
+    req_sec_confirmed = RequirementItem(
+        id="req-sec-ok",
+        title="Company IT Security Policy and SSO",
+        description="Access follows company IT security policy with employee SSO.",
+        status=RequirementStatus.CONFIRMED,
+        evidence_quote="Access follows company IT security policy with employee SSO only.",
+        evidence_status=EvidenceStatus.VERIFIED,
+    )
+    out_answered = evaluate_completeness(
+        answered_mfg,
+        [req_sec_confirmed],
+        category_by_id={"req-sec-ok": "security_privacy"},
+    )
+    assert "req-gap-security_privacy" not in {item.id for item in out_answered.requirements}
+
+    # 6) Technical security implementation items stay DEVELOPER-owned
+    from app.schemas import DecisionOwner
+    from app.services.completeness import classify_decision_owner
+
+    tech_sec_req = RequirementItem(
+        id="req-sec-tech",
+        title="Encryption algorithm, CSP/CORS middleware, and OAuth token rotation",
+        description="Define password hashing, encryption algorithm, CSP/CORS headers, and rate-limiting middleware.",
+        status=RequirementStatus.MISSING,
+    )
+    assert (
+        classify_decision_owner(
+            tech_sec_req,
+            category_by_id={"req-sec-tech": "security_privacy"},
+        )
+        == DecisionOwner.DEVELOPER
+    )
+
+
+def test_context_aware_operating_environment_with_usability_and_domain_context() -> None:
+    """Issue 3: Operational apps detect missing physical operating environment even alongside combined usability items."""
+    # 1) Manufacturing portal with combined "System performance and usability" item still detects missing devices
+    mfg_req_text = (
+        "Build an internal factory operations portal for plant supervisors and machine operators "
+        "to track production work orders and downtime. System performance and usability are important."
+    )
+    perf_usability = RequirementItem(
+        id="req-perf-ux",
+        title="System performance and usability",
+        description="System should perform fast and be usable.",
+        status=RequirementStatus.UNCLEAR,
+        evidence_quote="System performance and usability are important.",
+        evidence_status=EvidenceStatus.VERIFIED,
+    )
+    out_mfg = evaluate_completeness(
+        mfg_req_text,
+        [perf_usability],
+        category_by_id={"req-perf-ux": "design_ux"},
+    )
+    mfg_ids = {item.id for item in out_mfg.requirements}
+    assert "req-gap-design_ux" in mfg_ids
+    mfg_ux_q, _ = out_mfg.suggested_questions["req-gap-design_ux"]
+    assert "office desktop computers" in mfg_ux_q.casefold()
+    assert "factory-floor terminals" in mfg_ux_q.casefold()
+    assert "logo" not in mfg_ux_q.casefold()
+    assert "brand colors" not in mfg_ux_q.casefold()
+
+    # 2) Healthcare clinic portal without devices -> consultation rooms / reception desks / tablets
+    hc_text = "Build a hospital clinic portal for nurses and doctors to review patient vitals and room assignments."
+    out_hc = evaluate_completeness(hc_text, [perf_usability], category_by_id={"req-perf-ux": "design_ux"})
+    hc_ux_q, _ = out_hc.suggested_questions["req-gap-design_ux"]
+    assert "consultation rooms" in hc_ux_q.casefold() or "reception desks" in hc_ux_q.casefold()
+
+    # 3) Logistics warehouse app without devices -> warehouse terminals / handheld devices
+    log_text = "Build a warehouse freight dispatch portal for inventory supervisors and dock coordinators."
+    out_log = evaluate_completeness(log_text, [perf_usability], category_by_id={"req-perf-ux": "design_ux"})
+    log_ux_q, _ = out_log.suggested_questions["req-gap-design_ux"]
+    assert "warehouse terminals" in log_ux_q.casefold() or "handheld devices" in log_ux_q.casefold()
+
+    # 4) Manufacturing app WITH explicit office desktop computers & factory-floor terminals -> NO duplicate question
+    mfg_answered = (
+        f"{mfg_req_text} Staff access it from office desktop computers and shared factory-floor terminals."
+    )
+    dev_confirmed = RequirementItem(
+        id="req-devices",
+        title="Target access devices",
+        description="Office desktop computers and shared factory-floor terminals.",
+        status=RequirementStatus.CONFIRMED,
+        evidence_quote="office desktop computers and shared factory-floor terminals",
+        evidence_status=EvidenceStatus.VERIFIED,
+    )
+    out_mfg_done = evaluate_completeness(
+        mfg_answered,
+        [perf_usability, dev_confirmed],
+        category_by_id={"req-perf-ux": "design_ux", "req-devices": "design_ux"},
+    )
+    assert out_mfg_done.context_profile is not None
+    assert out_mfg_done.context_profile.operating_environment_specified is True
+    assert "req-gap-design_ux" not in {item.id for item in out_mfg_done.requirements}
+
+    # 5) Consumer e-commerce & developer CLI do NOT receive internal factory-terminal operating-env prompt
+    cli_text = "Build a Python command-line utility that converts local CSV sales reports into JSON files."
+    out_cli = evaluate_completeness(cli_text, [])
+    assert "req-gap-design_ux" not in {item.id for item in out_cli.requirements}
+
+    store_text = "Build an online chocolate store where shoppers browse truffle boxes and buy gifts."
+    out_store = evaluate_completeness(store_text, [])
+    if "req-gap-design_ux" in out_store.suggested_questions:
+        store_ux_q, _ = out_store.suggested_questions["req-gap-design_ux"]
+        assert "factory-floor terminals" not in store_ux_q.casefold()
+        assert "warehouse terminals" not in store_ux_q.casefold()

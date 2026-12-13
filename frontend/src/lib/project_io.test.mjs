@@ -242,7 +242,11 @@ test("JSON export/import preserves Wave 3 ownership and subfacet fields while ac
     subfacet_key: "design_simplicity",
     decision_owner: "CLIENT",
     impact_level: "LOW",
+    is_future_phase: true,
   });
+  wave3Record.current_project_snapshot.analysis.project_brief.future_phase_scope = [
+    "Simple design — [Deferred to future phase]: Deferred item.",
+  ];
   wave3Record.current_project_snapshot.analysis.prioritized_decisions = [
     {
       decision_id: "dec-1",
@@ -278,8 +282,37 @@ test("JSON export/import preserves Wave 3 ownership and subfacet fields while ac
   assert.equal(importedSubfacet?.parent_requirement_id, "req-1");
   assert.equal(importedSubfacet?.subfacet_key, "design_simplicity");
   assert.equal(importedSubfacet?.decision_owner, "CLIENT");
+  assert.equal(importedSubfacet?.is_future_phase, true);
+  assert.deepEqual(
+    reimported.current_project_snapshot?.analysis.project_brief.future_phase_scope,
+    ["Simple design — [Deferred to future phase]: Deferred item."]
+  );
   assert.equal(
     reimported.current_project_snapshot?.analysis.prioritized_decisions?.[0]?.decision_owner,
     "CLIENT"
+  );
+
+  // Preserve canonical optional brief sections across JSON export/import
+  wave3Record.current_project_snapshot.analysis.project_brief.superseded_scope = [
+    "Cash on Delivery: Removed per client clarification.",
+  ];
+  wave3Record.current_project_snapshot.analysis.project_brief.developer_notes = [
+    "[LOW] Session storage: Internal engineering choice.",
+  ];
+  wave3Record.current_project_snapshot.analysis.project_brief.client_clarification_questions = [
+    "[HIGH — Target launch window] When does the bakery plan to launch?",
+  ];
+  const reimportedCanonical = parseAndValidateProjectImport(serializeProjectJson(wave3Record));
+  assert.deepEqual(
+    reimportedCanonical.current_project_snapshot?.analysis.project_brief.superseded_scope,
+    ["Cash on Delivery: Removed per client clarification."]
+  );
+  assert.deepEqual(
+    reimportedCanonical.current_project_snapshot?.analysis.project_brief.developer_notes,
+    ["[LOW] Session storage: Internal engineering choice."]
+  );
+  assert.deepEqual(
+    reimportedCanonical.current_project_snapshot?.analysis.project_brief.client_clarification_questions,
+    ["[HIGH — Target launch window] When does the bakery plan to launch?"]
   );
 });

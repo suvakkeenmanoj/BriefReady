@@ -483,7 +483,8 @@ function isRequirementItem(value: unknown): value is RequirementItem {
     (value.parent_requirement_id === undefined ||
       isNullableNonBlankString(value.parent_requirement_id)) &&
     (value.subfacet_key === undefined ||
-      isNullableNonBlankString(value.subfacet_key));
+      isNullableNonBlankString(value.subfacet_key)) &&
+    (value.is_future_phase === undefined || typeof value.is_future_phase === "boolean");
 
   if (!baseValid) return false;
   if (
@@ -542,6 +543,11 @@ function isProjectBrief(value: unknown): value is ProjectBrief {
     typeof value.summary === "string" &&
     isStringArray(value.confirmed_scope) &&
     isStringArray(value.unresolved_decisions) &&
+    (value.future_phase_scope === undefined || isStringArray(value.future_phase_scope)) &&
+    (value.superseded_scope === undefined || isStringArray(value.superseded_scope)) &&
+    (value.developer_notes === undefined || isStringArray(value.developer_notes)) &&
+    (value.client_clarification_questions === undefined ||
+      isStringArray(value.client_clarification_questions)) &&
     Array.isArray(value.deliverables) &&
     value.deliverables.every(isDeliverableItem) &&
     typeof value.rendered_markdown === "string"

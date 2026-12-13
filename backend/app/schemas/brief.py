@@ -247,6 +247,7 @@ class RequirementItem(BaseModel):
     decision_owner: DecisionOwner | None = None
     parent_requirement_id: str | None = None
     subfacet_key: str | None = None
+    is_future_phase: bool = False
 
     @field_validator("id", "title", "description")
     @classmethod
@@ -506,7 +507,11 @@ class ProjectBrief(BaseModel):
 
     summary: str
     confirmed_scope: list[str] = Field(default_factory=list)
+    superseded_scope: list[str] = Field(default_factory=list)
     unresolved_decisions: list[str] = Field(default_factory=list)
+    future_phase_scope: list[str] = Field(default_factory=list)
+    client_clarification_questions: list[str] = Field(default_factory=list)
+    developer_notes: list[str] = Field(default_factory=list)
     deliverables: list[DeliverableItem] = Field(default_factory=list)
     rendered_markdown: str
 

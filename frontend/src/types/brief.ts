@@ -106,6 +106,7 @@ export interface RequirementItem {
   decision_owner?: DecisionOwner | null;
   parent_requirement_id?: string | null;
   subfacet_key?: string | null;
+  is_future_phase?: boolean;
 }
 
 export interface ClarificationQuestion {
@@ -133,6 +134,10 @@ export interface ProjectBrief {
   summary: string;
   confirmed_scope: string[];
   unresolved_decisions: string[];
+  future_phase_scope?: string[];
+  superseded_scope?: string[];
+  developer_notes?: string[];
+  client_clarification_questions?: string[];
   deliverables: DeliverableItem[];
   rendered_markdown: string;
 }

@@ -79,6 +79,34 @@ test("BriefReadyWorkspace aligns top nav clarification count with client-only fi
 
   assert.match(workspaceSource, /const clientClarificationQuestions = useMemo\(/);
   assert.match(workspaceSource, /requirementMap\.get\(question\.target_item_id\)\?\.decision_owner !== "DEVELOPER"/);
+  assert.match(workspaceSource, /is_future_phase !== true/);
   assert.match(workspaceSource, /Clarification questions \(\{clientClarificationQuestions\.length\}\)/);
   assert.match(workspaceSource, /questions=\{clientClarificationQuestions\}/);
+  assert.match(workspaceSource, /deferred=\{groupedRequirements\.deferred\}/);
+
+  const boardSource = readComponent("RequirementsBoard.tsx");
+  const cardSource = readComponent("RequirementCard.tsx");
+  const questionsSource = readComponent("ClarificationQuestionsPanel.tsx");
+  assert.match(boardSource, /Future-phase scope notes/);
+  assert.match(cardSource, /"Future phase"/);
+  assert.match(questionsSource, /is_future_phase !== true/);
+});
+
+test("EditableBriefPanel and BriefReadyWorkspace enforce canonical ProjectBrief consistency and custom draft preservation", () => {
+  const briefPanelSource = readComponent("EditableBriefPanel.tsx");
+  const workspaceSource = readComponent("BriefReadyWorkspace.tsx");
+
+  assert.match(briefPanelSource, /Future-phase scope notes/);
+  assert.match(briefPanelSource, /Superseded or removed from scope/);
+  assert.match(briefPanelSource, /Client clarification questions/);
+  assert.match(briefPanelSource, /Developer implementation notes/);
+  assert.match(briefPanelSource, /Deliverables checklist/);
+  assert.match(briefPanelSource, /Custom draft \(edits preserved\)/);
+  assert.match(briefPanelSource, /Restore generated brief/);
+
+  assert.match(workspaceSource, /isBriefEdited\(briefDraft,\s*analysis\.project_brief\.rendered_markdown\)/);
+  assert.match(workspaceSource, /briefDraft:\s*hasCustomDraft \? briefDraft : undefined/);
+  assert.match(workspaceSource, /analysisRequirements=\{analysis\.requirements\}/);
+  assert.match(workspaceSource, /analysisQuestions=\{analysis\.clarification_questions\}/);
+  assert.match(workspaceSource, /deliverables=\{deliverables\}/);
 });

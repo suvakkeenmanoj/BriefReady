@@ -53,6 +53,7 @@ from app.services.conflict_analyzer import (
     analyze_conflicts,
 )
 from app.services.evidence_verifier import (
+    _is_scope_exclusion_applicable_to_item,
     verify_candidate_evidence_across_sources,
     verify_quote_in_sources,
     verify_reclassification,
@@ -179,6 +180,26 @@ def _merge_evidence_items(
         seen_spans.add(span_key)
         merged.append(ev)
     return merged
+
+
+def _apply_scope_exclusion_if_applicable(item: RequirementItem) -> RequirementItem:
+    """Keep explicitly deferred future-phase items out of confirmed Phase 1 commitments."""
+    if (
+        item.status in {RequirementStatus.CONFIRMED, RequirementStatus.UNCLEAR}
+        and item.change_status not in {RequirementChangeStatus.SUPERSEDED, RequirementChangeStatus.CONFLICTED}
+        and _is_scope_exclusion_applicable_to_item(item)
+    ):
+        return item.model_copy(
+            update={
+                "status": RequirementStatus.UNCLEAR,
+                "evidence_note": "Future-phase consideration explicitly excluded from the current project scope.",
+                "is_future_phase": True,
+            }
+        )
+    if item.status == RequirementStatus.CONFIRMED or item.change_status == RequirementChangeStatus.SUPERSEDED:
+        if item.is_future_phase:
+            return item.model_copy(update={"is_future_phase": False})
+    return item
 
 
 def _find_matching_baseline_id(
@@ -647,7 +668,7 @@ def _resolve_prior_questions(
     sources: Mapping[str, str],
     category_by_id: Mapping[str, str],
     cod_superseded_ids: set[str],
-) -> tuple[list[QuestionResolutionRecord], list[ClarificationQuestion]]:
+) -> tuple[list[QuestionResolutionRecord], list[ClarificationQuestion], set[str]]:
     """Classify each prior question into ANSWERED, PARTIALLY_ANSWERED, UNANSWERED, or SUPERSEDED."""
     final_req_by_id = {item.id: item for item in final_requirements}
     final_q_by_target = {q.target_item_id: q for q in final_questions}
@@ -666,6 +687,7 @@ def _resolve_prior_questions(
 
     resolutions: list[QuestionResolutionRecord] = []
     superseded_target_ids: set[str] = set(cod_superseded_ids)
+    superseded_non_confirmed_req_ids: set[str] = set(cod_superseded_ids)
 
     for prev_q in previous_questions:
         upd = update_by_q_id.get(prev_q.id) or update_by_target_id.get(prev_q.target_item_id)
@@ -760,6 +782,15 @@ def _resolve_prior_questions(
             and getattr(dim_assessment, "status", None) in {"CONFIRMED", "NOT_APPLICABLE"}
         )
 
+        target_deferred_out_of_scope = (
+            current_target is not None
+            and current_target.change_status != RequirementChangeStatus.CONFLICTED
+            and (
+                current_target.is_future_phase
+                or _is_scope_exclusion_applicable_to_item(current_target)
+            )
+        )
+
         target_now_confirmed = (
             current_target is not None
             and current_target.status == RequirementStatus.CONFIRMED
@@ -777,6 +808,8 @@ def _resolve_prior_questions(
         if is_target_superseded:
             status_out = ClarificationResolutionStatus.SUPERSEDED
             superseded_target_ids.add(prev_q.target_item_id)
+            if current_target is not None:
+                superseded_non_confirmed_req_ids.add(prev_q.target_item_id)
             if not all_supporting_evs:
                 for c in final_conflicts:
                     if c.resolution_status == ConflictResolutionStatus.RESOLVED:
@@ -790,6 +823,13 @@ def _resolve_prior_questions(
             explanation = (
                 upd_explanation
                 or "The prior requirement or decision was explicitly superseded in the latest clarification."
+            )
+        elif target_deferred_out_of_scope:
+            status_out = ClarificationResolutionStatus.ANSWERED
+            superseded_target_ids.add(prev_q.target_item_id)
+            explanation = (
+                upd_explanation
+                or "Explicitly deferred to a future phase and moved to scope notes."
             )
         elif is_target_changed_cod_conditional or (
             proposed_res == ClarificationResolutionStatus.PARTIALLY_ANSWERED and bool(all_supporting_evs)
@@ -836,10 +876,35 @@ def _resolve_prior_questions(
         elif (
             proposed_res == ClarificationResolutionStatus.ANSWERED
             and bool(all_supporting_evs)
-            and current_target is None
-            and (prev_target is None or prev_target.id not in final_q_by_target)
+            and (
+                current_target is None
+                or (
+                    current_target.change_status != RequirementChangeStatus.CONFLICTED
+                    and any(
+                        req.status == RequirementStatus.CONFIRMED
+                        and req.change_status != RequirementChangeStatus.SUPERSEDED
+                        and req.change_status != RequirementChangeStatus.CONFLICTED
+                        and infer_requirement_dimension(req, category_by_id)
+                        == infer_requirement_dimension(current_target, category_by_id)
+                        and (
+                            current_target.subfacet_key is None
+                            or req.subfacet_key == current_target.subfacet_key
+                        )
+                        and any(
+                            ev.source_id == EvidenceSourceId.LATEST_CLARIFICATION_RESPONSE
+                            for ev in req.evidence_items
+                        )
+                        for req in final_requirements
+                        if infer_requirement_dimension(current_target, category_by_id) is not None
+                    )
+                )
+            )
+            and (prev_target is None or prev_target.id not in final_q_by_target or proposed_res == ClarificationResolutionStatus.ANSWERED)
         ):
             status_out = ClarificationResolutionStatus.ANSWERED
+            if current_target is not None and current_target.status != RequirementStatus.CONFIRMED:
+                superseded_target_ids.add(prev_q.target_item_id)
+                superseded_non_confirmed_req_ids.add(prev_q.target_item_id)
             explanation = (
                 upd_explanation
                 or "Answered by verified evidence in the latest clarification response."
@@ -866,7 +931,7 @@ def _resolve_prior_questions(
         for q in final_questions
         if q.target_item_id not in superseded_target_ids
     ]
-    return resolutions, filtered_questions
+    return resolutions, filtered_questions, superseded_non_confirmed_req_ids
 
 
 async def clarify_project_state(
@@ -1038,6 +1103,7 @@ async def clarify_project_state(
                     subfacet_key=existing.subfacet_key,
                 )
 
+            updated_item = _apply_scope_exclusion_if_applicable(updated_item)
             working_by_id[matched_id] = updated_item
             if updated_item.change_status is not None:
                 explicit_change_by_id[matched_id] = updated_item.change_status
@@ -1084,6 +1150,7 @@ async def clarify_project_state(
                     evidence_note=reason,
                     change_status=cand.proposed_change_status or RequirementChangeStatus.NEW,
                 )
+            new_item = _apply_scope_exclusion_if_applicable(new_item)
             working_by_id[new_id] = new_item
             working_order.append(new_id)
             if new_item.change_status is not None:
@@ -1184,7 +1251,7 @@ async def clarify_project_state(
     )
     linked_conflicts = reconcile_conflict_questions(conflict_outcome.conflicts, built_questions)
 
-    question_resolutions, filtered_questions = _resolve_prior_questions(
+    question_resolutions, filtered_questions, resolved_superseded_ids = _resolve_prior_questions(
         previous_questions=previous_analysis.clarification_questions,
         previous_items_by_id=previous_by_id,
         final_requirements=completeness.requirements,
@@ -1203,6 +1270,8 @@ async def clarify_project_state(
     for req in completeness.requirements:
         if req.id in explicit_change_by_id:
             desired_change = explicit_change_by_id[req.id]
+        elif req.id in resolved_superseded_ids and req.id not in conflicted_req_ids:
+            desired_change = RequirementChangeStatus.SUPERSEDED
         elif req.id in previous_by_id:
             prev_req = previous_by_id[req.id]
             desired_change = (
@@ -1219,8 +1288,16 @@ async def clarify_project_state(
             if req.id in conflicted_req_ids and req.status != RequirementStatus.CONFIRMED
             else {}
         )
+        stamped_updates: dict[str, object] = {"change_status": desired_change, **owner_update}
+        if desired_change in {RequirementChangeStatus.SUPERSEDED, RequirementChangeStatus.CONFLICTED}:
+            stamped_updates["is_future_phase"] = False
+        elif (
+            req.status != RequirementStatus.CONFIRMED
+            and (req.is_future_phase or _is_scope_exclusion_applicable_to_item(req))
+        ):
+            stamped_updates["is_future_phase"] = True
         stamped_requirements.append(
-            req.model_copy(update={"change_status": desired_change, **owner_update})
+            req.model_copy(update=stamped_updates)
         )
 
     prioritization = prioritize_decisions(
@@ -1235,6 +1312,7 @@ async def clarify_project_state(
     brief = build_project_brief(
         prioritization.requirements,
         category_by_id=category_by_id,
+        clarification_questions=prioritization.clarification_questions,
     )
 
     # Assemble concise ClarificationSummary without conversation archive
@@ -1275,6 +1353,11 @@ async def clarify_project_state(
             )
         elif ch == RequirementChangeStatus.CHANGED:
             changed_requirements.append(req.title)
+            change_note = (
+                "Moved to future-phase scope per latest clarification."
+                if req.is_future_phase
+                else f"Updated by latest clarification ({req.status.value})."
+            )
             requirement_changes.append(
                 RequirementChangeRecord(
                     requirement_id=req.id,
@@ -1282,7 +1365,7 @@ async def clarify_project_state(
                     change_status=ch,
                     previous_status=prev_status,
                     current_status=req.status,
-                    summary=f"Updated by latest clarification ({req.status.value}).",
+                    summary=change_note,
                 )
             )
         elif ch == RequirementChangeStatus.SUPERSEDED:
@@ -1529,6 +1612,7 @@ def reclassify_project_requirement(payload: ReclassifyApiRequest) -> AnalysisRes
     brief = build_project_brief(
         prioritization.requirements,
         category_by_id=category_by_id,
+        clarification_questions=prioritization.clarification_questions,
     )
 
     return AnalysisResponse(

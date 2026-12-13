@@ -10,13 +10,30 @@ import {
   validateBriefDraft,
 } from "@/lib/export";
 import { useTimedFeedback } from "@/lib/useTimedFeedback";
-import type { ProjectBrief } from "@/types/brief";
+import type {
+  ClarificationQuestion,
+  DeliverableItem,
+  ProjectBrief,
+  RequirementItem,
+} from "@/types/brief";
 
 interface EditableBriefPanelProps {
   brief: ProjectBrief;
   draftMarkdown: string;
   onChangeDraft: (nextMarkdown: string) => void;
   onResetDraft: () => void;
+  analysisRequirements?: readonly RequirementItem[];
+  analysisQuestions?: readonly ClarificationQuestion[];
+  deliverables?: readonly DeliverableItem[];
+}
+
+function isDeferredRequirement(req: RequirementItem): boolean {
+  return (
+    req.is_future_phase === true &&
+    req.status !== "CONFIRMED" &&
+    req.change_status !== "SUPERSEDED" &&
+    req.change_status !== "CONFLICTED"
+  );
 }
 
 export function EditableBriefPanel({
@@ -24,12 +41,75 @@ export function EditableBriefPanel({
   draftMarkdown,
   onChangeDraft,
   onResetDraft,
+  analysisRequirements = [],
+  analysisQuestions = [],
+  deliverables,
 }: EditableBriefPanelProps) {
   const { feedback, showFeedback } = useTimedFeedback();
 
   const edited = isBriefEdited(draftMarkdown, brief.rendered_markdown);
   const draftValidationError = validateBriefDraft(draftMarkdown);
   const canExport = draftValidationError === null;
+
+  const activeDeliverables = deliverables ?? brief.deliverables;
+
+  const futurePhaseNotes =
+    brief.future_phase_scope !== undefined
+      ? brief.future_phase_scope
+      : analysisRequirements
+          .filter(isDeferredRequirement)
+          .map((req) => `${req.title}: ${req.description}`);
+
+  const supersededNotes =
+    brief.superseded_scope !== undefined
+      ? brief.superseded_scope
+      : analysisRequirements
+          .filter((req) => req.change_status === "SUPERSEDED")
+          .map((req) => `${req.title}: ${req.description}`);
+
+  const developerNotes =
+    brief.developer_notes !== undefined
+      ? brief.developer_notes
+      : analysisRequirements
+          .filter(
+            (req) =>
+              req.status !== "CONFIRMED" &&
+              req.change_status !== "SUPERSEDED" &&
+              !isDeferredRequirement(req) &&
+              req.decision_owner === "DEVELOPER"
+          )
+          .map(
+            (req) =>
+              `${req.impact_level ? `[${req.impact_level}] ` : ""}${req.title}: ${req.description}`
+          );
+
+  const clientClarificationQuestions =
+    brief.client_clarification_questions !== undefined
+      ? brief.client_clarification_questions
+      : (() => {
+          const reqMap = new Map(analysisRequirements.map((req) => [req.id, req]));
+          return analysisQuestions
+            .filter((question) => {
+              const target = reqMap.get(question.target_item_id);
+              if (!target) {
+                return true;
+              }
+              return (
+                target.decision_owner !== "DEVELOPER" &&
+                target.status !== "CONFIRMED" &&
+                target.change_status !== "SUPERSEDED" &&
+                !isDeferredRequirement(target)
+              );
+            })
+            .map((question) => {
+              const target = reqMap.get(question.target_item_id);
+              const title = target ? target.title : question.target_item_id;
+              const levelPrefix = question.impact_level
+                ? `${question.impact_level} — `
+                : "";
+              return `[${levelPrefix}${title}] ${question.question}`;
+            });
+        })();
 
   async function handleCopyMarkdown() {
     const result = await copyTextToClipboard(draftMarkdown);
@@ -80,7 +160,7 @@ export function EditableBriefPanel({
                   : "border-slate-200 bg-slate-100 text-slate-700"
               }`}
             >
-              {edited ? "Unsaved edits" : "Generated version"}
+              {edited ? "Custom draft (edits preserved)" : "Generated version"}
             </span>
           </div>
           <p className="mt-0.5 text-xs text-slate-600">
@@ -169,6 +249,89 @@ export function EditableBriefPanel({
               </p>
             )}
           </div>
+        </div>
+
+        {futurePhaseNotes.length > 0 ? (
+          <div className="rounded-lg border border-sky-200/80 bg-sky-50/30 p-3.5">
+            <h3 className="text-xs font-semibold text-sky-900">
+              Future-phase scope notes ({futurePhaseNotes.length})
+            </h3>
+            <ul className="mt-2 list-disc space-y-1.5 pl-4 text-sm text-slate-800">
+              {futurePhaseNotes.map((entry, idx) => (
+                <li key={`${entry}-${idx}`}>{entry}</li>
+              ))}
+            </ul>
+          </div>
+        ) : null}
+
+        {supersededNotes.length > 0 ? (
+          <div className="rounded-lg border border-rose-200/80 bg-rose-50/30 p-3.5">
+            <h3 className="text-xs font-semibold text-rose-900">
+              Superseded or removed from scope ({supersededNotes.length})
+            </h3>
+            <ul className="mt-2 list-disc space-y-1.5 pl-4 text-sm text-slate-800">
+              {supersededNotes.map((entry, idx) => (
+                <li key={`${entry}-${idx}`}>{entry}</li>
+              ))}
+            </ul>
+          </div>
+        ) : null}
+
+        {clientClarificationQuestions.length > 0 ? (
+          <div className="rounded-lg border border-indigo-200/80 bg-indigo-50/30 p-3.5">
+            <h3 className="text-xs font-semibold text-indigo-900">
+              Client clarification questions ({clientClarificationQuestions.length})
+            </h3>
+            <ol className="mt-2 list-decimal space-y-1.5 pl-5 text-sm text-slate-800">
+              {clientClarificationQuestions.map((entry, idx) => (
+                <li key={`${entry}-${idx}`}>{entry}</li>
+              ))}
+            </ol>
+          </div>
+        ) : null}
+
+        {developerNotes.length > 0 ? (
+          <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3.5">
+            <h3 className="text-xs font-semibold text-slate-800">
+              Developer implementation notes ({developerNotes.length})
+            </h3>
+            <ul className="mt-2 list-disc space-y-1.5 pl-4 text-sm text-slate-700">
+              {developerNotes.map((entry, idx) => (
+                <li key={`${entry}-${idx}`}>{entry}</li>
+              ))}
+            </ul>
+          </div>
+        ) : null}
+
+        <div className="rounded-lg border border-slate-200 bg-slate-50/60 p-3.5">
+          <h3 className="text-xs font-semibold text-slate-800">
+            Deliverables checklist ({activeDeliverables.length})
+          </h3>
+          {activeDeliverables.length > 0 ? (
+            <ul className="mt-2 space-y-1.5 text-sm text-slate-800">
+              {activeDeliverables.map((item) => (
+                <li key={item.id} className="flex items-start gap-2">
+                  <span
+                    className={`mt-0.5 inline-block shrink-0 rounded px-1.5 py-0.5 font-mono text-[11px] font-medium ${
+                      item.completed
+                        ? "bg-emerald-100 text-emerald-900"
+                        : "bg-slate-200/80 text-slate-700"
+                    }`}
+                  >
+                    {item.completed ? "[x]" : "[ ]"}
+                  </span>
+                  <span>
+                    <span className="font-medium text-slate-900">{item.title}</span>
+                    {item.description ? `: ${item.description}` : ""}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <p className="mt-2 text-xs text-slate-600">
+              No committed deliverables yet. Deliverables require confirmed requirements.
+            </p>
+          )}
         </div>
 
         <div>

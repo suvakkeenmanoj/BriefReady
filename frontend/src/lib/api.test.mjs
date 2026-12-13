@@ -752,4 +752,39 @@ test("Wave 3 ownership and compound subfacet fields validate cleanly while keepi
   const invalidSubfacetPayload = structuredClone(chocolatePayload);
   invalidSubfacetPayload.requirements[0].subfacet_key = 42;
   assert.equal(isAnalysisResponse(invalidSubfacetPayload), false);
+
+  // Deferred future-phase requirement flag & ProjectBrief.future_phase_scope validation
+  const futurePayload = structuredClone(chocolatePayload);
+  futurePayload.requirements[0].is_future_phase = true;
+  futurePayload.project_brief.future_phase_scope = ["Analytics dashboard — [Deferred to future phase]: Phase 2"];
+  assert.equal(isAnalysisResponse(futurePayload), true);
+
+  const badFutureFlag = structuredClone(futurePayload);
+  badFutureFlag.requirements[0].is_future_phase = "yes";
+  assert.equal(isAnalysisResponse(badFutureFlag), false);
+
+  const badFutureScope = structuredClone(futurePayload);
+  badFutureScope.project_brief.future_phase_scope = [123];
+  assert.equal(isAnalysisResponse(badFutureScope), false);
+
+  // Canonical M3+ optional ProjectBrief fields validate strictly when provided and stay optional for legacy data
+  const canonicalPayload = structuredClone(futurePayload);
+  canonicalPayload.project_brief.superseded_scope = ["COD Payment — Cash on Delivery removed."];
+  canonicalPayload.project_brief.developer_notes = ["[LOW] Password hashing: Internal auth hashing"];
+  canonicalPayload.project_brief.client_clarification_questions = [
+    "[HIGH — Payment Methods] Which payment options should customers use?",
+  ];
+  assert.equal(isAnalysisResponse(canonicalPayload), true);
+
+  const badSuperseded = structuredClone(canonicalPayload);
+  badSuperseded.project_brief.superseded_scope = [false];
+  assert.equal(isAnalysisResponse(badSuperseded), false);
+
+  const badDevNotes = structuredClone(canonicalPayload);
+  badDevNotes.project_brief.developer_notes = "not-an-array";
+  assert.equal(isAnalysisResponse(badDevNotes), false);
+
+  const badClientQs = structuredClone(canonicalPayload);
+  badClientQs.project_brief.client_clarification_questions = [99];
+  assert.equal(isAnalysisResponse(badClientQs), false);
 });

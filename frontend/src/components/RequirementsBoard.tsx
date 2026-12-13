@@ -9,6 +9,7 @@ interface RequirementsBoardProps {
   confirmed: RequirementItem[];
   unclear: RequirementItem[];
   missing: RequirementItem[];
+  deferred?: RequirementItem[];
   highlightedRequirementId: string | null;
   onHighlightEvidence: (target: HighlightTarget) => void;
   onReclassifyRequirement?: (requirementId: string, targetStatus: RequirementStatus) => void;
@@ -126,13 +127,14 @@ export function RequirementsBoard({
   confirmed,
   unclear,
   missing,
+  deferred = [],
   highlightedRequirementId,
   onHighlightEvidence,
   onReclassifyRequirement,
   reclassifyingRequirementId = null,
 }: RequirementsBoardProps) {
   const titleById = new Map<string, string>();
-  for (const item of [...confirmed, ...unclear, ...missing]) {
+  for (const item of [...confirmed, ...unclear, ...missing, ...deferred]) {
     titleById.set(item.id, item.title);
   }
 
@@ -176,6 +178,21 @@ export function RequirementsBoard({
         onReclassifyRequirement={onReclassifyRequirement}
         reclassifyingRequirementId={reclassifyingRequirementId}
       />
+
+      {deferred.length > 0 ? (
+        <RequirementGroup
+          title="Future-phase scope notes"
+          subtitle="Explicitly deferred to a future phase; excluded from active decisions, deliverables, and client questions while preserving evidence."
+          items={deferred}
+          titleById={titleById}
+          emptyMessage="No deferred future-phase notes were recorded."
+          accentClassName="bg-sky-500"
+          highlightedRequirementId={highlightedRequirementId}
+          onHighlightEvidence={onHighlightEvidence}
+          onReclassifyRequirement={onReclassifyRequirement}
+          reclassifyingRequirementId={reclassifyingRequirementId}
+        />
+      ) : null}
     </div>
   );
 }

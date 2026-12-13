@@ -129,14 +129,38 @@ export function formatBriefMarkdownForExport(draft: string): string {
   return draft;
 }
 
+function isFuturePhaseRequirement(item: RequirementItem): boolean {
+  return (
+    item.is_future_phase === true &&
+    item.status !== "CONFIRMED" &&
+    item.change_status !== "SUPERSEDED" &&
+    item.change_status !== "CONFLICTED"
+  );
+}
+
+function filterExportableClientQuestions(
+  questions: readonly ClarificationQuestion[],
+  requirementMap: ReadonlyMap<string, RequirementItem>
+): ClarificationQuestion[] {
+  return questions.filter((question) => {
+    const target = requirementMap.get(question.target_item_id);
+    if (!target) {
+      return true;
+    }
+    return (
+      target.decision_owner !== "DEVELOPER" &&
+      target.status !== "CONFIRMED" &&
+      target.change_status !== "SUPERSEDED" &&
+      !isFuturePhaseRequirement(target)
+    );
+  });
+}
+
 export function formatClarificationQuestionsText(
   questions: readonly ClarificationQuestion[],
   requirementMap: ReadonlyMap<string, RequirementItem>
 ): string {
-  const clientQuestions = questions.filter((question) => {
-    const target = requirementMap.get(question.target_item_id);
-    return target?.decision_owner !== "DEVELOPER";
-  });
+  const clientQuestions = filterExportableClientQuestions(questions, requirementMap);
 
   if (clientQuestions.length === 0) {
     return "BriefReady Clarification Questions\n==================================\n\nNo clarification questions are needed for this request.";
@@ -259,16 +283,23 @@ export function formatWorkspaceExportMarkdown(project: StoredProjectRecord): str
       (req) =>
         req.status !== "CONFIRMED" &&
         req.change_status !== "SUPERSEDED" &&
-        req.decision_owner !== "DEVELOPER"
+        req.decision_owner !== "DEVELOPER" &&
+        !isFuturePhaseRequirement(req)
+    );
+    const deferredItems = analysis.requirements.filter(isFuturePhaseRequirement);
+    const supersededItems = analysis.requirements.filter(
+      (req) => req.change_status === "SUPERSEDED"
     );
     const developerItems = analysis.requirements.filter(
       (req) =>
         req.status !== "CONFIRMED" &&
         req.change_status !== "SUPERSEDED" &&
-        req.decision_owner === "DEVELOPER"
+        req.decision_owner === "DEVELOPER" &&
+        !isFuturePhaseRequirement(req)
     );
-    const clientQuestions = analysis.clarification_questions.filter(
-      (q) => reqMap.get(q.target_item_id)?.decision_owner !== "DEVELOPER"
+    const clientQuestions = filterExportableClientQuestions(
+      analysis.clarification_questions,
+      reqMap
     );
     const riskByReqId = new Map<string, string>();
     for (const decision of analysis.prioritized_decisions ?? []) {
@@ -312,6 +343,28 @@ export function formatWorkspaceExportMarkdown(project: StoredProjectRecord): str
       lines.push("- None.");
     }
 
+    if (deferredItems.length > 0) {
+      lines.push("", "## Future-Phase Scope Notes");
+      for (const item of deferredItems) {
+        const trace = formatRequirementTraceabilityNote(item);
+        lines.push(`- **${item.title}** — [Deferred to future phase]: ${item.description}`);
+        if (trace) {
+          lines.push(`  - Evidence: ${trace}`);
+        }
+      }
+    }
+
+    if (supersededItems.length > 0) {
+      lines.push("", "## Superseded or Removed from Scope");
+      for (const item of supersededItems) {
+        const trace = formatRequirementTraceabilityNote(item);
+        lines.push(`- **${item.title}** — [Superseded / Removed]: ${item.description}`);
+        if (trace) {
+          lines.push(`  - Evidence: ${trace}`);
+        }
+      }
+    }
+
     if (developerItems.length > 0) {
       lines.push("", "## Developer Implementation Notes");
       for (const item of developerItems) {
@@ -328,7 +381,7 @@ export function formatWorkspaceExportMarkdown(project: StoredProjectRecord): str
     }
 
     if (clientQuestions.length > 0) {
-      lines.push("", "## Open Clarification Questions");
+      lines.push("", "## Client Clarification Questions");
       lines.push(formatClarificationQuestionsText(clientQuestions, reqMap));
     }
 
@@ -390,16 +443,23 @@ export function formatWorkspaceExportText(project: StoredProjectRecord): string 
       (req) =>
         req.status !== "CONFIRMED" &&
         req.change_status !== "SUPERSEDED" &&
-        req.decision_owner !== "DEVELOPER"
+        req.decision_owner !== "DEVELOPER" &&
+        !isFuturePhaseRequirement(req)
+    );
+    const deferredItems = analysis.requirements.filter(isFuturePhaseRequirement);
+    const supersededItems = analysis.requirements.filter(
+      (req) => req.change_status === "SUPERSEDED"
     );
     const developerItems = analysis.requirements.filter(
       (req) =>
         req.status !== "CONFIRMED" &&
         req.change_status !== "SUPERSEDED" &&
-        req.decision_owner === "DEVELOPER"
+        req.decision_owner === "DEVELOPER" &&
+        !isFuturePhaseRequirement(req)
     );
-    const clientQuestions = analysis.clarification_questions.filter(
-      (q) => reqMap.get(q.target_item_id)?.decision_owner !== "DEVELOPER"
+    const clientQuestions = filterExportableClientQuestions(
+      analysis.clarification_questions,
+      reqMap
     );
     const riskByReqId = new Map<string, string>();
     for (const decision of analysis.prioritized_decisions ?? []) {
@@ -440,6 +500,28 @@ export function formatWorkspaceExportText(project: StoredProjectRecord): string 
       }
     }
 
+    if (deferredItems.length > 0) {
+      lines.push("", "Future-Phase Scope Notes:");
+      for (const req of deferredItems) {
+        const trace = formatRequirementTraceabilityNote(req);
+        lines.push(`- ${req.title} — [Deferred to future phase]: ${req.description}`);
+        if (trace) {
+          lines.push(`  Evidence: ${trace}`);
+        }
+      }
+    }
+
+    if (supersededItems.length > 0) {
+      lines.push("", "Superseded or Removed from Scope:");
+      for (const req of supersededItems) {
+        const trace = formatRequirementTraceabilityNote(req);
+        lines.push(`- ${req.title} — [Superseded / Removed]: ${req.description}`);
+        if (trace) {
+          lines.push(`  Evidence: ${trace}`);
+        }
+      }
+    }
+
     if (developerItems.length > 0) {
       lines.push("", "Developer Implementation Notes:");
       for (const req of developerItems) {
@@ -453,9 +535,11 @@ export function formatWorkspaceExportText(project: StoredProjectRecord): string 
       }
     }
 
+    if (clientQuestions.length > 0) {
+      lines.push("", formatClarificationQuestionsText(clientQuestions, reqMap));
+    }
+
     lines.push(
-      "",
-      formatClarificationQuestionsText(clientQuestions, reqMap),
       "",
       formatDeliverablesText(
         analysis.project_brief.deliverables,

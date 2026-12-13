@@ -48,7 +48,9 @@ export function ClarificationQuestionsPanel({
 }: ClarificationQuestionsPanelProps) {
   const { feedback, showFeedback } = useTimedFeedback();
   const clientQuestions = questions.filter(
-    (question) => requirementMap.get(question.target_item_id)?.decision_owner !== "DEVELOPER"
+    (question) =>
+      requirementMap.get(question.target_item_id)?.decision_owner !== "DEVELOPER" &&
+      requirementMap.get(question.target_item_id)?.is_future_phase !== true
   );
   const canExport = clientQuestions.length > 0;
 

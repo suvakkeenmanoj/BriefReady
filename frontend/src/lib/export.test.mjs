@@ -507,6 +507,7 @@ test("Wave 3 exports separate client decisions, developer responsibilities, evid
   assert.match(md, /## Open Client Decisions & Risks/);
   assert.match(md, /Medium severity/);
   assert.match(md, /Risk if unresolved: Visual layout and styling may need revision/);
+  assert.match(md, /## Client Clarification Questions/);
   assert.match(md, /## Developer Implementation Notes/);
   assert.match(md, /\*\*Database and Caching Architecture\*\* — \[Developer responsibility\]/);
   assert.doesNotMatch(md, /Which cache eviction policy should the backend use\?/);
@@ -518,7 +519,327 @@ test("Wave 3 exports separate client decisions, developer responsibilities, evid
   assert.match(txt, /Open Client Decisions \(\[To be confirmed\]\) & Risks:/);
   assert.match(txt, /Developer Implementation Notes/);
   assert.match(txt, /Database and Caching Architecture — \[Developer responsibility\]/);
+  assert.match(txt, /Do you already have brand colors, logo files/);
   assert.doesNotMatch(txt, /Which cache eviction policy should the backend use\?/);
   assert.doesNotMatch(txt, /\bScore\b/i);
   assert.doesNotMatch(txt, /\b\d\/3\b/);
+
+  // Answered CONFIRMED or SUPERSEDED targets must also be filtered from question exports
+  const confirmedOrSupersededReqMap = new Map([
+    ["req-email", { id: "req-email", title: "Order Confirmation Emails", status: "CONFIRMED", change_status: "NEW", decision_owner: "CLIENT" }],
+    ["req-sms", { id: "req-sms", title: "SMS Alerts", status: "CONFIRMED", change_status: "SUPERSEDED", decision_owner: "CLIENT" }],
+    ["req-open", { id: "req-open", title: "Payments", status: "MISSING", change_status: "UNCHANGED", decision_owner: "CLIENT" }],
+  ]);
+  const staleAndActiveQuestions = [
+    { id: "q-email", question: "Need order emails?", target_item_id: "req-email", target_status: "MISSING", rationale: null, impact_level: "MEDIUM" },
+    { id: "q-sms", question: "Need SMS alerts?", target_item_id: "req-sms", target_status: "MISSING", rationale: null, impact_level: "LOW" },
+    { id: "q-pay", question: "Which payment methods should customers use?", target_item_id: "req-open", target_status: "MISSING", rationale: null, impact_level: "HIGH" },
+  ];
+  const filteredExport = formatClarificationQuestionsText(staleAndActiveQuestions, confirmedOrSupersededReqMap);
+  assert.match(filteredExport, /Which payment methods should customers use\?/);
+  assert.doesNotMatch(filteredExport, /Need order emails\?/);
+  assert.doesNotMatch(filteredExport, /Need SMS alerts\?/);
+});
+
+test("Domain-agnostic healthcare workspace exports synchronize Client Clarification Questions and Developer Notes", () => {
+  const orig = "Build a clinic appointment portal for patients and clinicians. Need HIPAA compliance and fast scheduling.";
+  const requirements = [
+    {
+      id: "req-appt",
+      title: "Patient Appointment Portal",
+      description: "Patients schedule clinic visits with clinicians.",
+      status: "CONFIRMED",
+      evidence_quote: "clinic appointment portal for patients and clinicians",
+      evidence_status: "VERIFIED",
+      evidence_note: null,
+      decision_owner: "CLIENT",
+    },
+    {
+      id: "req-hipaa",
+      title: "HIPAA Retention and Consent Rules",
+      description: "Specify retention duration and patient consent archival rules.",
+      status: "MISSING",
+      evidence_quote: null,
+      evidence_status: "NOT_APPLICABLE",
+      evidence_note: null,
+      decision_owner: "CLIENT",
+      impact_level: "HIGH",
+    },
+    {
+      id: "req-api-design",
+      title: "Internal API and Database Schema",
+      description: "Design internal endpoints and table indexing.",
+      status: "MISSING",
+      evidence_quote: null,
+      evidence_status: "NOT_APPLICABLE",
+      evidence_note: null,
+      decision_owner: "DEVELOPER",
+      impact_level: "MEDIUM",
+    },
+  ];
+  const questions = [
+    {
+      id: "q-hipaa",
+      question: "How long must clinic visit logs and patient consent records be retained for HIPAA audits?",
+      target_item_id: "req-hipaa",
+      target_status: "MISSING",
+      rationale: "Regulatory retention directly affects archival storage and privacy controls.",
+      impact_level: "HIGH",
+    },
+    {
+      id: "q-api-leak",
+      question: "Which internal ORM and REST routes should the backend define?",
+      target_item_id: "req-api-design",
+      target_status: "MISSING",
+      rationale: "Developer choice must remain omitted from client exports.",
+      impact_level: "MEDIUM",
+    },
+  ];
+  const projectRecord = {
+    project_id: "proj-clinic",
+    name: "City Care Clinic",
+    schema_version: 1,
+    updated_at: "2026-12-13T12:00:00.000Z",
+    original_request: orig,
+    latest_clarification_response: null,
+    previous_project_snapshot: null,
+    current_project_snapshot: {
+      analysis: {
+        original_request: orig,
+        requirements,
+        clarification_questions: [questions[0]],
+        conflicts: [],
+        prioritized_decisions: [],
+        project_brief: {
+          summary: "Confirmed clinic appointment scheduling; 1 client compliance item open.",
+          confirmed_scope: ["Patient Appointment Portal: Patients schedule clinic visits with clinicians."],
+          unresolved_decisions: ["HIPAA Retention and Consent Rules — [To be confirmed]: Specify retention duration."],
+          deliverables: [
+            {
+              id: "del-1",
+              title: "Patient Appointment Portal",
+              description: "Build clinic scheduling.",
+              source_requirement_id: "req-appt",
+              completed: false,
+            },
+          ],
+          rendered_markdown:
+            "# Project Brief\n\n## Summary\nConfirmed clinic appointment scheduling.\n\n## Client Clarification Questions\n1. **[High severity] HIPAA Retention and Consent Rules:** How long must clinic visit logs and patient consent records be retained for HIPAA audits?",
+        },
+        warnings: [],
+      },
+      brief_draft:
+        "# Project Brief\n\n## Summary\nConfirmed clinic appointment scheduling.\n\n## Client Clarification Questions\n1. **[High severity] HIPAA Retention and Consent Rules:** How long must clinic visit logs and patient consent records be retained for HIPAA audits?",
+      deliverable_checks_by_req_id: { "req-appt": false },
+    },
+    change_summary: null,
+    custom_tasks: [],
+  };
+
+  const md = formatWorkspaceExportMarkdown(projectRecord);
+  const txt = formatWorkspaceExportText(projectRecord);
+  for (const out of [md, txt]) {
+    assert.match(out, /Client Clarification Questions/);
+    assert.match(out, /patient consent records be retained for HIPAA audits/);
+    assert.match(out, /Internal API and Database Schema/);
+    assert.doesNotMatch(out, /internal ORM and REST routes/);
+    assert.doesNotMatch(out, /\bScore\b/i);
+  }
+});
+
+test("Workspace exports route deferred future-phase items into Future-Phase Scope Notes without polluting Open Client Decisions", () => {
+  const orig = "Build a factory floor portal for operators. Predictive analytics will be Phase 2.";
+  const requirements = [
+    {
+      id: "req-ops",
+      title: "Shop-Floor Work Orders",
+      description: "Operators manage work orders.",
+      status: "CONFIRMED",
+      evidence_quote: "factory floor portal for operators",
+      evidence_status: "VERIFIED",
+      evidence_note: null,
+      decision_owner: "CLIENT",
+      is_future_phase: false,
+    },
+    {
+      id: "req-perf",
+      title: "Line Telemetry Speed",
+      description: "Clarify line status latency expectations.",
+      status: "UNCLEAR",
+      evidence_quote: null,
+      evidence_status: "UNSUPPORTED",
+      evidence_note: null,
+      decision_owner: "CLIENT",
+      impact_level: "MEDIUM",
+      risk_if_unresolved: "Production delays and operational disruption across factory shifts.",
+      is_future_phase: false,
+    },
+    {
+      id: "req-p2-oee",
+      title: "Predictive Analytics Dashboard",
+      description: "Forecast downtime in Phase 2.",
+      status: "UNCLEAR",
+      evidence_quote: "Predictive analytics will be Phase 2.",
+      evidence_status: "VERIFIED",
+      evidence_items: [
+        {
+          source_id: "original_request",
+          quote: "Predictive analytics will be Phase 2.",
+          start_offset: 40,
+          end_offset: 75,
+          verification_status: "VERIFIED",
+        },
+      ],
+      evidence_note: "Future-phase consideration explicitly excluded from the current project scope.",
+      decision_owner: "CLIENT",
+      impact_level: "LOW",
+      is_future_phase: true,
+    },
+  ];
+  const record = {
+    project_id: "proj-mfg",
+    name: "Manufacturing Operations",
+    schema_version: 1,
+    updated_at: "2026-12-13T15:00:00.000Z",
+    original_request: orig,
+    latest_clarification_response: null,
+    previous_project_snapshot: null,
+    current_project_snapshot: {
+      analysis: {
+        original_request: orig,
+        requirements,
+        clarification_questions: [
+          {
+            id: "q-perf",
+            question: "What response-time target applies to work-order status updates?",
+            target_item_id: "req-perf",
+            target_status: "UNCLEAR",
+            rationale: "Avoid production delays.",
+            impact_level: "MEDIUM",
+          },
+          {
+            id: "q-p2",
+            question: "Should predictive analytics be scoped now?",
+            target_item_id: "req-p2-oee",
+            target_status: "UNCLEAR",
+            rationale: "Deferred item should be filtered out.",
+            impact_level: "LOW",
+          },
+        ],
+        conflicts: [],
+        prioritized_decisions: [],
+        project_brief: {
+          summary: "Confirmed shop-floor work orders; 1 active open item.",
+          confirmed_scope: ["Shop-Floor Work Orders: Operators manage work orders."],
+          unresolved_decisions: ["Line Telemetry Speed — [To be confirmed]: Clarify line status latency expectations."],
+          future_phase_scope: ["Predictive Analytics Dashboard — [Deferred to future phase]: Forecast downtime in Phase 2."],
+          deliverables: [
+            {
+              id: "del-1",
+              title: "Shop-Floor Work Orders",
+              description: "Build work-order workflow.",
+              source_requirement_id: "req-ops",
+              completed: false,
+            },
+          ],
+          rendered_markdown: "# Project Brief\n\n## Future-Phase Scope Notes\n- Predictive Analytics Dashboard",
+        },
+        warnings: [],
+      },
+      brief_draft: "# Project Brief\n\n## Future-Phase Scope Notes\n- Predictive Analytics Dashboard",
+      deliverable_checks_by_req_id: { "req-ops": false },
+    },
+    change_summary: null,
+    custom_tasks: [],
+  };
+
+  const md = formatWorkspaceExportMarkdown(record);
+  const txt = formatWorkspaceExportText(record);
+  for (const out of [md, txt]) {
+    assert.match(out, /Future-Phase Scope Notes/);
+    assert.match(out, /Predictive Analytics Dashboard(?:\*\*)? — \[Deferred to future phase\]/);
+    assert.match(out, /Predictive analytics will be Phase 2\./);
+    assert.doesNotMatch(out, /Should predictive analytics be scoped now/);
+  }
+  const openMdSection = md.split("## Open Client Decisions & Risks")[1].split("## Future-Phase Scope Notes")[0];
+  assert.match(openMdSection, /Line Telemetry Speed/);
+  assert.doesNotMatch(openMdSection, /Predictive Analytics Dashboard/);
+});
+
+test("workspace exports include Superseded / Removed items and omit empty question section in TXT", () => {
+  const orig = "Internal portal for shifts. SMS alerts removed.";
+  const settledRecord = {
+    project_id: "proj-settled",
+    name: "Settled Portal",
+    schema_version: 1,
+    updated_at: "2026-12-13T16:00:00.000Z",
+    original_request: orig,
+    latest_clarification_response: "No SMS alerts.",
+    previous_project_snapshot: null,
+    current_project_snapshot: {
+      analysis: {
+        original_request: orig,
+        requirements: [
+          {
+            id: "req-shifts",
+            title: "Shift Tracking",
+            description: "Track operator shifts.",
+            status: "CONFIRMED",
+            evidence_quote: "Internal portal for shifts.",
+            evidence_status: "VERIFIED",
+            decision_owner: "CLIENT",
+          },
+          {
+            id: "req-sms",
+            title: "SMS Alerts",
+            description: "Removed from scope.",
+            status: "CONFIRMED",
+            evidence_quote: "SMS alerts removed.",
+            evidence_status: "VERIFIED",
+            change_status: "SUPERSEDED",
+            decision_owner: "CLIENT",
+          },
+        ],
+        clarification_questions: [],
+        conflicts: [],
+        prioritized_decisions: [],
+        project_brief: {
+          summary: "Confirmed Shift Tracking.",
+          confirmed_scope: ["Shift Tracking: Track operator shifts."],
+          unresolved_decisions: [],
+          superseded_scope: ["SMS Alerts: Removed from scope."],
+          deliverables: [
+            {
+              id: "del-1",
+              title: "Shift Tracking",
+              description: "Deliver shift tracking module.",
+              source_requirement_id: "req-shifts",
+              completed: false,
+            },
+          ],
+          rendered_markdown: "# Project Brief\n\n## Superseded or Removed from Scope\n- SMS Alerts: Removed from scope.",
+        },
+        warnings: [],
+      },
+      brief_draft: "# Custom User Brief Draft\n\nPreserved user text.",
+      deliverable_checks_by_req_id: { "req-shifts": false },
+    },
+    change_summary: null,
+    custom_tasks: [],
+  };
+
+  const md = formatWorkspaceExportMarkdown(settledRecord);
+  const txt = formatWorkspaceExportText(settledRecord);
+
+  // Both exports preserve custom brief_draft AND render Superseded section
+  assert.match(md, /# Custom User Brief Draft/);
+  assert.match(txt, /# Custom User Brief Draft/);
+  assert.match(md, /## Superseded or Removed from Scope/);
+  assert.match(md, /SMS Alerts\*\* — \[Superseded \/ Removed\]/);
+  assert.match(txt, /Superseded or Removed from Scope:/);
+  assert.match(txt, /SMS Alerts — \[Superseded \/ Removed\]/);
+
+  // Neither Markdown nor TXT displays an unnecessary empty Clarification Questions section
+  assert.doesNotMatch(md, /## Client Clarification Questions/);
+  assert.doesNotMatch(txt, /No clarification questions are needed for this request\./);
 });

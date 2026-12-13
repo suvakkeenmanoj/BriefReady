@@ -129,13 +129,20 @@ export function RequirementCard({
   onReclassify,
   isReclassifying = false,
 }: RequirementCardProps) {
-  const statusBadge = STATUS_BADGE_STYLES[item.status];
+  const isFuturePhase =
+    item.status !== "CONFIRMED" &&
+    item.is_future_phase === true &&
+    item.change_status !== "SUPERSEDED" &&
+    item.change_status !== "CONFLICTED";
+  const statusBadge = isFuturePhase
+    ? { label: "Future phase", className: "border-slate-300 bg-slate-100 text-slate-700" }
+    : STATUS_BADGE_STYLES[item.status];
   const evidenceBadge = EVIDENCE_BADGE_STYLES[item.evidence_status];
   const changeStatusBadge = item.change_status
     ? CHANGE_STATUS_BADGE_STYLES[item.change_status] ?? null
     : null;
   const impactBadge =
-    item.status !== "CONFIRMED" && item.impact_level
+    !isFuturePhase && item.status !== "CONFIRMED" && item.impact_level
       ? IMPACT_BADGE_STYLES[item.impact_level]
       : null;
   const isDeveloperOwned = item.decision_owner === "DEVELOPER";
@@ -263,7 +270,7 @@ export function RequirementCard({
         </p>
       ) : null}
 
-      {item.status !== "CONFIRMED" && item.risk_if_unresolved ? (
+      {!isFuturePhase && item.status !== "CONFIRMED" && item.risk_if_unresolved ? (
         <p className="mt-2 rounded-md border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-700">
           <span className="font-medium text-slate-900">Risk if unresolved: </span>
           {item.risk_if_unresolved}

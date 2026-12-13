@@ -654,3 +654,145 @@ def test_clarify_and_reclassify_preserve_ownership_subfacets_and_reevaluate_cons
         assert s2_by_id["r-db"].decision_owner == "CLIENT"
         assert s2_by_id[brand_item.id].parent_requirement_id == "r-design"
         assert s2_by_id[brand_item.id].subfacet_key == "brand_guidelines"
+
+
+def test_madeline_chocolates_clarify_removes_answered_integration_questions_and_updates_project_brief(
+    test_settings: Settings,
+) -> None:
+    """Clarifying email/SMS/accounting/future-shipping resolves integrations and keeps Client Clarification Questions in sync."""
+    orig = "Build an e-commerce store for Madeline Chocolates to sell artisan truffles online."
+    s1_payload = {
+        "requirements": [
+            {
+                "id": "r-store",
+                "title": "Artisan Chocolate Storefront",
+                "description": "Online store for Madeline Chocolates.",
+                "proposed_status": "CONFIRMED",
+                "evidence_quote": "e-commerce store for Madeline Chocolates to sell artisan truffles online.",
+                "category": "functional_scope",
+            },
+            {
+                "id": "r-dev-cache",
+                "title": "Caching Layer Architecture",
+                "description": "Select internal caching strategy and session store.",
+                "proposed_status": "MISSING",
+                "evidence_quote": None,
+            },
+        ],
+        "clarification_questions": [],
+    }
+    clar_text = (
+        "Order confirmation emails are required at launch. "
+        "SMS notifications are not required. "
+        "Accounting software integration is not required. "
+        "Shipping-provider integration is deferred to a future phase. "
+        "Total budget is $8,000 and target launch is in 6 weeks."
+    )
+    s2_payload = {
+        "requirements": [
+            {
+                "id": "r-email",
+                "title": "Order Confirmation Emails",
+                "description": "Send customer order confirmation emails at launch.",
+                "proposed_status": "CONFIRMED",
+                "source_id": "latest_clarification_response",
+                "evidence_quote": "Order confirmation emails are required at launch.",
+                "category": "integrations",
+                "proposed_change_status": "NEW",
+            },
+            {
+                "id": "r-ship-future",
+                "title": "Shipping-provider integration",
+                "description": "Automated shipping carrier integration planned for Phase 2.",
+                "proposed_status": "CONFIRMED",
+                "source_id": "latest_clarification_response",
+                "evidence_quote": "Shipping-provider integration is deferred to a future phase.",
+                "category": "integrations",
+                "proposed_change_status": "NEW",
+            },
+            {
+                "id": "r-budget",
+                "title": "Project Budget",
+                "description": "Total project budget is $8,000.",
+                "proposed_status": "CONFIRMED",
+                "source_id": "latest_clarification_response",
+                "evidence_quote": "Total budget is $8,000",
+                "category": "budget",
+                "proposed_change_status": "NEW",
+            },
+            {
+                "id": "r-timeline",
+                "title": "Launch Timeline",
+                "description": "Target launch in 6 weeks.",
+                "proposed_status": "CONFIRMED",
+                "source_id": "latest_clarification_response",
+                "evidence_quote": "target launch is in 6 weeks.",
+                "category": "timeline_constraints",
+                "proposed_change_status": "NEW",
+            },
+        ],
+        "question_updates": [],
+        "clarification_questions": [],
+        "conflicts": [],
+    }
+
+    responses = [
+        SimpleNamespace(text=json.dumps(s1_payload)),
+        SimpleNamespace(text=json.dumps(s2_payload)),
+    ]
+    call_idx = 0
+
+    async def create_response(**_):
+        nonlocal call_idx
+        resp = responses[call_idx]
+        call_idx += 1
+        return resp
+
+    mock_client = _mock_client(create_response)
+    for client in _build_client(test_settings, lambda _: mock_client):
+        s1_resp = client.post("/api/analyze", json={"client_request": orig})
+        assert s1_resp.status_code == 200
+        s1 = AnalysisResponse.model_validate(s1_resp.json())
+        assert "req-gap-integrations" in {r.id for r in s1.requirements}
+        assert "## Client Clarification Questions" in s1.project_brief.rendered_markdown
+
+        s2_resp = client.post(
+            "/api/clarify",
+            json={
+                "original_request": orig,
+                "latest_clarification_response": clar_text,
+                "previous_analysis": s1.model_dump(),
+            },
+        )
+        assert s2_resp.status_code == 200
+        s2 = AnalysisResponse.model_validate(s2_resp.json())
+        assert s2.original_request == orig
+
+        s2_ids = {r.id for r in s2.requirements}
+        assert "req-gap-integrations" not in s2_ids
+        assert "r-email" in s2_ids
+
+        # Integrations question from Stage 1 must be answered and must not repeat
+        assert s2.clarification_summary is not None
+        integ_res = next(
+            res for res in s2.clarification_summary.question_resolutions
+            if res.target_item_id == "req-gap-integrations"
+        )
+        assert integ_res.resolution_status == ClarificationResolutionStatus.ANSWERED
+
+        brief_md = s2.project_brief.rendered_markdown
+        assert "## Client Clarification Questions" in brief_md
+        assert "## Future-Phase Scope Notes" in brief_md
+        assert "Shipping-provider integration" in brief_md
+        questions_section = brief_md.split("## Client Clarification Questions", 1)[1].split("## Developer Implementation Notes", 1)[0]
+        assert "Third-party integrations and notifications" not in questions_section
+        assert "SMS" not in questions_section
+        assert "Accounting" not in questions_section
+        assert "Shipping-provider integration" not in questions_section
+        assert "Caching Layer Architecture" not in questions_section
+
+        # Remaining unresolved CLIENT questions still appear in Project Brief with severity & client-friendly wording
+        assert any(q.target_item_id == "req-gap-payments" for q in s2.clarification_questions)
+        assert "Payments and financial workflows" in questions_section
+        assert "[High severity]" in questions_section
+        assert "Caching Layer Architecture" in brief_md.split("## Developer Implementation Notes", 1)[1]

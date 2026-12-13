@@ -14,6 +14,7 @@ from app.schemas.brief import (
     ImpactFactorScores,
     ImpactLevel,
     PrioritizedDecision,
+    RequirementChangeStatus,
     RequirementItem,
     RequirementStatus,
 )
@@ -63,8 +64,27 @@ _DOMAIN_LABELS: dict[str, str] = {
     "internal_tool": "internal operations tool",
     "api_cli": "API/CLI system",
     "booking": "booking platform",
+    "manufacturing": "manufacturing operations system",
+    "logistics": "logistics and fleet operations system",
+    "education": "education and learning platform",
+    "finance": "financial services platform",
+    "hospitality": "hospitality and reservation system",
+    "construction": "construction and inspection workflow",
+    "government": "public sector portal",
+    "research": "research workflow platform",
+    "marketing": "marketing analytics workspace",
     "general": "software project",
 }
+
+
+def _resolve_domain_label(profile: ProjectContextProfile) -> tuple[str, str]:
+    """Return (sector_key, human_domain_label) honoring domain confidence with neutral fallback."""
+    if getattr(profile, "domain_confidence", "MEDIUM") == "LOW":
+        return "general", "software project"
+    sector = getattr(profile, "industry_sector", None) or profile.domain
+    if sector in _DOMAIN_LABELS:
+        return sector, _DOMAIN_LABELS[sector]
+    return profile.domain, _DOMAIN_LABELS.get(profile.domain, "software project")
 
 _ACCESSIBILITY_SIGNAL_RE = re.compile(
     r"\b("
@@ -87,12 +107,81 @@ _COMPLIANCE_OR_HIGH_SEC_SIGNAL_RE = re.compile(
 _VISUAL_PREFERENCE_RE = re.compile(
     r"\b("
     r"colou?rs?|colou?r\s+(?:palette|scheme|theme)|palette|fonts?|typography|"
-    r"visual\s+(?:style|direction|aesthetic|references?|look|theme)|"
+    r"visual\s+(?:style|direction|aesthetic|references?|look|theme|appearance|identity)|"
     r"modern\s+(?:aesthetic|look|design|style|interface)|clean\s+(?:look|interface)|"
-    r"dark\s+mode|light\s+mode|button\s+colou?r|brand\s+(?:assets?|colou?rs?|logo)"
+    r"simple\s+design|attractive\s+(?:visual\s+)?(?:appearance|design)|aesthetic(?:s)?|"
+    r"dark\s+mode|light\s+mode|button\s+colou?r|card\s+styling|"
+    r"brand\s+(?:assets?|colou?rs?|logo|identity|guidelines?)|brand\s+look"
     r")\b",
     re.IGNORECASE,
 )
+
+_PERFORMANCE_SLA_RE = re.compile(
+    r"\b("
+    r"performance|latency|response\s+time|load\s+time|page\s+speed|throughput|"
+    r"concurrency|concurrent\s+users?|scalab\w*|super\s+fast|fast\s+(?:performance|loading|response|system|dashboard)|"
+    r"run\s+fast|real[- ]time\s+(?:updates?|telemetry|sync|latency|monitoring)|"
+    r"sub-?\d+\s*(?:ms|s|sec)|low\s+latency|uptime|availability|\bsla\b"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_DEVICE_ENVIRONMENT_RE = re.compile(
+    r"\b("
+    r"target\s+devices?|operating\s+environment|"
+    r"shop[- ]floor\s+(?:tablets?|terminals?)|factory[- ]floor\s+terminals?|shared\s+terminals?|"
+    r"office\s+(?:desktop\s+)?computers?|warehouse\s+terminals?|handheld\s+(?:devices?|scanners?)|"
+    r"consultation\s+rooms?|reception\s+desks?|classroom\s+computers?|site\s+offices?|field\s+devices?|"
+    r"workstations?|kiosks?|scanners?|tablets?|desktops?|mobile\s+(?:devices?|phones?)|screen\s+sizes?"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def _score_performance_requirement(sector: str, domain_label: str) -> tuple[ImpactFactorScores, str, str]:
+    """Build domain-accurate factor scores, reason, and risk for unresolved performance/SLA items."""
+    risk_by_sector = {
+        "manufacturing": (
+            f"Unclear speed, latency, or update-frequency targets affect shop-floor visibility and capacity sizing in this {domain_label}.",
+            "Production delays, stale line status, and operational disruption across manufacturing shifts.",
+        ),
+        "logistics": (
+            f"Unclear speed, latency, or concurrency targets affect dispatch tracking and telemetry throughput in this {domain_label}.",
+            "Delayed fleet dispatch updates, stale route status, and operational coordination disruption.",
+        ),
+        "healthcare": (
+            f"Unclear response-time and availability expectations affect clinical speed and intake reliability in this {domain_label}.",
+            "Delayed patient workflows, slower clinical scheduling, and care coordination bottlenecks.",
+        ),
+        "ecommerce": (
+            f"Unclear page-load speed and peak concurrency targets affect browsing and checkout stability in this {domain_label}.",
+            "Slower shopping flows, sluggish checkout pages, and potential conversion drop-off under traffic spikes.",
+        ),
+        "food_delivery": (
+            f"Unclear response-time and peak-load expectations affect live ordering and dispatch responsiveness in this {domain_label}.",
+            "Slower customer ordering flows and delayed live order updates during meal peaks.",
+        ),
+        "education": (
+            f"Unclear response-time and concurrency targets affect class access and submission stability in this {domain_label}.",
+            "Disrupted learning sessions, slow grading tools, and administrative delays during peak deadlines.",
+        ),
+        "finance": (
+            f"Unclear transaction latency and throughput targets affect processing reliability and capacity sizing in this {domain_label}.",
+            "Delayed financial workflows, reporting timeouts, and operational bottlenecks during peak processing.",
+        ),
+        "hospitality": (
+            f"Unclear response-time targets affect booking search and front-desk responsiveness in this {domain_label}.",
+            "Slow reservation lookup and guest check-in delays during peak occupancy.",
+        ),
+    }
+    if sector in risk_by_sector:
+        reason, risk = risk_by_sector[sector]
+    else:
+        reason = (
+            f"Unclear performance, latency, or concurrency targets affect system sizing, caching, and architecture in this {domain_label}."
+        )
+        risk = "Sluggish workflows, unpredictable latency under load, and costly performance rework after launch."
+    return (_make_factors(2, 1, 1, 2, 2), reason, risk)
 
 _BUDGET_SUBPOLICY_RE = re.compile(
     r"\b(milestone\s+payment|retainer|invoicing\s+(?:schedule|terms)|payment\s+schedule|commercial\s+terms|billing\s+cadence)\b",
@@ -245,7 +334,10 @@ def _score_factors_for_dimension(
     is_generic_gap: bool,
 ) -> tuple[ImpactFactorScores, str, str]:
     """Return deterministic (factors, base_reason, base_risk) for a given dimension/text."""
-    domain_label = _DOMAIN_LABELS.get(profile.domain, "software project")
+    sector, domain_label = _resolve_domain_label(profile)
+    is_commerce_checkout = sector in {"ecommerce", "food_delivery"} or bool(
+        re.search(r"\bcheckout\b", text, re.IGNORECASE)
+    )
     has_accessibility = bool(
         _ACCESSIBILITY_SIGNAL_RE.search(text)
         or (profile.accessibility_critical and (dimension_id == "design_ux" and is_generic_gap))
@@ -255,6 +347,20 @@ def _score_factors_for_dimension(
         or profile.regulated_compliance
         or profile.domain == "healthcare"
     )
+    is_performance_claim = bool(
+        _PERFORMANCE_SLA_RE.search(text)
+        and not _VISUAL_PREFERENCE_RE.search(text)
+        and not has_accessibility
+    )
+
+    if is_performance_claim and dimension_id in {
+        None,
+        "design_ux",
+        "functional_scope",
+        "acceptance_criteria",
+        "infrastructure_hosting",
+    }:
+        return _score_performance_requirement(sector, domain_label)
 
     if dimension_id == "budget":
         if _BUDGET_SUBPOLICY_RE.search(text) and not is_generic_gap:
@@ -270,22 +376,23 @@ def _score_factors_for_dimension(
         )
 
     if dimension_id == "payments":
+        flow_noun = "checkout" if is_commerce_checkout else "billing and payment workflows"
         if _PAYMENT_SUBPOLICY_RE.search(text) and not _PAYMENT_PRIMARY_RE.search(text):
             return (
                 _make_factors(1, 2, 1, 1, 2 if has_compliance else 1),
                 f"Clarifies secondary payment policy details (refunds, cancellations, or receipts) in this {domain_label}.",
-                "Unresolved refund or receipt rules can cause post-launch checkout disputes or support rework.",
+                f"Unresolved refund or receipt rules can cause post-launch {flow_noun} disputes or support rework.",
             )
         if profile.financial_transactional or _PAYMENT_PRIMARY_RE.search(text):
             return (
                 _make_factors(2, 2, 2, 3, 2),
-                f"Payment methods and gateway selection govern checkout architecture, fees, and compliance in this {domain_label}.",
-                "Undecided payment providers block checkout integration, test credentials, and launch readiness.",
+                f"Payment methods and gateway selection govern {flow_noun} architecture, fees, and compliance in this {domain_label}.",
+                f"Undecided payment providers block {flow_noun} integration, test credentials, and launch readiness.",
             )
         return (
             _make_factors(1, 2, 1, 2, 1),
             f"Payment expectations clarify whether monetized workflows apply to this {domain_label}.",
-            "Deferred payment clarity can trigger late checkout rework if billing is expected.",
+            f"Deferred payment clarity can trigger late {flow_noun} rework if billing is expected.",
         )
 
     if dimension_id == "timeline_constraints":
@@ -308,16 +415,32 @@ def _score_factors_for_dimension(
                 f"Accessibility compliance requirements (e.g., WCAG/ADA or assistive navigation) impact core UI architecture and legal obligations in this {domain_label}.",
                 "Leaving accessibility requirements unresolved risks excluding disabled users, failed compliance audits, and costly UI rewrites.",
             )
-        if _VISUAL_PREFERENCE_RE.search(text) or not is_generic_gap:
+        if _VISUAL_PREFERENCE_RE.search(text):
             return (
                 _make_factors(1, 0, 1, 0, 0),
                 f"Visual and aesthetic styling preference has minimal effect on architecture, budget, or core delivery in this {domain_label}.",
                 "May require minor theme or styling adjustments before final UI sign-off.",
             )
+        if (
+            _DEVICE_ENVIRONMENT_RE.search(text)
+            or getattr(profile, "is_internal_operations", False)
+            or sector in {"manufacturing", "logistics", "healthcare", "construction", "government", "research"}
+        ):
+            return (
+                _make_factors(1, 1, 1, 2, 1),
+                f"Target device and operating-environment expectations shape responsive layouts and daily operator usability in this {domain_label}.",
+                "Unconfirmed workstation, tablet, or terminal environments may cause awkward layouts during live daily workflows.",
+            )
+        if is_generic_gap:
+            return (
+                _make_factors(1, 0, 1, 1, 0),
+                f"Brand references and target device emphasis guide UI layout polish for this {domain_label}.",
+                "Unconfirmed branding or layout direction may require modest visual revisions later.",
+            )
         return (
-            _make_factors(1, 0, 1, 1, 0),
-            f"Brand references and target device emphasis guide UI layout polish for this {domain_label}.",
-            "Unconfirmed branding or layout direction may require modest visual revisions later.",
+            _make_factors(2, 1, 1, 1, 1),
+            f"Clarifying user-interface expectations helps align layout structure and usability in this {domain_label}.",
+            "Ambiguous interface expectations may require targeted layout adjustments during implementation.",
         )
 
     if dimension_id == "security_privacy":
@@ -371,7 +494,7 @@ def _score_factors_for_dimension(
         return (
             _make_factors(2, 1, 1, 2, 1),
             f"Clarifies fulfillment workflow and dispatch responsibilities for this {domain_label}.",
-            "Undefined delivery rules can delay checkout and logistics integration.",
+            f"Undefined fulfillment rules can delay dispatch and carrier integration in this {domain_label}.",
         )
 
     if dimension_id == "integrations":
@@ -523,7 +646,12 @@ def _score_requirement_item(
     if dim_id is None and subfacet is None:
         subfacet, dim_id = _infer_text_dimension(text, context_item_id=item.id, category_by_id=category_by_id)
 
-    if item.status == RequirementStatus.UNCLEAR and _is_scope_exclusion_applicable_to_item(item):
+    if (
+        item.status == RequirementStatus.UNCLEAR
+        and item.change_status
+        not in {RequirementChangeStatus.CONFLICTED, RequirementChangeStatus.SUPERSEDED}
+        and (item.is_future_phase or _is_scope_exclusion_applicable_to_item(item))
+    ):
         factors = _make_factors(1, 0, 0, 0, 0)
         return _ScoreSpec(
             dimension_id=dim_id,
@@ -728,7 +856,12 @@ def prioritize_decisions(
     for item in requirements:
         if item.status == RequirementStatus.CONFIRMED:
             continue
-        if item.status == RequirementStatus.UNCLEAR and _is_scope_exclusion_applicable_to_item(item):
+        if (
+        item.status == RequirementStatus.UNCLEAR
+        and item.change_status
+        not in {RequirementChangeStatus.CONFLICTED, RequirementChangeStatus.SUPERSEDED}
+        and (item.is_future_phase or _is_scope_exclusion_applicable_to_item(item))
+    ):
             continue
         dim_id = infer_requirement_dimension(item, resolved_categories)
         if dim_id is None:
@@ -865,6 +998,18 @@ def prioritize_decisions(
     for item in requirements:
         if item.status == RequirementStatus.CONFIRMED:
             continue
+        is_deferred_future = (
+            item.is_future_phase
+            or (
+                item.status == RequirementStatus.UNCLEAR
+                and _is_scope_exclusion_applicable_to_item(item)
+            )
+        ) and item.change_status not in {
+            RequirementChangeStatus.CONFLICTED,
+            RequirementChangeStatus.SUPERSEDED,
+        }
+        if is_deferred_future:
+            continue
         has_independent_question = item.id in non_conflict_question_by_target_id
         if item.id in conflict_represented_req_ids and not has_independent_question:
             continue
@@ -924,6 +1069,16 @@ def prioritize_decisions(
             continue
 
         spec = req_specs[item.id]
+        is_deferred_future = (
+            item.is_future_phase
+            or (
+                item.status == RequirementStatus.UNCLEAR
+                and _is_scope_exclusion_applicable_to_item(item)
+            )
+        ) and item.change_status not in {
+            RequirementChangeStatus.CONFLICTED,
+            RequirementChangeStatus.SUPERSEDED,
+        }
         enriched_requirements.append(
             item.model_copy(
                 update={
@@ -931,6 +1086,7 @@ def prioritize_decisions(
                     "impact_reason": spec.reason,
                     "risk_if_unresolved": spec.risk_if_unresolved,
                     "decision_owner": owner_by_req_id.get(item.id, item.decision_owner),
+                    "is_future_phase": is_deferred_future,
                 }
             )
         )

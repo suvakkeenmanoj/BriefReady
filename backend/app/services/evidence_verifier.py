@@ -77,11 +77,41 @@ _CONCRETE_VISUAL_SPEC_RE = re.compile(
 
 _CONCRETE_CAPABILITY_OR_METRIC_RE = re.compile(
     r"(?:"
-    r"\b\d+(?:\.\d+)?\s*(?:ms|s|sec|seconds?|fps|px|rem|%|mb|gb|users?|employees?|customers?|patients?)\b"
-    r"|\b(?:cart|checkout|booking|appointment|search|login|sign[- ]in|dashboard|kanban|catalog|upload|"
-    r"api|export|filter|notification|sms|email|whatsapp|upi|stripe|razorpay|shipping|delivery|portfolio|"
-    r"database|postgres\w*|mysql|redis|aws|gcp|azure|vercel|render)\b"
+    r"\b\d+(?:\.\d+)?\s*(?:ms|s|sec|seconds?|minutes?|mins?|hours?|hrs?|days?|fps|px|rem|%|mb|gb|tb|rps|qps|users?|employees?|customers?|patients?|students?|concurrent)\b"
+    r"|\b(?:cart|checkout|booking|appointment|reservation|registration|enrollment|onboarding|"
+    r"search|login|sign[- ]in|dashboard|kanban|catalog|upload|audit\s+log|"
+    r"api|export|csv|pdf|filter|notification|sms|email|whatsapp|upi|stripe|razorpay|"
+    r"shipping|delivery|portfolio|database|postgres\w*|mysql|redis|aws|gcp|azure|vercel|render)\b"
     r")",
+    re.IGNORECASE,
+)
+
+_GENERAL_SUBJECTIVE_CLAIM_RE = re.compile(
+    r"\b("
+    r"(?:super\s+|ultra[- ]?|very\s+)?fast|quick|speedy|snappy|high\s+performance|low\s+latency"
+    r"|excellent\s+customer\s+service|great\s+customer\s+service|world[- ]class\s+(?:service|support)|top[- ]notch\s+(?:service|support)"
+    r"|(?:improve|improv(?:ing|ed)|boost|enhanc(?:e|ing)|increas(?:e|ing))\s+(?:operational\s+|business\s+|team\s+|workflow\s+)?efficiency"
+    r"|(?:streamlin(?:e|ing)|optimi[sz](?:e|ing))\s+(?:operations|workflows|processes)"
+    r"|seamless\s+(?:experience|workflow|process)|frictionless|delightful|robust\s+and\s+reliable|high\s+quality"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_CONCRETE_METRIC_OR_SLA_RE = re.compile(
+    r"(?:"
+    r"\b\d+(?:\.\d+)?\s*(?:ms|s|sec|seconds?|minutes?|mins?|hours?|hrs?|days?|%|rps|qps|mb|gb|concurrent|uptime)\b"
+    r"|\b(?:wcag|hipaa|gdpr|dpdp|pci[- ]?dss|iso\s*27001|sla|24/7|within\s+\d+\s+(?:hours?|minutes?|seconds?))\b"
+    r")",
+    re.IGNORECASE,
+)
+
+_CONCRETE_FEATURE_VERB_NOUN_RE = re.compile(
+    r"\b("
+    r"book(?:ing)?\s+(?:appointments?|rooms?|tickets?|visits?|slots?)"
+    r"|student\s+registration|course\s+enrollment|online\s+(?:payments?|checkout|booking|registration|application)"
+    r"|generate\s+(?:invoices?|reports?|receipts?|exports?)|export\s+(?:csv|pdf|excel|reports?|data)"
+    r"|role[- ]based\s+access|two[- ]factor|single\s+sign[- ]on"
+    r")\b",
     re.IGNORECASE,
 )
 
@@ -175,6 +205,19 @@ OUT_OF_CURRENT_SCOPE_RE = re.compile(
     r"|excluded\s+from\s+(?:the\s+)?(?:current|initial|phase\s*1|mvp|this)\s+scope"
     r"|out\s+of\s+(?:the\s+)?(?:current\s+)?scope"
     r"|outside\s+(?:the\s+)?(?:current|initial|phase\s*1|mvp|this)\s+scope"
+    r"|(?:(?:is|are|will\s+be|remains?)\s+)?(?:explicitly\s+)?(?:deferred|postponed|pushed(?:\s+back)?|moved|slated)\s+(?:until|till|to|for)\s+(?:a\s+|the\s+)?(?:future\s+phase|later\s+(?:phase|release|milestone|stage)|phase\s*2|next\s+(?:phase|release|milestone|stage)|subsequent\s+(?:phase|release|milestone)|post[- ]launch)"
+    r"|(?:will\s+be|scheduled\s+to\s+be|slated\s+to\s+be|planned\s+(?:to\s+be|for))\s+(?:implemented|built|added|introduced|released|launched)\s+(?:in|during|for|after)\s+(?:(?:a\s+|the\s+)?(?:future\s+phase|later\s+(?:phase|release|milestone|stage)|phase\s*2|next\s+(?:phase|release|milestone)|subsequent\s+(?:phase|release|milestone)|post[- ]launch|version\s*2|v2)|launch)"
+    r"|(?:(?:is|are|will\s+be)\s+)?(?:targeted|reserved|held|saved|scoped|slated|scheduled|planned)\s+(?:exclusively\s+|strictly\s+)?(?:for|to|until)\s+(?:a\s+|the\s+)?(?:future\s+phase|future\s+phases|later\s+(?:phase|release|milestone|stage)|phase\s*2|next\s+(?:phase|release|milestone|version)|subsequent\s+(?:phase|release|milestone)|post[- ]launch|version\s*2|v2)"
+    r"|(?:is|are|will\s+be)\s+(?:phase\s*2|a\s+future\s+phase|post[- ]launch\s+(?:only|scope)|in\s+(?:phase\s*2|a\s+future\s+phase|the\s+next\s+(?:phase|release|milestone)|version\s*2|v2)|for\s+(?:phase\s*2|a\s+future\s+phase|later\s+(?:phase|release)|version\s*2|v2))"
+    r"|(?:(?:we|they|our\s+team|the\s+client)\s+)?(?:plan|plans|planning|intending|intend)\s+to\s+(?:introduce|add|build|implement|release|launch)\s+(?:this|that|it|[a-z0-9][a-z0-9\s-]{1,40})\s+(?:after\s+launch|post[- ]launch|in\s+phase\s*2|in\s+(?:a\s+)?future\s+phase|in\s+(?:a\s+)?later\s+(?:phase|release)|in\s+the\s+next\s+(?:phase|release|milestone))"
+    r")\b",
+    re.IGNORECASE,
+)
+
+UNCERTAIN_FUTURE_INTENT_RE = re.compile(
+    r"\b("
+    r"haven'?t\s+(?:yet\s+)?decided|have\s+not\s+(?:yet\s+)?decided|not\s+(?:yet\s+)?(?:decided|sure)|"
+    r"undecided|uncertain|not\s+clear\s+whether|whether\s+(?:it\s+is|we\s+(?:need|want|should)|to\s+(?:add|include|build))"
     r")\b",
     re.IGNORECASE,
 )
@@ -595,6 +638,12 @@ def _has_applicable_scope_pattern(
 
     probes: list[str] = []
     for clause_list, idx, matched_clause in matched_clauses:
+        if UNCERTAIN_FUTURE_INTENT_RE.search(matched_clause) and not re.search(
+            r"\b(?:not\s+part\s+of|not\s+in|excluded\s+from|out\s+of|outside)\b[^.;\n]*\bscope\b",
+            matched_clause,
+            re.IGNORECASE,
+        ):
+            continue
         probe = _extract_scope_probe(
             matched_clause,
             pattern,
@@ -607,6 +656,12 @@ def _has_applicable_scope_pattern(
         if match_status is True:
             return True
         if match_status is False:
+            if not passage_affirmative_clauses:
+                probe_tokens = _normalize_scope_capability_tokens(probe, strip_wrapper_words=True)
+                probe_specific = probe_tokens - _GENERIC_CAPABILITY_ACTION_HEADS
+                shared_specific = probe_specific & specific_base
+                if shared_specific and not (probe_tokens & (base_tokens & _SIBLING_MODALITY_HEADS) - shared_specific):
+                    return True
             continue
         if idx == 0:
             return True
@@ -1475,6 +1530,24 @@ def _is_subjective_unactionable_design_claim(
     return bool(_UI_DESIGN_CONTEXT_RE.search(combined_all))
 
 
+def _is_subjective_unactionable_qualitative_claim(
+    candidate: ExtractedRequirementCandidate,
+    verified_evidence_items: Sequence[EvidenceItem],
+) -> bool:
+    """Return True when a CONFIRMED-proposed requirement relies only on unquantified speed, service, or efficiency claims."""
+    if _is_subjective_unactionable_design_claim(candidate, verified_evidence_items):
+        return True
+    quotes = [ev.quote for ev in verified_evidence_items if ev.quote]
+    if not quotes:
+        return False
+
+    combined_quotes = " ".join(quotes)
+    combined_all = f"{candidate.title} {candidate.description} {combined_quotes}"
+    if _CONCRETE_METRIC_OR_SLA_RE.search(combined_all) or _CONCRETE_FEATURE_VERB_NOUN_RE.search(combined_all):
+        return False
+    return bool(_GENERAL_SUBJECTIVE_CLAIM_RE.search(combined_quotes))
+
+
 def _split_mixed_domain_hosting_item(
     original_request: str,
     item: RequirementItem,
@@ -1695,12 +1768,15 @@ def verify_requirements(
                         pattern=_FUTURE_CONSIDERATION_RE,
                         strip_pattern_from_full_clause=True,
                     )
-                    if applicable_out_of_scope or applicable_future_consideration:
-                        note = (
-                            "Future-phase consideration explicitly excluded from the current project scope."
-                            if applicable_future_consideration
-                            else "Explicitly excluded from the current project scope."
-                        )
+                    if applicable_out_of_scope or applicable_future_consideration or any(
+                        UNCERTAIN_FUTURE_INTENT_RE.search(q) for q in verified_quotes
+                    ):
+                        if any(UNCERTAIN_FUTURE_INTENT_RE.search(q) for q in verified_quotes) and not applicable_out_of_scope:
+                            note = "Future possibility remains undecided and requires client clarification."
+                        elif applicable_future_consideration:
+                            note = "Future-phase consideration explicitly excluded from the current project scope."
+                        else:
+                            note = "Explicitly excluded from the current project scope."
                         verified_items.append(
                             RequirementItem(
                                 id=resolved_id,
@@ -1711,6 +1787,7 @@ def verify_requirements(
                                 evidence_status=EvidenceStatus.VERIFIED,
                                 evidence_items=verified_evidence_items,
                                 evidence_note=note,
+                                is_future_phase=bool(applicable_out_of_scope),
                             )
                         )
                     elif any(_HOSTING_UNDECIDED_CLAUSE_RE.search(q) for q in verified_quotes) or (
@@ -1779,6 +1856,24 @@ def verify_requirements(
                                         evidence_note="Downgraded from CONFIRMED: subjective design or qualitative expectation requires concrete clarification.",
                                     )
                                 )
+                            elif _is_subjective_unactionable_qualitative_claim(
+                                candidate, verified_evidence_items
+                            ):
+                                warnings.append(
+                                    f"Downgraded '{candidate.title}' ({resolved_id}) from CONFIRMED to UNCLEAR: subjective qualitative expectation requires concrete measurable criteria."
+                                )
+                                verified_items.append(
+                                    RequirementItem(
+                                        id=resolved_id,
+                                        title=candidate.title,
+                                        description=candidate.description,
+                                        status=RequirementStatus.UNCLEAR,
+                                        evidence_quote=primary_quote,
+                                        evidence_status=EvidenceStatus.VERIFIED,
+                                        evidence_items=verified_evidence_items,
+                                        evidence_note="Downgraded from CONFIRMED: subjective qualitative expectation requires concrete measurable criteria.",
+                                    )
+                                )
                             elif not _is_duplicate_domain_ownership_item(confirmed_item, verified_items):
                                 verified_items.append(confirmed_item)
             else:
@@ -1806,13 +1901,14 @@ def verify_requirements(
                     f"Rejected unverified extra quotation for '{candidate.title}' ({resolved_id}): {rejected_reason}"
                 )
             primary_quote = verified_evidence_items[0].quote
+            is_out_of_scope = _is_scope_exclusion_applicable_to_text(
+                candidate.title,
+                candidate.description,
+                [e.quote for e in verified_evidence_items],
+            )
             out_of_scope_note = (
                 "Future-phase consideration explicitly excluded from the current project scope."
-                if _is_scope_exclusion_applicable_to_text(
-                    candidate.title,
-                    candidate.description,
-                    [e.quote for e in verified_evidence_items],
-                )
+                if is_out_of_scope
                 else None
             )
             unclear_item = RequirementItem(
@@ -1824,6 +1920,7 @@ def verify_requirements(
                 evidence_status=EvidenceStatus.VERIFIED,
                 evidence_items=verified_evidence_items,
                 evidence_note=out_of_scope_note,
+                is_future_phase=is_out_of_scope,
             )
             subfacet_outcome = (
                 _split_compound_design_subfacets(
@@ -1977,7 +2074,7 @@ def verify_reclassification(
 
     # target_status == RequirementStatus.UNCLEAR
     if reverified_items:
-        return RequirementItem(
+        unclear_reverified = RequirementItem(
             id=item.id,
             title=item.title,
             description=item.description,
@@ -1990,6 +2087,9 @@ def verify_reclassification(
             decision_owner=item.decision_owner,
             parent_requirement_id=item.parent_requirement_id,
             subfacet_key=item.subfacet_key,
+        )
+        return unclear_reverified.model_copy(
+            update={"is_future_phase": _is_scope_exclusion_applicable_to_item(unclear_reverified)}
         )
 
     return RequirementItem(
@@ -2005,4 +2105,5 @@ def verify_reclassification(
         decision_owner=item.decision_owner,
         parent_requirement_id=item.parent_requirement_id,
         subfacet_key=item.subfacet_key,
+        is_future_phase=False,
     )

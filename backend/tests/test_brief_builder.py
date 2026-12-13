@@ -2113,3 +2113,258 @@ def test_chocolate_brand_subfacets_emit_client_friendly_clarification_questions(
     assert "simple" in q_by_target[by_sub["design_simplicity"].id].lower()
     assert "websites" in q_by_target[by_sub["visual_aesthetic"].id].lower()
     assert "chocolate brand" in q_by_target[by_sub["brand_guidelines"].id].lower()
+
+
+def test_generated_brief_includes_client_clarification_questions_and_excludes_developer_or_deferred() -> None:
+    """ProjectBrief Markdown renders Client Clarification Questions with severity while excluding DEVELOPER/deferred items."""
+    raw_request = (
+        "Build an online store for Madeline Chocolates to showcase dark truffles. "
+        "Customers should confirm payments later, and shipping-provider integration is deferred to a future phase."
+    )
+    payload = ExtractedAnalysisPayload(
+        requirements=[
+            ExtractedRequirementCandidate(
+                id="req-catalog",
+                title="Artisan Chocolate Catalog",
+                description="Display curated chocolate box listings.",
+                proposed_status=RequirementStatus.CONFIRMED,
+                evidence_quote="showcase dark truffles",
+                category="functional_scope",
+            ),
+            ExtractedRequirementCandidate(
+                id="req-ship-future",
+                title="Shipping-provider integration",
+                description="Automated courier API integration deferred out of Phase 1.",
+                proposed_status=RequirementStatus.CONFIRMED,
+                evidence_quote="shipping-provider integration is deferred to a future phase.",
+                category="integrations",
+            ),
+            ExtractedRequirementCandidate(
+                id="req-db-arch",
+                title="Database Engine Selection",
+                description="Select database architecture and internal ORM indexing.",
+                proposed_status=RequirementStatus.MISSING,
+                evidence_quote=None,
+            ),
+            ExtractedRequirementCandidate(
+                id="req-pay",
+                title="Checkout Payment Methods",
+                description="Accepted payment methods not finalized.",
+                proposed_status=RequirementStatus.MISSING,
+                evidence_quote=None,
+                category="payments",
+            ),
+        ],
+        clarification_questions=[],
+    )
+
+    response = build_analysis_response(raw_request, payload)
+    md = response.project_brief.rendered_markdown
+
+    assert "## Client Clarification Questions" in md
+    assert "Checkout Payment Methods" in md
+    assert "[High severity]" in md
+    assert "Which payment methods should customers be able to use" in md
+
+    # Developer implementation choice stays in Developer Implementation Notes, never Client Clarification Questions
+    assert "## Developer Implementation Notes" in md
+    assert "Database Engine Selection" in md
+    questions_section = md.split("## Client Clarification Questions", 1)[1].split("## Developer Implementation Notes", 1)[0]
+    assert "Database Engine Selection" not in questions_section
+    assert "database" not in questions_section.lower()
+
+    # Future-phase deferral stays as a scope note, not a client clarification question or deliverable
+    assert "## Future-Phase Scope Notes" in md
+    assert "Shipping-provider integration" in md
+    assert "Shipping-provider integration" not in questions_section
+    assert all(d.title != "Shipping-provider integration" for d in response.project_brief.deliverables)
+
+    # Confirming remaining decisions removes them from Client Clarification Questions
+    settled_only = build_project_brief(
+        [
+            RequirementItem(
+                id="req-catalog",
+                title="Artisan Chocolate Catalog",
+                description="Display curated chocolate box listings.",
+                status=RequirementStatus.CONFIRMED,
+                evidence_quote="showcase dark truffles",
+                evidence_status=EvidenceStatus.VERIFIED,
+            )
+        ],
+        clarification_questions=response.clarification_questions,
+    )
+    assert "## Client Clarification Questions" in settled_only.rendered_markdown
+    assert "- None." in settled_only.rendered_markdown.split("## Client Clarification Questions", 1)[1]
+
+
+def test_system_performance_usability_preserved_and_canonical_brief_sections_stay_consistent() -> None:
+    """Issues 1, 2, 3, 4: Combine 'System performance and usability' intact, reject GDPR/DPDP boilerplate on internal ops, and sync canonical ProjectBrief fields."""
+    from app.schemas import DecisionOwner, RequirementChangeStatus
+
+    original_request = (
+        "Build FactoryFlow, an internal manufacturing operations portal for plant supervisors "
+        "and operators to track work orders and machine downtime. System performance and usability "
+        "are important. Predictive OEE analytics is scheduled for Phase 2."
+    )
+    perf_quote = "System performance and usability are important."
+    perf_start = original_request.index(perf_quote)
+    perf_end = perf_start + len(perf_quote)
+
+    payload = ExtractedAnalysisPayload(
+        requirements=[
+            ExtractedRequirementCandidate(
+                id="req-work-orders",
+                title="Work Order & Downtime Tracking",
+                description="Operators and supervisors track production work orders and downtime logs.",
+                proposed_status=RequirementStatus.CONFIRMED,
+                evidence_quote="track work orders and machine downtime",
+                category="functional_scope",
+            ),
+            ExtractedRequirementCandidate(
+                id="req-perf-usability",
+                title="System performance and usability",
+                description="Clarify acceptable response speed and operator usability expectations.",
+                proposed_status=RequirementStatus.UNCLEAR,
+                evidence_quote=perf_quote,
+                category="design_ux",
+            ),
+            ExtractedRequirementCandidate(
+                id="req-sec-policy",
+                title="Company Security & Access Policies",
+                description="No specific company security policies or operator access restrictions are stated.",
+                proposed_status=RequirementStatus.MISSING,
+                evidence_quote=None,
+                category="security_privacy",
+            ),
+            ExtractedRequirementCandidate(
+                id="req-tech-csp",
+                title="CSP/CORS headers and password hashing implementation",
+                description="Select internal security middleware and password hashing parameters.",
+                proposed_status=RequirementStatus.MISSING,
+                evidence_quote=None,
+                category="security_privacy",
+            ),
+            ExtractedRequirementCandidate(
+                id="req-future-oee",
+                title="Predictive OEE Analytics",
+                description="Forecast downtime in Phase 2.",
+                proposed_status=RequirementStatus.CONFIRMED,
+                evidence_quote="Predictive OEE analytics is scheduled for Phase 2.",
+                category="functional_scope",
+            ),
+        ],
+        clarification_questions=[
+            ExtractedClarificationCandidate(
+                question="What response-time target and usability standard should System performance and usability meet?",
+                target_item_id="req-perf-usability",
+                target_status=RequirementStatus.UNCLEAR,
+                rationale="Clarify operator expectations.",
+            ),
+            ExtractedClarificationCandidate(
+                question="Are there specific privacy laws or company security rules this application must follow (for example, GDPR, DPDP, or extra staff login verification codes)?",
+                target_item_id="req-sec-policy",
+                target_status=RequirementStatus.MISSING,
+                rationale="Speculative boilerplate that should be replaced.",
+            ),
+            ExtractedClarificationCandidate(
+                question="Which password hashing algorithm should we configure?",
+                target_item_id="req-tech-csp",
+                target_status=RequirementStatus.MISSING,
+                rationale="Developer implementation detail.",
+            ),
+            ExtractedClarificationCandidate(
+                question="Should Phase 2 OEE run weekly?",
+                target_item_id="req-future-oee",
+                target_status=RequirementStatus.UNCLEAR,
+                rationale="Deferred.",
+            ),
+        ],
+    )
+
+    response = build_analysis_response(original_request, payload)
+
+    # 1) "System performance and usability" remains a SINGLE combined requirement with exact untouched offsets
+    perf_items = [r for r in response.requirements if "performance and usability" in r.title.casefold()]
+    assert len(perf_items) == 1
+    perf_item = perf_items[0]
+    assert perf_item.id == "req-perf-usability"
+    assert perf_item.status == RequirementStatus.UNCLEAR
+    assert perf_item.subfacet_key is None
+    assert perf_item.evidence_quote == perf_quote
+    assert perf_item.evidence_items[0].start_offset == perf_start
+    assert perf_item.evidence_items[0].end_offset == perf_end
+    assert sum(1 for q in response.clarification_questions if q.target_item_id == "req-perf-usability") == 1
+
+    # 2) Speculative GDPR/DPDP/verification-code question was rejected; context-aware policy & operating-env questions generated
+    from app.services.completeness import evaluate_completeness
+
+    cat_map = {
+        "req-work-orders": "functional_scope",
+        "req-perf-usability": "design_ux",
+        "req-sec-policy": "security_privacy",
+        "req-tech-csp": "security_privacy",
+        "req-future-oee": "functional_scope",
+    }
+    comp = evaluate_completeness(
+        original_request=original_request,
+        verified_requirements=response.requirements,
+        category_by_id=cat_map,
+    )
+    full_qs, _ = build_clarification_questions(
+        requirements=comp.requirements,
+        candidates=payload.clarification_questions,
+        suggested_questions=comp.suggested_questions,
+        category_by_id=cat_map,
+        original_request=original_request,
+    )
+
+    sec_q = next(q for q in full_qs if q.target_item_id == "req-sec-policy")
+    assert "gdpr" not in sec_q.question.casefold()
+    assert "dpdp" not in sec_q.question.casefold()
+    assert "verification code" not in sec_q.question.casefold()
+    assert "company security policies" in sec_q.question.casefold()
+
+    # 3) Missing operating environment is detected alongside "System performance and usability"
+    ux_gap_q = next(q for q in full_qs if q.target_item_id == "req-gap-design_ux")
+    assert "office desktop computers" in ux_gap_q.question.casefold()
+    assert "factory-floor terminals" in ux_gap_q.question.casefold()
+
+    # 4) Canonical ProjectBrief structured sections match rendered_markdown and exclude developer/future-phase questions
+    full_brief = build_project_brief(
+        comp.requirements,
+        category_by_id=cat_map,
+        clarification_questions=full_qs,
+    )
+    assert any("Work Order & Downtime Tracking" in entry for entry in full_brief.confirmed_scope)
+    assert any("Predictive OEE Analytics" in entry for entry in full_brief.future_phase_scope)
+    assert any("CSP/CORS headers" in entry for entry in full_brief.developer_notes)
+    assert any("company security policies" in entry.casefold() for entry in full_brief.client_clarification_questions)
+    assert all("hashing algorithm" not in entry.casefold() for entry in full_brief.client_clarification_questions)
+    assert all("phase 2 oee" not in entry.casefold() for entry in full_brief.client_clarification_questions)
+    assert [d.title for d in full_brief.deliverables] == ["Work Order & Downtime Tracking"]
+
+    assert "## Future-Phase Scope Notes" in full_brief.rendered_markdown
+    assert "## Developer Implementation Notes" in full_brief.rendered_markdown
+    assert "## Client Clarification Questions" in full_brief.rendered_markdown
+    assert "## Deliverables Checklist" in full_brief.rendered_markdown
+
+    # 5) Superseded items populate ProjectBrief.superseded_scope + Markdown heading consistently
+    superseded_req = RequirementItem(
+        id="req-removed-barcode",
+        title="Barcode Label Printing",
+        description="Barcode printing excluded after scoping review.",
+        status=RequirementStatus.CONFIRMED,
+        evidence_quote="Barcode label printing was removed from scope.",
+        evidence_status=EvidenceStatus.VERIFIED,
+        change_status=RequirementChangeStatus.SUPERSEDED,
+        decision_owner=DecisionOwner.CLIENT,
+    )
+    reconciled_brief = build_project_brief(
+        [*comp.requirements, superseded_req],
+        category_by_id=cat_map,
+        clarification_questions=full_qs,
+    )
+    assert any("Barcode Label Printing" in item for item in reconciled_brief.superseded_scope)
+    assert all("Barcode Label Printing" not in item for item in reconciled_brief.confirmed_scope)
+    assert "## Superseded / Removed from Scope" in reconciled_brief.rendered_markdown
+    assert "Barcode Label Printing" in reconciled_brief.rendered_markdown.split("## Superseded / Removed from Scope", 1)[1]

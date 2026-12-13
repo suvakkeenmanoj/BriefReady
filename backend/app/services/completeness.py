@@ -12,7 +12,10 @@ from app.schemas.brief import (
     RequirementItem,
     RequirementStatus,
 )
-from app.services.evidence_verifier import OUT_OF_CURRENT_SCOPE_RE
+from app.services.evidence_verifier import (
+    OUT_OF_CURRENT_SCOPE_RE,
+    _is_scope_exclusion_applicable_to_item,
+)
 
 # --- Domain & Context Applicability Patterns ---
 
@@ -41,8 +44,113 @@ _COMPARATIVE_REFERENCE_RE = re.compile(
 
 _NON_PHYSICAL_DELIVERY_PHRASE_RE = re.compile(
     r"\b("
-    r"(?:project|software|service|system|application|solution|feature|continuous|milestone|on[- ]time|sprint|agile|saas)\s+deliver(?:y|ies)"
-    r"|deliver(?:y|ies)\s+(?:timeline|schedule|date|milestone|milestones|pipeline|phase|cadence|model)"
+    r"(?:project|software|service|system|application|solution|feature|continuous|milestone|on[- ]time|sprint|agile|saas|"
+    r"care|patient|clinical|course|lecture|training|curriculum|educational|content|digital|report|data|document|value|consulting|engagement|grant|research|benefit|public\s+service)\s+deliver(?:y|ies)"
+    r"|deliver(?:y|ies)\s+(?:timeline|schedule|date|milestone|milestones|pipeline|phase|cadence|model|standards?)"
+    r"|(?:work|lab|laboratory|change|court|purchase|manufacturing|production|repair|maintenance|batch|inspection|service|shift)\s+orders?"
+    r"|(?:outbound|warehouse|factory|plant|production)\s+(?:shipment|shipping|freight|dispatch)\s+(?:schedules?|manifests?|logs?|records?|metrics?|tracking)"
+    r"|shipping\s+(?:schedules?|manifests?|docks?)"
+    r"|(?:finished\s+(?:goods|products)|raw\s+materials|batch\s+products|manufactured\s+(?:goods|products))"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_CONSUMER_STOREFRONT_RE = re.compile(
+    r"\b("
+    r"e-?commerce|online\s+(?:[a-z]+\s+)?(?:store|shop|bookstore|marketplace)|shopify|woocommerce|"
+    r"shopping\s+cart|add\s+to\s+cart|guest\s+checkout|customer\s+checkout|buy\s+online|"
+    r"sell\s+(?:[a-z]+\s+){0,3}online|online\s+ordering|accept\s+orders\s+online"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_MANUFACTURING_SIGNAL_RE = re.compile(
+    r"\b("
+    r"manufacturing|factory|shop[- ]floor|production\s+(?:floor|line|lines|orders?|runs?|batches?|schedule|schedules|tracking|metrics?|monitoring)|"
+    r"assembly\s+line|plant\s+(?:operators?|managers?|supervisors?|floor|operations?)|"
+    r"oee\b|mes\b|cnc\b|work\s+orders?|raw\s+materials?|scrap\s+rate|equipment\s+downtime|line\s+downtime|"
+    r"machine\s+(?:telemetry|status|downtime)|quality\s+(?:control|inspection|inspections?)|shift\s+handover"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_LOGISTICS_SIGNAL_RE = re.compile(
+    r"\b("
+    r"logistics|fleet\s+(?:dispatch|management|tracking|portal)|freight|waybill|bill\s+of\s+lading|"
+    r"route\s+optimization|shipment\s+tracking|dispatchers?|dispatch\s+portal"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_EDUCATION_SIGNAL_RE = re.compile(
+    r"\b("
+    r"education(?:al)?|e-?learning|lms\b|university|college|school|students?|learners?|"
+    r"instructors?|faculty|courses?|curriculum|assignments?|grading|grades|ferpa|attendance\s+recording"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_FINANCE_SIGNAL_RE = re.compile(
+    r"\b("
+    r"fintech|banking|bank\b|loan(?:s|\s+underwriting)|borrowers?|mortgage|kyc|aml|sox|glba|finra|"
+    r"general\s+ledger|underwriting|credit\s+scoring"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_HOSPITALITY_SIGNAL_RE = re.compile(
+    r"\b(hospitality|hotel|resort|front[- ]desk|housekeeping|guest\s+check[- ]in|room\s+reservation|tour\s+guides?)\b",
+    re.IGNORECASE,
+)
+
+_CONSTRUCTION_SIGNAL_RE = re.compile(
+    r"\b(construction|building\s+permits?|site\s+inspection|contractors?|building\s+inspectors?|real\s+estate|property\s+management)\b",
+    re.IGNORECASE,
+)
+
+_GOVERNMENT_SIGNAL_RE = re.compile(
+    r"\b(municipal|citizen\s+portal|civic\s+services?|public\s+sector|government\s+(?:portal|services)|caseworkers?|fedramp)\b",
+    re.IGNORECASE,
+)
+
+_RESEARCH_CONSULTING_SIGNAL_RE = re.compile(
+    r"\b(principal\s+investigators?|grant\s+review|research\s+portal|irb\b|scientific\s+workflow|consulting\s+engagement)\b",
+    re.IGNORECASE,
+)
+
+_MARKETING_SIGNAL_RE = re.compile(
+    r"\b(advertising\s+campaign|marketing\s+campaign|campaign\s+analytics|ad\s+spend|media\s+spend|creative\s+assets)\b",
+    re.IGNORECASE,
+)
+
+_DEVICE_ENVIRONMENT_CONFIRMED_RE = re.compile(
+    r"\b("
+    r"desktops?(?:\s+(?:computers?|browsers?|terminals?|workstations?))?|laptops?|workstations?|"
+    r"office\s+(?:computers?|pcs?)|company\s+(?:computers?|devices?|pcs?|tablets?)|"
+    r"tablets?|ipads?|mobile\s+(?:phones?|devices?|browsers?)|smartphones?|cell\s+phones?|phones?\s+and\s+desktops?|"
+    r"handheld\s+(?:devices?|scanners?|terminals?)|field\s+(?:tablets?|devices?)|"
+    r"consultation\s+rooms?|reception\s+desks?|classroom\s+computers?|site\s+offices?|"
+    r"barcode\s+scanners?|scanners?|kiosks?|shop[- ]floor\s+(?:terminals?|tablets?)|"
+    r"(?:shared\s+)?(?:factory[- ]floor\s+|warehouse\s+)?terminals?|browser[- ]only|web\s+browsers?|on[- ]site\s+monitors?"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_OPERATING_ENV_OR_DEVICE_GAP_RE = re.compile(
+    r"\b("
+    r"operating\s+environment|target\s+devices?|devices?|workstations?|terminals?|"
+    r"desktops?|laptops?|tablets?|ipads?|handheld|kiosks?|scanners?|mobile|phones?|"
+    r"browsers?|screen\s+(?:sizes?|resolution)|wcag|ada\b|accessibility|screen\s*readers?"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_CONSUMER_BRAND_OR_VISUAL_REQUEST_RE = re.compile(
+    r"\b("
+    r"brand(?:ing)?|logo|brand\s+(?:colors?|identity|guidelines?|assets?)|"
+    r"visual\s+(?:style|identity|aesthetic|design|direction|theme)|"
+    r"marketing\s+(?:site|website)|look\s+and\s+feel|colou?r\s+(?:palette|scheme)|"
+    r"typography|attractive\s+design|modern\s+(?:ui|aesthetic|design)|figma|wireframes?|button\s+colou?r"
     r")\b",
     re.IGNORECASE,
 )
@@ -130,9 +238,10 @@ _CLI_MULTI_USER_TRIGGER_RE = re.compile(
 
 _REGULATED_COMPLIANCE_RE = re.compile(
     r"\b("
-    r"hipaa|gdpr|dpdp|pci[- ]?dss|soc\s*2|iso\s*27001|ferpa|coppa|compliance|regulatory|"
-    r"audit\s+log(?:s|ging)?|consent\s+records?|patient\s+(?:data|records?|privacy)|medical\s+records?|"
-    r"kyc|aml|financial\s+regulations?|data\s+retention"
+    r"hipaa|gdpr|dpdp|pci[- ]?dss|soc\s*2|iso\s*27001|ferpa|coppa|sox|glba|finra|fedramp|osha|irb|"
+    r"compliance|regulatory|audit\s+log(?:s|ging)?|consent\s+records?|"
+    r"patient\s+(?:data|records?|privacy)|medical\s+records?|student\s+records?|citizen\s+records?|"
+    r"kyc|aml|anti[- ]money\s+laundering|financial\s+regulations?|banking\s+compliance|data\s+retention|phi\b"
     r")\b",
     re.IGNORECASE,
 )
@@ -152,14 +261,21 @@ _BOOKING_DOMAIN_RE = re.compile(
 )
 
 _INTERNAL_TOOL_DOMAIN_RE = re.compile(
-    r"\b(internal\s+(?:tool|portal|app|application|dashboard|system|inventory|field)|attendance|leave\s+tracking|hr\s+management|employees?|warehouse\s+staff|field\s+technicians?)\b",
+    r"\b("
+    r"internal\s+(?:tool|portal|app|application|dashboard|system|inventory|field|operations?)"
+    r"|operations\s+(?:portal|dashboard|system|platform|app)|attendance|leave\s+tracking|hr\s+management"
+    r"|employees?|warehouse\s+staff|field\s+technicians?"
+    r"|manufacturing|factory|shop[- ]floor|production\s+(?:floor|line|lines|orders?|runs?|monitoring)|plant\s+(?:operators?|managers?|supervisors?|operations?)"
+    r")\b",
     re.IGNORECASE,
 )
 
 _HIGH_SECURITY_EXPOSURE_RE = re.compile(
     r"\b("
-    r"patient|medical|health|hipaa|gdpr|dpdp|pci|kyc|sso|mfa|2fa|two[- ]factor|rbac|"
-    r"multi[- ]tenant|role[- ]based|credit\s+cards?|bank\s+account|pii|sensitive\s+data"
+    r"patient|medical|health|hipaa|gdpr|dpdp|pci|ferpa|sox|glba|fedramp|kyc|aml|"
+    r"sso|mfa|2fa|two[- ]factor|rbac|multi[- ]tenant|role[- ]based|"
+    r"credit\s+cards?|bank\s+account|financial\s+(?:transactions?|accounts?|ledgers?)|"
+    r"taxpayer|citizen\s+records?|student\s+records?|pii|phi\b|sensitive\s+data"
     r")\b",
     re.IGNORECASE,
 )
@@ -283,7 +399,13 @@ _TENTATIVE_INTEGRATION_RE = re.compile(
 )
 
 _CONCRETE_SECURITY_RE = re.compile(
-    r"\b(gdpr|hipaa|pci[- ]dss|dpdp|soc\s*2|iso\s*27001|sso|saml|2fa|mfa|oauth\s*2|rbac)\b",
+    r"\b("
+    r"gdpr|hipaa|pci[- ]?dss|dpdp|soc\s*2|iso\s*27001|ferpa|coppa|sox|glba|finra|fedramp|"
+    r"sso|saml|2fa|mfa|oauth\s*2|rbac|"
+    r"internal\s+(?:company\s+)?network\s+only|on[- ]premise\s+network|badge\s+(?:access|login|sign[- ]in)|"
+    r"(?:follow|follows|under|using)\s+(?:our|the|existing|company)\s+(?:internal\s+)?(?:security|privacy|access|it)\s+(?:policies|policy|rules)|"
+    r"no\s+(?:special|extra|additional)\s+(?:compliance|regulatory|privacy)\s+(?:laws|rules|requirements)"
+    r")\b",
     re.IGNORECASE,
 )
 
@@ -294,19 +416,27 @@ _CONCRETE_MAINTENANCE_RE = re.compile(
     r"|annual\s+maintenance(?:\s+contract)?|\bamc\b"
     r"|maintenance\s+(?:retainer|contract|plan|agreement|sla|arrangements?|window)"
     r"|monthly\s+retainer"
-    r"|support\s+(?:retainer|sla|plan|contract)"
+    r"|support\s+(?:retainer|sla|plan|contract|hours)"
     r"|bug[- ]?fix(?:ing|es)?\s+(?:and\s+)?(?:support|maintenance|sla)"
     r"|operational\s+support"
     r"|technical\s+support\s+(?:retainer|sla|plan|after\s+launch)"
     r"|\bsla\b|\bwarranty\b"
     r"|handover(?:\s+and\s+training)?"
-    r"|(?:in[- ]house|internal)\s+(?:team|staff)\s+(?:will\s+)?maintain"
+    r"|(?:in[- ]house|internal|client)\s+(?:it\s+|ops\s+|operations\s+)?(?:team|staff)\s+(?:will\s+)?(?:maintain|manage|handle|update|run)"
+    r"|handled\s+in[- ]house\s+(?:after|post[- ]?)\s*launch"
+    r"|\d+[- ](?:month|year)\s+(?:post[- ]launch\s+)?(?:support|maintenance|warranty)"
     r")\b",
     re.IGNORECASE,
 )
 
 _CONCRETE_ACCEPTANCE_RE = re.compile(
-    r"\b(acceptance\s+criteria|definition\s+of\s+done|lighthouse\s+score|wcag\s+aa|sub-\d+\s*ms)\b",
+    r"\b("
+    r"acceptance\s+criteria|definition\s+of\s+done|lighthouse\s+score|wcag\s+aa|sub-\d+\s*ms"
+    r"|(?:uat|client|stakeholder|compliance|security|regulatory|clinical|qa)\s+(?:approval|sign[- ]off|audit|clearance)"
+    r"|sign[- ]off\s+(?:from|by)\s+[a-z0-9\s-]{2,35}"
+    r"|passing\s+(?:all\s+)?(?:uat|acceptance|security|compliance|load|performance)\s+(?:tests?|checks?|scenarios?|audits?)"
+    r"|\d+(?:\.\d+)?%\s+uptime|zero\s+(?:critical|severity[- ]1|blocker)\s+(?:bugs|defects|issues)"
+    r")\b",
     re.IGNORECASE,
 )
 
@@ -414,12 +544,16 @@ _OPERATIONAL_ROLE_GROUPS: tuple[re.Pattern[str], ...] = (
     _GUEST_CHECKOUT_RE,
     re.compile(r"\b(?:employees?|staff\s+members?)\b.{0,35}\b(?:submit|check\s*in|portal|account|role|request)\b|\b(?:employee|staff)\s+(?:portal|account|role)\b", re.IGNORECASE),
     re.compile(r"\b(?:line\s+managers?|finance\s+managers?|managers?|approvers?)\b.{0,40}\b(?:approve|approval|review|portal|role|access)\b|\b(?:approvals?|procurement|review|transfers?)\b.{0,65}\b(?:finance\s+managers?|line\s+managers?|department\s+managers?)\b", re.IGNORECASE),
-    re.compile(r"\b(?:warehouse\s+(?:clerks?|staff|operators?)|inventory\s+(?:clerks?|staff))\b.{0,45}\b(?:manage|handle|process|update|transfers?|stock|portal|access|role)\b|\b(?:procurement|stock|inventory|warehouse|manage|transfers?|approvals?|portal|access|roles?)\b.{0,75}\b(?:warehouse\s+(?:clerks?|staff|operators?)|inventory\s+(?:clerks?|staff))\b", re.IGNORECASE),
-    re.compile(r"\b(?:doctors?|clinicians?|practitioners?|receptionists?)\b.{0,35}\b(?:portal|dashboard|panel|login|account|role|access|manage)\b", re.IGNORECASE),
-    re.compile(r"\b(?:patients?|students?|instructors?)\b.{0,35}\b(?:portal|dashboard|panel|login|account|role|access)\b", re.IGNORECASE),
+    re.compile(r"\b(?:warehouse\s+(?:clerks?|staff|operators?)|inventory\s+(?:clerks?|staff)|plant\s+operators?|factory\s+(?:workers?|operators?)|field\s+technicians?)\b.{0,45}\b(?:manage|handle|process|update|transfers?|stock|portal|access|role|inspect|dispatch|schedule|log|track|submit|record|perform)\b|\b(?:procurement|stock|inventory|warehouse|work\s+orders?|transfers?|portal|access|roles?|inspections?|dispatch)\b.{0,75}\b(?:warehouse\s+(?:clerks?|staff|operators?)|inventory\s+(?:clerks?|staff)|plant\s+operators?|factory\s+(?:workers?|operators?))\b", re.IGNORECASE),
+    re.compile(r"\b(?:line\s+supervisors?|plant\s+managers?|shift\s+(?:leads?|supervisors?)|quality\s+inspectors?|dispatchers?|fleet\s+managers?)\b.{0,45}\b(?:manage|handle|approve|review|update|inspect|dispatch|schedule|track|supervise|oversee|access|role)\b|\b(?:work\s+orders?|quality\s+inspections?|equipment\s+repairs?|transfers?|approvals?|dispatch)\b.{0,75}\b(?:line\s+supervisors?|plant\s+managers?|shift\s+(?:leads?|supervisors?)|quality\s+inspectors?|dispatchers?|fleet\s+managers?)\b", re.IGNORECASE),
+    re.compile(r"\b(?:doctors?|clinicians?|practitioners?|nurses?|receptionists?)\b.{0,35}\b(?:portal|dashboard|panel|login|account|role|access|manage|review|schedule)\b", re.IGNORECASE),
+    re.compile(r"\b(?:patients?|students?|learners?|applicants?|trainees?)\b.{0,35}\b(?:portal|dashboard|panel|login|account|role|access|register|enroll|submit)\b", re.IGNORECASE),
+    re.compile(r"\b(?:instructors?|teachers?|faculty|registrars?|researchers?|investigators?|lab\s+technicians?)\b.{0,35}\b(?:portal|dashboard|panel|login|account|role|access|manage|review|grade|record)\b", re.IGNORECASE),
+    re.compile(r"\b(?:loan\s+officers?|underwriters?|compliance\s+officers?|auditors?|borrowers?|caseworkers?|citizens?|claimants?)\b.{0,40}\b(?:portal|dashboard|panel|login|account|role|access|approve|review|submit|file)\b", re.IGNORECASE),
+    re.compile(r"\b(?:guests?|tenants?|property\s+managers?|contractors?|site\s+inspectors?|front[- ]desk)\b.{0,40}\b(?:portal|dashboard|panel|login|account|role|access|book|check[- ]in|manage|inspect|submit)\b", re.IGNORECASE),
     re.compile(r"\b(?:kitchen\s+partners?|restaurant\s+partners?|vendors?|sellers?|merchants?)\b.{0,45}\b(?:portal|dashboard|panel|login|account|role|access|update|menus?|manage|accept|orders?)\b", re.IGNORECASE),
     re.compile(r"\b(?:delivery\s+riders?|riders?|drivers?|dog\s+walkers?|walkers?)\b.{0,45}\b(?:portal|dashboard|panel|view|app(?:\s+mode)?|assignment|accept|share|gps|deliver|login|account|role|access)\b", re.IGNORECASE),
-    re.compile(r"\b(?:editor|viewer|moderator)\s+(?:roles?|access|permissions?)\b|\b(?:editors?|viewers?)\b.{0,20}\b(?:roles?|permissions?)\b", re.IGNORECASE),
+    re.compile(r"\b(?:editor|viewer|moderator|reviewer|contributor)\s+(?:roles?|access|permissions?)\b|\b(?:editors?|viewers?|reviewers?|contributors?)\b.{0,20}\b(?:roles?|permissions?)\b", re.IGNORECASE),
 )
 
 _MARKETPLACE_PARTNER_OR_PROVIDER_RE = re.compile(
@@ -472,7 +606,9 @@ _HOSTING_REQ_RE = re.compile(
 )
 
 _SECURITY_REQ_RE = re.compile(
-    r"\b(security|privacy|compliance|gdpr|hipaa|pci|dpdp|soc\s*2|iso\s*27001|2fa|mfa|sso|oauth|encryption|audit\s+log|data\s+retention|pii)\b",
+    r"\b(security|privacy|compliance|gdpr|hipaa|pci|dpdp|dpia|ferpa|coppa|sox|glba|finra|fedramp|"
+    r"kyc|aml|soc\s*2|iso\s*27001|2fa|mfa|sso|oauth|encryption|audit\s+log|data\s+retention|pii|"
+    r"access\s+restrictions?|company\s+security|data[- ]handling)\b",
     re.IGNORECASE,
 )
 
@@ -523,13 +659,13 @@ _NON_PAYMENT_INTEGRATION_RE = re.compile(
     r"|(?:integrat(?:e|es|ed|ing)|connect(?:s|ed|ing)?|sync(?:s|ed|ing)?|external|third[- ]party|existing)\s+(?:(?:with|to|into)\s+)?(?:[a-z0-9_-]+\s+){0,3}(?:crm|erp|analytics|accounting|inventory|calendar)"
     r"|salesforce|hubspot|zoho|quickbooks|xero|sap(?:\s+(?:erp|accounting))?(?:\s+(?:api|integration|sync))?|tally"
     r"|google\s+analytics|ga4|mixpanel|posthog|segment|amplitude"
-    r"|smtp|sendgrid|mailgun|postmark|mailchimp|email\s+(?:alert|notification|confirmation)s?"
+    r"|smtp|sendgrid|mailgun|postmark|mailchimp|email\s+(?:alert|notification|confirmation)s?|(?:(?:order|booking|payment|delivery|dispatch)\s+)?confirmation\s+emails?|transactional\s+emails?|email\s+receipts?"
     r"|twilio|whatsapp(?:\s+(?:business|cloud))?\s+(?:(?:order|booking|delivery|status|payment)\s+)?(?:notifications?|alerts?|messages?|confirmations?|updates?|api|integration)"
     r"|firebase(?:\s+(?:push\s+)?notifications?|\s+cloud\s+messaging|\s+integration)?"
     r"|push\s+notifications?\s+(?:via|with|using)\s+(?:firebase|fcm|onesignal|apns)"
     r"|sms\s+(?:notifications?|alerts?|gateway|api)"
     r"|slack\s+(?:notifications?|integration|alerts?)|microsoft\s+teams|google\s+calendar"
-    r"|courier\s+api|shiprocket|delhivery|zapier"
+    r"|courier\s+api|shiprocket|delhivery|zapier|(?:shipping|carrier|delivery|courier)[- ]provider(?:\s+(?:api|apis|integration|integrations|sync))?"
     r"|(?:external|third[- ]party)\s+(?:system\s+)?(?:integrations?|apis?|services?|notifications?)"
     r")\b",
     re.IGNORECASE,
@@ -638,6 +774,10 @@ class ProjectContextProfile:
     accessibility_critical: bool
     financial_transactional: bool
     high_security_exposure: bool
+    industry_sector: str = "general"
+    domain_confidence: Literal["HIGH", "MEDIUM", "LOW"] = "MEDIUM"
+    is_internal_operations: bool = False
+    operating_environment_specified: bool = False
 
 
 @dataclass(frozen=True)
@@ -724,6 +864,9 @@ _EXCLUDED_CAPABILITY_OBJECT_PHRASE = (
     r"|payments?|checkout|billing|subscriptions?"
     r"|stripe|razorpay|paypal|upi|cash\s+on\s+delivery"
     r"|deliver(?:y|ies)|shipping|fulfil?lment|logistics|courier"
+    r"|shipping[- ]provider(?:\s+integration)?|accounting(?:\s+software)?(?:\s+integration)?"
+    r"|sms(?:\s+(?:notifications?|alerts?|messages?|gateway|api))?"
+    r"|(?:email|order|push|whatsapp)\s+notifications?"
     r"|google\s+analytics|analytics|integrations?)"
 )
 
@@ -951,6 +1094,35 @@ def build_project_context_profile(
         "general",
     ] = "general"
 
+    stripped_delivery_text = _strip_non_commerce_subject_mentions(
+        _strip_non_physical_delivery(active_text)
+    )
+    has_consumer_storefront = bool(_CONSUMER_STOREFRONT_RE.search(active_text))
+    has_retail_checkout_signal = bool(
+        _DELIVERY_ZONES_RE.search(active_text)
+        or _DELIVERY_CHARGES_RE.search(active_text)
+        or re.search(
+            r"\b(?:checkout|cash\s+on\s+delivery|shopping\s+cart|add\s+to\s+cart|sell\s+(?:products|goods|items|chocolates?|cakes?|merchandise))\b",
+            active_text,
+            re.IGNORECASE,
+        )
+    )
+    is_manufacturing = bool(_MANUFACTURING_SIGNAL_RE.search(active_text))
+    is_logistics = bool(_LOGISTICS_SIGNAL_RE.search(active_text))
+    is_education = bool(_EDUCATION_SIGNAL_RE.search(active_text))
+    is_finance = bool(_FINANCE_SIGNAL_RE.search(active_text))
+    is_hospitality = bool(_HOSPITALITY_SIGNAL_RE.search(active_text))
+    is_construction = bool(_CONSTRUCTION_SIGNAL_RE.search(active_text))
+    is_government = bool(_GOVERNMENT_SIGNAL_RE.search(active_text))
+    is_research = bool(_RESEARCH_CONSULTING_SIGNAL_RE.search(active_text))
+    is_marketing = bool(_MARKETING_SIGNAL_RE.search(active_text))
+
+    is_internal_ops = bool(
+        (_INTERNAL_TOOL_DOMAIN_RE.search(active_text) or is_manufacturing)
+        and not has_consumer_storefront
+        and not has_retail_checkout_signal
+    )
+
     if _FOOD_DELIVERY_MARKETPLACE_RE.search(active_text):
         domain = "food_delivery"
     elif _HEALTHCARE_SIGNAL_RE.search(active_text):
@@ -961,23 +1133,110 @@ def build_project_context_profile(
         domain = "portfolio"
     elif _SAAS_SUBSCRIPTION_RE.search(active_text):
         domain = "saas"
-    elif _PHYSICAL_DELIVERY_TRIGGER_RE.search(_strip_non_commerce_subject_mentions(_strip_non_physical_delivery(active_text))) or _COMMERCE_PAYMENT_TRIGGER_RE.search(active_text):
+    elif is_internal_ops:
+        domain = "internal_tool"
+    elif (
+        _PHYSICAL_DELIVERY_TRIGGER_RE.search(stripped_delivery_text)
+        or _COMMERCE_PAYMENT_TRIGGER_RE.search(active_text)
+    ):
         if _BOOKING_DOMAIN_RE.search(active_text):
             domain = "booking"
-        else:
+        elif (
+            has_consumer_storefront
+            or has_retail_checkout_signal
+            or (
+                _COMMERCE_PAYMENT_TRIGGER_RE.search(active_text)
+                and not (is_manufacturing or is_education or is_government or is_research or is_construction or is_finance)
+            )
+            or (
+                _PHYSICAL_DELIVERY_TRIGGER_RE.search(stripped_delivery_text)
+                and not (is_manufacturing or is_logistics or is_education or is_government or is_research)
+            )
+        ):
             domain = "ecommerce"
+        elif _INTERNAL_TOOL_DOMAIN_RE.search(active_text):
+            domain = "internal_tool"
     elif _INTERNAL_TOOL_DOMAIN_RE.search(active_text):
         domain = "internal_tool"
     elif _BOOKING_DOMAIN_RE.search(active_text):
         domain = "booking"
 
+    if domain == "food_delivery":
+        industry_sector = "food_delivery"
+    elif domain == "healthcare":
+        industry_sector = "healthcare"
+    elif domain == "api_cli":
+        industry_sector = "api_cli"
+    elif domain == "portfolio":
+        industry_sector = "portfolio"
+    elif is_manufacturing and not has_consumer_storefront:
+        industry_sector = "manufacturing"
+    elif is_education and not has_consumer_storefront:
+        industry_sector = "education"
+    elif is_finance and not has_consumer_storefront:
+        industry_sector = "finance"
+    elif is_government and not has_consumer_storefront:
+        industry_sector = "government"
+    elif is_construction and not has_consumer_storefront:
+        industry_sector = "construction"
+    elif is_hospitality and not has_consumer_storefront:
+        industry_sector = "hospitality"
+    elif is_research and not has_consumer_storefront:
+        industry_sector = "research"
+    elif is_marketing and not has_consumer_storefront:
+        industry_sector = "marketing"
+    elif is_logistics and not has_consumer_storefront and domain != "ecommerce":
+        industry_sector = "logistics"
+    else:
+        industry_sector = domain
+
+    sector_pattern_map: dict[str, re.Pattern[str]] = {
+        "manufacturing": _MANUFACTURING_SIGNAL_RE,
+        "healthcare": _HEALTHCARE_SIGNAL_RE,
+        "education": _EDUCATION_SIGNAL_RE,
+        "finance": _FINANCE_SIGNAL_RE,
+        "hospitality": _HOSPITALITY_SIGNAL_RE,
+        "construction": _CONSTRUCTION_SIGNAL_RE,
+        "government": _GOVERNMENT_SIGNAL_RE,
+        "research": _RESEARCH_CONSULTING_SIGNAL_RE,
+        "marketing": _MARKETING_SIGNAL_RE,
+        "logistics": _LOGISTICS_SIGNAL_RE,
+        "ecommerce": _CONSUMER_STOREFRONT_RE,
+        "food_delivery": _FOOD_DELIVERY_MARKETPLACE_RE,
+        "saas": _SAAS_SUBSCRIPTION_RE,
+        "portfolio": _PORTFOLIO_SIGNAL_RE,
+        "internal_tool": _INTERNAL_TOOL_DOMAIN_RE,
+        "api_cli": _LOCAL_CLI_OR_LIBRARY_RE,
+        "booking": _BOOKING_DOMAIN_RE,
+    }
+    sector_pat = sector_pattern_map.get(industry_sector)
+    signal_hits = len(sector_pat.findall(active_text)) if sector_pat is not None else 0
+    if industry_sector == "general":
+        domain_confidence: Literal["HIGH", "MEDIUM", "LOW"] = "LOW"
+    elif signal_hits >= 2 or (
+        industry_sector in {"ecommerce", "healthcare", "manufacturing", "saas", "food_delivery", "api_cli", "portfolio"}
+        and signal_hits >= 1
+    ):
+        domain_confidence = "HIGH"
+    else:
+        domain_confidence = "MEDIUM"
+
+    operating_environment_specified = bool(_DEVICE_ENVIRONMENT_CONFIRMED_RE.search(full_text))
+
     regulated_compliance = bool(_REGULATED_COMPLIANCE_RE.search(full_text) or domain == "healthcare")
     accessibility_critical = bool(_ACCESSIBILITY_CRITICAL_RE.search(full_text))
-    financial_transactional = bool(_COMMERCE_PAYMENT_TRIGGER_RE.search(active_text))
+    financial_transactional = bool(
+        domain in {"ecommerce", "food_delivery", "saas", "booking"}
+        or (
+            _COMMERCE_PAYMENT_TRIGGER_RE.search(active_text)
+            and not is_internal_ops
+        )
+    )
     high_security_exposure = bool(
         regulated_compliance
         or _HIGH_SECURITY_EXPOSURE_RE.search(full_text)
         or domain in {"healthcare", "saas"}
+        or industry_sector == "finance"
     )
 
     return ProjectContextProfile(
@@ -989,6 +1248,10 @@ def build_project_context_profile(
         accessibility_critical=accessibility_critical,
         financial_transactional=financial_transactional,
         high_security_exposure=high_security_exposure,
+        industry_sector=industry_sector,
+        domain_confidence=domain_confidence,
+        is_internal_operations=is_internal_ops,
+        operating_environment_specified=operating_environment_specified,
     )
 
 
@@ -1052,12 +1315,34 @@ def _is_delivery_applicable(
     original_request: str,
     requirements: Sequence[RequirementItem],
 ) -> bool:
+    active_text = _active_trigger_context(original_request, requirements)
     combined = _strip_non_commerce_subject_mentions(
-        _strip_non_physical_delivery(_active_trigger_context(original_request, requirements))
+        _strip_non_physical_delivery(active_text)
     )
     if _is_portfolio_only(original_request, requirements) and not _DELIVERY_LOGISTICS_EXPLICIT_RE.search(
         combined
     ):
+        return False
+    is_non_commerce_vertical = bool(
+        _MANUFACTURING_SIGNAL_RE.search(active_text)
+        or _EDUCATION_SIGNAL_RE.search(active_text)
+        or _HEALTHCARE_SIGNAL_RE.search(active_text)
+        or _GOVERNMENT_SIGNAL_RE.search(active_text)
+        or _RESEARCH_CONSULTING_SIGNAL_RE.search(active_text)
+        or _FINANCE_SIGNAL_RE.search(active_text)
+    )
+    has_explicit_commerce_fulfillment = bool(
+        _CONSUMER_STOREFRONT_RE.search(active_text)
+        or _FOOD_DELIVERY_MARKETPLACE_RE.search(active_text)
+        or _DELIVERY_ZONES_RE.search(combined)
+        or _DELIVERY_CHARGES_RE.search(combined)
+        or re.search(
+            r"\b(?:sell\s+(?:products|goods|items|chocolates?|cakes?|merchandise)|courier\s+partners?)\b",
+            active_text,
+            re.IGNORECASE,
+        )
+    )
+    if is_non_commerce_vertical and not has_explicit_commerce_fulfillment:
         return False
     return bool(_PHYSICAL_DELIVERY_TRIGGER_RE.search(combined))
 
@@ -1081,14 +1366,16 @@ def _budget_covered(
     for item in requirements:
         text = _combined_req_text(item)
         if category_by_id.get(item.id) == "budget" or _BUDGET_REQ_RE.search(text):
+            active_item_text = _strip_excluded_clauses(text) or text
             if (
                 item.status == RequirementStatus.CONFIRMED
-                and (_VAGUE_BUDGET_RE.search(text) or _INDECISION_OR_DEFERRAL_RE.search(text))
-                and not _has_concrete_project_budget(text)
+                and (_VAGUE_BUDGET_RE.search(active_item_text) or _INDECISION_OR_DEFERRAL_RE.search(active_item_text))
+                and not _has_concrete_project_budget(active_item_text)
             ):
                 continue
             return True
-    return _has_concrete_project_budget(original_request)
+    active_request = _strip_excluded_clauses(_strip_comparative_references(original_request))
+    return _has_concrete_project_budget(active_request)
 
 
 def _timeline_covered(
@@ -1099,14 +1386,16 @@ def _timeline_covered(
     for item in requirements:
         text = _combined_req_text(item)
         if category_by_id.get(item.id) == "timeline_constraints" or _TIMELINE_REQ_RE.search(text):
+            active_item_text = _strip_excluded_clauses(text) or text
             if (
                 item.status == RequirementStatus.CONFIRMED
-                and _INDECISION_OR_DEFERRAL_RE.search(text)
-                and not _CONCRETE_TIMELINE_RE.search(text)
+                and _INDECISION_OR_DEFERRAL_RE.search(active_item_text)
+                and not _CONCRETE_TIMELINE_RE.search(active_item_text)
             ):
                 continue
             return True
-    return bool(_CONCRETE_TIMELINE_RE.search(original_request))
+    active_request = _strip_excluded_clauses(_strip_comparative_references(original_request))
+    return bool(_CONCRETE_TIMELINE_RE.search(active_request))
 
 
 def _confirmed_context(
@@ -1193,13 +1482,75 @@ def _functional_scope_covered(
     return any(item.status != RequirementStatus.MISSING for item in requirements)
 
 
+_PERFORMANCE_ITEM_RE = re.compile(
+    r"\b(?:performance|latency|response\s+time|load(?:ing)?\s+time|page\s+speed|throughput|concurrency|concurrent\s+users?|scalab\w*|fast|super\s+fast|speed|uptime|availability)\b",
+    re.IGNORECASE,
+)
+
+_DESIGN_UX_VISUAL_OR_DEVICE_SIGNAL_RE = re.compile(
+    r"\b(?:design|branding|brand|logo|ui|ux|theme|visual|colou?r|style|styling|layout|figma|wireframe|responsive|mobile[- ]friendly|aesthetic|accessibility|wcag|screen\s+reader|tablet|desktop|terminal|kiosk|workstation)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_operational_device_first_context(
+    original_request: str,
+    requirements: Sequence[RequirementItem],
+) -> bool:
+    """Return True when UI clarity should focus on target devices/environments rather than consumer branding."""
+    active_text = _active_trigger_context(original_request, requirements)
+    if (
+        _CONSUMER_STOREFRONT_RE.search(active_text)
+        or _PORTFOLIO_SIGNAL_RE.search(active_text)
+        or _FOOD_DELIVERY_MARKETPLACE_RE.search(active_text)
+        or _CONSUMER_BRAND_OR_VISUAL_REQUEST_RE.search(active_text)
+    ):
+        return False
+    return bool(
+        _INTERNAL_TOOL_DOMAIN_RE.search(active_text)
+        or _MANUFACTURING_SIGNAL_RE.search(active_text)
+        or _HEALTHCARE_SIGNAL_RE.search(active_text)
+        or _EDUCATION_SIGNAL_RE.search(active_text)
+        or _LOGISTICS_SIGNAL_RE.search(active_text)
+        or _CONSTRUCTION_SIGNAL_RE.search(active_text)
+        or _GOVERNMENT_SIGNAL_RE.search(active_text)
+        or _RESEARCH_CONSULTING_SIGNAL_RE.search(active_text)
+    )
+
+
 def _design_ux_covered(
     original_request: str,
     requirements: Sequence[RequirementItem],
     category_by_id: Mapping[str, str],
 ) -> bool:
+    if _is_operational_device_first_context(original_request, requirements):
+        for item in requirements:
+            if item.status == RequirementStatus.CONFIRMED:
+                continue
+            item_text = _combined_req_text(item)
+            if (
+                _OPERATING_ENV_OR_DEVICE_GAP_RE.search(item_text)
+                or _ACCESSIBILITY_CRITICAL_RE.search(item_text)
+                or item.id == "req-gap-design_ux"
+            ):
+                return True
+        confirmed_ctx = _confirmed_context(original_request, requirements)
+        if _DEVICE_ENVIRONMENT_CONFIRMED_RE.search(confirmed_ctx) or _DESIGN_UX_CONCRETE_RE.search(
+            confirmed_ctx
+        ):
+            return True
+        return False
+
+    ux_relevant_requirements = [
+        item
+        for item in requirements
+        if not (
+            _PERFORMANCE_ITEM_RE.search(_combined_req_text(item))
+            and not _DESIGN_UX_VISUAL_OR_DEVICE_SIGNAL_RE.search(_combined_req_text(item))
+        )
+    ]
     if _matches_any_requirement(
-        requirements,
+        ux_relevant_requirements,
         category_by_id,
         "design_ux",
         _DESIGN_UX_REQ_RE,
@@ -1288,10 +1639,18 @@ def _security_covered(
     category_by_id: Mapping[str, str],
 ) -> bool:
     if _matches_any_requirement(
-        requirements, category_by_id, "security_privacy", _SECURITY_REQ_RE
+        requirements,
+        category_by_id,
+        "security_privacy",
+        _SECURITY_REQ_RE,
+        exclude_confirmed_if_matches=_INDECISION_OR_DEFERRAL_RE,
     ):
         return True
-    return bool(_CONCRETE_SECURITY_RE.search(original_request))
+    active_request = _strip_excluded_clauses(_strip_comparative_references(original_request))
+    return bool(
+        _CONCRETE_SECURITY_RE.search(active_request)
+        and not _INDECISION_OR_DEFERRAL_RE.search(active_request)
+    )
 
 
 def _maintenance_covered(
@@ -1464,6 +1823,44 @@ def _delivery_covered(
 # --- Context-Aware Question Builders ---
 
 
+_SPECIAL_HANDLING_TRIGGER_RE = re.compile(
+    r"\b(perishable|frozen|chilled|refrigerated|cold[- ]chain|chocolate|bakery|cake|food|meal|medical|biological|fragile|hazmat|temperature)\b",
+    re.IGNORECASE,
+)
+
+
+def _build_budget_question(
+    original_request: str,
+    requirements: Sequence[RequirementItem],
+) -> tuple[str, str]:
+    confirmed_context = _confirmed_context(original_request, requirements)
+    if _has_concrete_project_budget(_strip_excluded_clauses(confirmed_context)):
+        return (
+            "What billing structure and milestone payment schedule would you prefer for this budget?",
+            "Milestone payment timing and pricing terms align invoicing expectations with project phases.",
+        )
+    return (
+        "What is your target total budget or budget range for building and launching this project?",
+        "Total budget defines feasible scope, build approach, and phase boundaries.",
+    )
+
+
+def _build_timeline_question(
+    original_request: str,
+    requirements: Sequence[RequirementItem],
+) -> tuple[str, str]:
+    confirmed_context = _strip_excluded_clauses(_confirmed_context(original_request, requirements))
+    if _CONCRETE_TIMELINE_RE.search(confirmed_context):
+        return (
+            "Are there key review milestones or intermediate release checkpoints needed before final launch?",
+            "Milestone checkpoints keep reviews and intermediate handoffs aligned with the target launch date.",
+        )
+    return (
+        "What target launch date, milestone schedule, or deadline constraints are you working toward?",
+        "Clear timeline expectations determine phasing and resource planning.",
+    )
+
+
 def _build_users_roles_question(
     original_request: str,
     requirements: Sequence[RequirementItem],
@@ -1475,44 +1872,272 @@ def _build_users_roles_question(
         )
 
     confirmed_context = _confirmed_context(original_request, requirements)
+    active_text = _active_trigger_context(original_request, requirements)
     has_admin = bool(_ADMIN_ROLE_RE.search(confirmed_context))
     has_customer_access = bool(
         _CUSTOMER_ACCOUNT_RE.search(confirmed_context)
         or _GUEST_CHECKOUT_RE.search(confirmed_context)
     )
 
-    if has_admin and not has_customer_access:
+    if _HEALTHCARE_SIGNAL_RE.search(active_text):
         return (
-            "Do customers need registered accounts and order history, or should guest checkout and separate customer or staff permission levels be supported?",
-            "An admin dashboard alone does not define customer account, guest checkout, or end-user permission boundaries.",
+            "Besides clinic staff or administrators, what accounts and permission levels do patients, clinicians, and receptionists need?",
+            "Healthcare role boundaries protect patient privacy and clinical access controls.",
+        )
+    if re.search(r"\b(?:students?|learners?|courses?|curriculum|faculty|school|university|lms)\b", active_text, re.IGNORECASE):
+        return (
+            "What accounts and permission levels should apply to students, instructors, and academic administrators?",
+            "Separating student, instructor, and administrative permissions prevents unauthorized access to grades or records.",
         )
 
-    if has_customer_access and not has_admin:
+    if _MANUFACTURING_SIGNAL_RE.search(active_text):
         return (
-            "Besides customer checkout access, are staff or admin roles and separate permission levels needed?",
-            "Defining staff and administrative permissions avoids assumptions about internal access controls.",
+            "Which internal roles and permission boundaries are needed (for example, plant operators, line supervisors, quality inspectors, and administrators)?",
+            "Defining shop-floor vs. supervisor and admin permissions prevents unauthorized changes to production schedules or workflows.",
+        )
+
+    is_commerce = bool(
+        _FOOD_DELIVERY_MARKETPLACE_RE.search(active_text)
+        or _CONSUMER_STOREFRONT_RE.search(active_text)
+        or (
+            _COMMERCE_PAYMENT_TRIGGER_RE.search(_strip_excluded_clauses(active_text))
+            and not _INTERNAL_TOOL_DOMAIN_RE.search(active_text)
+        )
+    )
+
+    if is_commerce:
+        if has_admin and not has_customer_access:
+            return (
+                "Do customers need registered accounts and order history, or should guest checkout and separate customer or staff permission levels be supported?",
+                "An admin dashboard alone does not define customer account, guest checkout, or end-user permission boundaries.",
+            )
+        if has_customer_access and not has_admin:
+            return (
+                "Besides customer checkout access, are staff or admin roles and separate permission levels needed?",
+                "Defining staff and administrative permissions avoids assumptions about internal access controls.",
+            )
+        return (
+            "Who should have accounts or admin access (for example, customer accounts vs. guest checkout, staff members, and business owners)?",
+            "Knowing which user groups need access ensures each person sees only the right screens and actions.",
+        )
+
+    if has_admin:
+        return (
+            "Besides administrators, which end users, staff members, managers, or external partners need accounts and separate permission levels?",
+            "Defining distinct end-user, operational staff, and approval permissions avoids assumptions about access controls.",
         )
 
     return (
-        "Who should have accounts or admin access (for example, customer accounts vs. guest checkout, "
-        "staff members, and business owners)?",
-        "Knowing which user groups need access ensures each person sees only the right screens and actions.",
+        "Who should have accounts and separate permission levels in this system (for example, end users, operational staff, managers, or external partners)?",
+        "Knowing each user group's access and approval permissions prevents late authentication and workflow rework.",
     )
+
+
+def build_contextual_security_question(
+    context_text: str,
+    requirements: Sequence[RequirementItem] = (),
+    *,
+    rationale_override: str | None = None,
+) -> tuple[str, str]:
+    """Generate a domain- and environment-aware security question without speculative compliance assumptions."""
+    combined = (
+        _combined_context(context_text, requirements)
+        if requirements
+        else context_text
+    )
+    active_combined = _strip_excluded_clauses(_strip_comparative_references(combined)) or combined
+    has_healthcare = bool(_HEALTHCARE_SIGNAL_RE.search(active_combined))
+    has_education = bool(_EDUCATION_SIGNAL_RE.search(active_combined))
+    has_finance = bool(_FINANCE_SIGNAL_RE.search(active_combined))
+    has_ecommerce = bool(
+        _CONSUMER_STOREFRONT_RE.search(active_combined)
+        or _FOOD_DELIVERY_MARKETPLACE_RE.search(active_combined)
+        or (
+            _COMMERCE_PAYMENT_TRIGGER_RE.search(active_combined)
+            and not (_MANUFACTURING_SIGNAL_RE.search(active_combined) or _INTERNAL_TOOL_DOMAIN_RE.search(active_combined))
+        )
+    )
+    has_internal_ops = bool(
+        (
+            _MANUFACTURING_SIGNAL_RE.search(active_combined)
+            or _INTERNAL_TOOL_DOMAIN_RE.search(active_combined)
+            or _LOGISTICS_SIGNAL_RE.search(active_combined)
+            or _CONSTRUCTION_SIGNAL_RE.search(active_combined)
+        )
+        and not has_ecommerce
+    )
+    has_shared_terminals = bool(
+        re.search(
+            r"\b(?:shared|shop[- ]floor|factory[- ]floor|kiosk|warehouse|terminals?)\b",
+            active_combined,
+            re.IGNORECASE,
+        )
+    )
+
+    if has_healthcare:
+        q = (
+            "What patient record access boundaries, retention periods, or healthcare privacy rules "
+            "(such as clinical consent or audit-log policies) must this system follow?"
+            if re.search(r"\bhipaa\b", active_combined, re.IGNORECASE)
+            else "Are there patient privacy laws or healthcare compliance rules (such as HIPAA, consent records, or retention limits) this system must follow?"
+        )
+        default_rat = "Healthcare applications manage sensitive patient records where access controls and privacy rules shape data retention and auditing."
+    elif has_education:
+        q = (
+            "What student record visibility boundaries or institutional data-retention rules apply?"
+            if re.search(r"\bferpa\b", active_combined, re.IGNORECASE)
+            else "Are there student information privacy rules or institutional access policies (such as FERPA or consent requirements) this system must follow?"
+        )
+        default_rat = "Education platforms manage student profiles and academic records with specific institutional access and retention rules."
+    elif has_finance:
+        q = (
+            "Which internal financial approval limits, customer verification rules, or audit-log retention periods apply?"
+            if re.search(r"\b(?:kyc|aml|sox|pci)\b", active_combined, re.IGNORECASE)
+            else "Which financial regulatory obligations, customer identity checks (such as KYC/AML), or audit-trail policies must this application follow?"
+        )
+        default_rat = "Financial applications carry regulatory, approval-boundary, and audit-trail responsibilities."
+    elif has_ecommerce:
+        q = (
+            "What customer account privacy rules, data retention expectations, or payment-handling responsibilities must this storefront follow?"
+        )
+        default_rat = "Customer-facing commerce collects customer account and order information with payment and privacy responsibilities."
+    elif has_internal_ops:
+        if has_shared_terminals:
+            q = "Are there specific company security policies, shared-terminal sign-in rules, or employee access restrictions this application must follow?"
+        else:
+            q = "Are there any specific company security policies, internal data-handling rules, or employee access restrictions that this application must follow?"
+        default_rat = "Clarifying company security rules and internal employee access restrictions protects operational data without unnecessary external compliance assumptions."
+    elif _SENSITIVE_DATA_OR_ACCOUNT_RE.search(active_combined):
+        q = "Are there organization security policies, user access restrictions, or applicable data-privacy rules this application must follow?"
+        default_rat = "Clarifying organization security policies and applicable privacy expectations aligns access boundaries and data handling."
+    else:
+        q = "Are there any specific company security policies or access restrictions that this application must follow?"
+        default_rat = "Clarifying client-owned security rules and access boundaries early avoids rework during implementation."
+
+    cleaned_override = rationale_override.strip() if rationale_override and rationale_override.strip() else None
+    return (q, cleaned_override or default_rat)
+
+
+def build_contextual_operating_env_question(
+    context_text: str,
+    *,
+    rationale_override: str | None = None,
+) -> tuple[str, str]:
+    """Generate a domain-aware operating environment and device usage clarification question."""
+    if _MANUFACTURING_SIGNAL_RE.search(context_text):
+        q = "Where will employees primarily access the system: office desktop computers, shared factory-floor terminals, tablets, or mobile phones?"
+        default_rat = "Knowing whether staff use shared factory-floor terminals, tablets, or office computers shapes screen layout and login usability."
+    elif _HEALTHCARE_SIGNAL_RE.search(context_text):
+        q = "Which devices and clinical environments will staff and patients primarily use (for example, consultation rooms, reception desks, tablets, or mobile devices)?"
+        default_rat = "Clarifying consultation room, reception desk, and mobile usage ensures layouts fit clinical workflows."
+    elif _EDUCATION_SIGNAL_RE.search(context_text):
+        q = "Which devices and environments will be used most (for example, classroom computers, student devices, tablets, or administrative offices)?"
+        default_rat = "Knowing classroom, student, and administrative device environments ensures screens work smoothly across school settings."
+    elif _LOGISTICS_SIGNAL_RE.search(context_text):
+        q = "Where will staff and drivers primarily access the system (for example, warehouse terminals, handheld devices, office computers, or mobile phones)?"
+        default_rat = "Clarifying warehouse terminal, handheld, and mobile access guides interface ergonomics and offline resilience."
+    elif _CONSTRUCTION_SIGNAL_RE.search(context_text):
+        q = "Where will teams primarily access the system (for example, site office computers, field devices, tablets, or mobile phones)?"
+        default_rat = "Clarifying site-office vs. field device environments shapes layout readability and mobile usability."
+    elif _CONSUMER_STOREFRONT_RE.search(context_text) or _FOOD_DELIVERY_MARKETPLACE_RE.search(context_text):
+        q = "Which devices should be prioritized for customer shopping and internal store administration (for example, mobile shoppers vs. staff desktop tools)?"
+        default_rat = "Aligning customer device priorities with back-office administration avoids layout mismatches."
+    else:
+        q = "Where will staff or users primarily access the system (for example, office desktop computers, shared terminals, tablets, or mobile phones)?"
+        default_rat = "Clarifying target operating environments and primary devices ensures screens fit day-to-day workflows."
+
+    cleaned_override = rationale_override.strip() if rationale_override and rationale_override.strip() else None
+    return (q, cleaned_override or default_rat)
 
 
 def _build_security_question(
     original_request: str,
     requirements: Sequence[RequirementItem],
 ) -> tuple[str, str]:
-    combined = _combined_context(original_request, requirements)
-    if _HEALTHCARE_SIGNAL_RE.search(combined):
+    return build_contextual_security_question(original_request, requirements)
+
+
+def _build_design_ux_question(
+    original_request: str,
+    requirements: Sequence[RequirementItem],
+) -> tuple[str, str]:
+    if _is_operational_device_first_context(original_request, requirements):
+        active_text = _active_trigger_context(original_request, requirements) or original_request
+        return build_contextual_operating_env_question(active_text)
+    return (
+        "Do you already have a logo, brand colors, or 1–2 websites whose look and feel you like?",
+        "Knowing your existing brand assets determines whether visual branding is part of the project.",
+    )
+
+
+def _build_maintenance_question(
+    original_request: str,
+    requirements: Sequence[RequirementItem],
+) -> tuple[str, str]:
+    active_text = _active_trigger_context(original_request, requirements)
+    is_content_site = bool(
+        re.search(r"\b(?:store|shop(?!-floor)|portfolio|catalog|restaurant|menu|hotel|blog|online\s+shop)\b", active_text, re.IGNORECASE)
+        and not re.search(
+            r"\b(?:erp|manufacturing|factory|shop[- ]floor|bank|fintech|government|clinical|hospital|university|school|lms|consulting|logistics|fleet)\b",
+            active_text,
+            re.IGNORECASE,
+        )
+    )
+    if is_content_site:
         return (
-            "Are there patient privacy or healthcare compliance requirements (such as HIPAA, consent records, or data retention rules) this application must follow?",
-            "Healthcare privacy and retention rules govern how patient records and access logs are handled.",
+            "After launch, who will update text, products, or photos on the site, and do you expect ongoing support from our team?",
+            "Clarifying who updates content and handles support avoids surprises after launch.",
         )
     return (
-        "Are there specific privacy laws or company security rules this application must follow (for example, GDPR, DPDP, or extra staff login verification codes)?",
-        "Client-specific privacy, compliance, and login rules guide how sensitive customer data is handled.",
+        "After launch, who will handle ongoing content, configuration, or operational updates, and what post-launch support or SLA is expected?",
+        "Clarifying post-launch operational ownership and support arrangements prevents maintenance gaps after handoff.",
+    )
+
+
+def _build_integrations_question(
+    original_request: str,
+    requirements: Sequence[RequirementItem],
+) -> tuple[str, str]:
+    confirmed_ctx = _strip_excluded_clauses(_confirmed_context(original_request, requirements))
+    has_notifications = bool(
+        re.search(
+            r"\b(?:email\s+(?:alert|notification|confirmation)s?|confirmation\s+emails?|sms|whatsapp|push\s+notifications?)\b",
+            confirmed_ctx,
+            re.IGNORECASE,
+        )
+    )
+    has_external_system = bool(
+        re.search(
+            r"\b(?:crm|erp|ehr|emr|lms|accounting|inventory|analytics|calendar|quickbooks|salesforce|hubspot|zoho|sap|webhook)\b",
+            confirmed_ctx,
+            re.IGNORECASE,
+        )
+    )
+    if has_notifications and not has_external_system:
+        return (
+            "Which outside tools or business systems (for example, CRM, accounting, analytics, or partner APIs) should connect at launch, if any?",
+            "Identifying required external systems clarifies API access and Phase 1 integration boundaries.",
+        )
+    if has_external_system and not has_notifications:
+        return (
+            "Which automated user or team notifications (for example, confirmation emails or status alerts) should be included at launch?",
+            "Notification expectations clarify messaging channels and Phase 1 scope boundaries.",
+        )
+    is_commerce = bool(
+        re.search(
+            r"\b(?:e-?commerce|online\s+(?:store|shop)|shopify|woocommerce|checkout|food\s+delivery|restaurant|shopping\s+cart)\b",
+            _strip_non_physical_delivery(confirmed_ctx),
+            re.IGNORECASE,
+        )
+    )
+    if is_commerce:
+        return (
+            "Which outside tools or customer notifications must be included at launch (for example, order emails, SMS alerts, or accounting tools)?",
+            "External tools and notifications clarify account access and Phase 1 scope boundaries.",
+        )
+    return (
+        "Which external systems or automated notifications should connect at launch (for example, email/SMS alerts, calendar sync, analytics, CRM, or internal systems)?",
+        "External tools and notifications clarify account access and Phase 1 scope boundaries.",
     )
 
 
@@ -1521,6 +2146,27 @@ def _build_payments_question(
     requirements: Sequence[RequirementItem],
 ) -> tuple[str, str]:
     combined = _strip_non_physical_delivery(_active_trigger_context(original_request, requirements))
+    confirmed_ctx = _strip_excluded_clauses(_confirmed_context(original_request, requirements))
+    has_methods = bool(_CANONICAL_PAYMENT_PROVIDER_RE.search(confirmed_ctx))
+    has_refunds = bool(_MISSING_PAYMENT_REFUND_TOPIC_RE.search(confirmed_ctx))
+    has_tax_invoice = bool(_MISSING_PAYMENT_TAX_TOPIC_RE.search(confirmed_ctx))
+    has_billing_cadence = bool(_MISSING_PAYMENT_BILLING_TOPIC_RE.search(confirmed_ctx))
+
+    if has_methods:
+        missing_parts: list[str] = []
+        if _SAAS_SUBSCRIPTION_RE.search(combined) and not has_billing_cadence:
+            missing_parts.append("billing cycles (monthly vs. annual)")
+        if not has_refunds:
+            missing_parts.append("refund or cancellation policies")
+        if not has_tax_invoice:
+            missing_parts.append("tax rules or customer invoices")
+        if missing_parts:
+            joined = " and ".join(missing_parts) if len(missing_parts) <= 2 else ", ".join(missing_parts[:-1]) + f", and {missing_parts[-1]}"
+            return (
+                f"What {joined} should apply alongside the confirmed payment methods?",
+                "Secondary payment rules govern checkout receipts, taxes, and post-payment disputes.",
+            )
+
     if _SAAS_SUBSCRIPTION_RE.search(combined) and not _PHYSICAL_DELIVERY_TRIGGER_RE.search(combined):
         return (
             "Which payment methods and billing cadence (monthly vs. annual) should be supported, and do customers need GST or tax invoices?",
@@ -1569,7 +2215,12 @@ def _build_delivery_question(
         parts.append("delivery fee rules")
     if not has_method:
         parts.append("courier/fulfillment partners and pickup options")
-    parts.append("special handling instructions")
+    if _SPECIAL_HANDLING_TRIGGER_RE.search(confirmed_context) and not _CONFIRMED_DELIVERY_HANDLING_RE.search(
+        confirmed_context
+    ):
+        parts.append("special handling instructions")
+    if not parts:
+        parts.append("dispatch timelines and fulfillment tracking details")
     if len(parts) > 1:
         joined = f"{', '.join(parts[:-1])}, or {parts[-1]}"
     else:
@@ -1589,6 +2240,7 @@ COMPLETENESS_DIMENSIONS: tuple[CompletenessDimension, ...] = (
         rationale="Total budget defines feasible scope, build approach, and phase boundaries.",
         is_applicable=_always_applicable,
         is_covered=_budget_covered,
+        question_builder=_build_budget_question,
     ),
     CompletenessDimension(
         id="timeline_constraints",
@@ -1598,6 +2250,7 @@ COMPLETENESS_DIMENSIONS: tuple[CompletenessDimension, ...] = (
         rationale="Clear timeline expectations determine phasing and resource planning.",
         is_applicable=_always_applicable,
         is_covered=_timeline_covered,
+        question_builder=_build_timeline_question,
     ),
     CompletenessDimension(
         id="users_roles",
@@ -1626,6 +2279,7 @@ COMPLETENESS_DIMENSIONS: tuple[CompletenessDimension, ...] = (
         rationale="Knowing your existing brand assets determines whether visual branding is part of the project.",
         is_applicable=_is_ui_applicable,
         is_covered=_design_ux_covered,
+        question_builder=_build_design_ux_question,
     ),
     CompletenessDimension(
         id="infrastructure_hosting",
@@ -1639,9 +2293,9 @@ COMPLETENESS_DIMENSIONS: tuple[CompletenessDimension, ...] = (
     CompletenessDimension(
         id="security_privacy",
         title="Client-specific security, privacy, and compliance",
-        description="Applicable data privacy regulations, compliance rules, or organization-specific access policies are not specified.",
-        default_question="Are there specific privacy laws or company security rules this application must follow (for example, GDPR, DPDP, or extra staff login verification codes)?",
-        rationale="Client-specific privacy and compliance obligations affect how personal data is collected and retained.",
+        description="Applicable company security rules, data-handling responsibilities, or access restrictions are not specified.",
+        default_question="Are there any specific company security policies or access restrictions that this application must follow?",
+        rationale="Client-specific security rules and data-handling policies shape access boundaries and storage decisions.",
         is_applicable=_is_security_applicable,
         is_covered=_security_covered,
         question_builder=_build_security_question,
@@ -1654,12 +2308,13 @@ COMPLETENESS_DIMENSIONS: tuple[CompletenessDimension, ...] = (
         rationale="Clarifying who updates content and handles support avoids surprises after launch.",
         is_applicable=_always_applicable,
         is_covered=_maintenance_covered,
+        question_builder=_build_maintenance_question,
     ),
     CompletenessDimension(
         id="acceptance_criteria",
         title="Acceptance criteria and launch sign-off",
         description="Business acceptance criteria, key workflows, or launch sign-off expectations are not defined.",
-        default_question="What key customer workflows or launch checks will confirm the project is ready to go live?",
+        default_question="What key workflows or launch checks will confirm the project is ready to go live?",
         rationale="Agreed sign-off checks prevent disagreements when handing over the finished product.",
         is_applicable=_always_applicable,
         is_covered=_acceptance_covered,
@@ -1668,10 +2323,11 @@ COMPLETENESS_DIMENSIONS: tuple[CompletenessDimension, ...] = (
         id="integrations",
         title="Third-party integrations and notifications",
         description="Required external integrations or Phase 1 vs. future notification scope are not specified.",
-        default_question="Which outside tools or customer notifications must be included at launch (for example, order emails, SMS alerts, or accounting tools)?",
+        default_question="Which external systems or automated notifications should connect at launch (for example, email/SMS alerts, calendar sync, analytics, CRM, or internal systems)?",
         rationale="External tools and notifications clarify account access and Phase 1 scope boundaries.",
         is_applicable=_is_integrations_applicable,
         is_covered=_integrations_covered,
+        question_builder=_build_integrations_question,
     ),
     CompletenessDimension(
         id="payments",
@@ -1745,7 +2401,8 @@ _DELIVERY_GAP_FALLBACK_RE = re.compile(
 _SPECIFIC_INTEGRATION_TOKEN_RE = re.compile(
     r"\b("
     r"analytics|hubspot|salesforce|zoho|crm|erp|sendgrid|mailgun|"
-    r"whatsapp|sms|twilio|webhook|slack|calendar|accounting|quickbooks"
+    r"whatsapp|sms|twilio|webhook|slack|calendar|accounting|quickbooks|"
+    r"shipping[- ]provider"
     r")\b",
     re.IGNORECASE,
 )
@@ -1941,21 +2598,35 @@ def resolved_confirmed_subfacets(
     resolved: set[str] = set()
 
     if _budget_covered("", confirmed, resolved_cats):
-        for item in confirmed:
-            if infer_requirement_subfacet(item, resolved_cats) == "budget":
-                text = _combined_req_text(item)
-                if _has_concrete_project_budget(text) and not (
-                    _VAGUE_BUDGET_RE.search(text) or _INDECISION_OR_DEFERRAL_RE.search(text)
-                ):
-                    resolved.add("budget")
-                    break
+        combined_confirmed_budget = _strip_non_deferred_confirmed_clauses(
+            " ".join(
+                _combined_req_text(item)
+                for item in confirmed
+                if infer_requirement_subfacet(item, resolved_cats) == "budget"
+            )
+        )
+        if _has_concrete_project_budget(combined_confirmed_budget) and not _VAGUE_BUDGET_RE.search(
+            combined_confirmed_budget
+        ):
+            resolved.add("budget")
+
+    combined_confirmed_timeline = _strip_non_deferred_confirmed_clauses(
+        " ".join(
+            _combined_req_text(item)
+            for item in confirmed
+            if infer_requirement_subfacet(item, resolved_cats) == "timeline_constraints"
+        )
+    )
+    if _CONCRETE_TIMELINE_RE.search(combined_confirmed_timeline):
+        resolved.add("timeline_constraints")
 
     for item in confirmed:
         subfacet = infer_requirement_subfacet(item, resolved_cats)
         text = _combined_req_text(item)
-        cleaned = _strip_comparative_references(text)
+        active_text = _strip_non_deferred_confirmed_clauses(text)
+        cleaned = _strip_comparative_references(active_text or text)
 
-        if subfacet == "timeline_constraints" and _CONCRETE_TIMELINE_RE.search(text) and not _INDECISION_OR_DEFERRAL_RE.search(text):
+        if subfacet == "timeline_constraints" and _CONCRETE_TIMELINE_RE.search(cleaned):
             resolved.add("timeline_constraints")
         elif subfacet == "payments" and _has_non_deferred_concrete_payment(text):
             resolved.add("payments")
@@ -1971,6 +2642,15 @@ def resolved_confirmed_subfacets(
             resolved.add("acceptance_criteria")
         elif subfacet == "security_privacy" and _CONCRETE_SECURITY_RE.search(text):
             resolved.add("security_privacy")
+        elif subfacet == "design_ux" and _DESIGN_UX_CONCRETE_RE.search(text):
+            resolved.add("design_ux")
+        elif (
+            subfacet == "integrations"
+            and not _is_scope_exclusion_applicable_to_item(item)
+            and (_NON_PAYMENT_INTEGRATION_RE.search(active_text) or _STANDALONE_INTEGRATION_RE.search(active_text))
+            and not _TENTATIVE_INTEGRATION_RE.search(_strip_excluded_clauses(text))
+        ):
+            resolved.add("integrations")
 
     if _users_roles_covered("", confirmed, resolved_cats) and not _ROLE_PERMISSION_INDECISION_RE.search(confirmed_text):
         resolved.add("users_roles")
@@ -2406,19 +3086,20 @@ def _confirmed_evidence_answers_missing_decision(
             return bool(
                 uncontested and _budget_commercial_subtopics_answered(item_text, budget_confirmed_text)
             )
-        has_confirmed_budget = any(
-            _has_concrete_project_budget(_combined_req_text(r))
-            and not _INDECISION_OR_DEFERRAL_RE.search(_combined_req_text(r))
-            for r in confirmed_items
-            if infer_requirement_dimension(r, resolved_categories) == "budget"
-        )
-        if has_confirmed_budget:
+        if _has_concrete_project_budget(budget_confirmed_text) and uncontested:
             return True
-        if not uncontested or _confirmed_items_for_dimension("budget", requirements, resolved_categories):
+        if _confirmed_items_for_dimension("budget", requirements, resolved_categories):
+            return any(
+                _has_concrete_project_budget(_combined_req_text(r))
+                and not _INDECISION_OR_DEFERRAL_RE.search(_strip_excluded_clauses(_combined_req_text(r)))
+                for r in confirmed_items
+                if infer_requirement_dimension(r, resolved_categories) == "budget"
+            )
+        if not uncontested:
             return False
         return any(
             _has_concrete_project_budget(clause) and not _INDECISION_OR_DEFERRAL_RE.search(clause)
-            for clause in re.split(r"[.!?\n;]+", original_request)
+            for clause in re.split(r"[.!?\n;]+", _strip_excluded_clauses(original_request))
             if clause.strip()
         )
 
@@ -2430,21 +3111,20 @@ def _confirmed_evidence_answers_missing_decision(
             return bool(
                 uncontested and _TIMELINE_MILESTONE_SUBTOPIC_RE.search(timeline_confirmed_text)
             )
-        has_confirmed_timeline = any(
-            _CONCRETE_TIMELINE_RE.search(_combined_req_text(r))
-            and not _INDECISION_OR_DEFERRAL_RE.search(_combined_req_text(r))
-            for r in confirmed_items
-            if infer_requirement_dimension(r, resolved_categories) == "timeline_constraints"
-        )
-        if has_confirmed_timeline:
+        if _CONCRETE_TIMELINE_RE.search(timeline_confirmed_text) and uncontested:
             return True
-        if not uncontested or _confirmed_items_for_dimension(
-            "timeline_constraints", requirements, resolved_categories
-        ):
+        if _confirmed_items_for_dimension("timeline_constraints", requirements, resolved_categories):
+            return any(
+                _CONCRETE_TIMELINE_RE.search(_combined_req_text(r))
+                and not _INDECISION_OR_DEFERRAL_RE.search(_strip_excluded_clauses(_combined_req_text(r)))
+                for r in confirmed_items
+                if infer_requirement_dimension(r, resolved_categories) == "timeline_constraints"
+            )
+        if not uncontested:
             return False
         return any(
             _CONCRETE_TIMELINE_RE.search(clause) and not _INDECISION_OR_DEFERRAL_RE.search(clause)
-            for clause in re.split(r"[.!?\n;]+", original_request)
+            for clause in re.split(r"[.!?\n;]+", _strip_excluded_clauses(original_request))
             if clause.strip()
         )
 
@@ -2528,7 +3208,9 @@ def _confirmed_evidence_answers_missing_decision(
         )
         return bool(
             (has_confirmed_integration or _STANDALONE_INTEGRATION_RE.search(active_text))
-            and not _TENTATIVE_INTEGRATION_RE.search(original_request)
+            and not _TENTATIVE_INTEGRATION_RE.search(
+                _strip_excluded_clauses(_strip_comparative_references(original_request))
+            )
         )
 
     if inferred_dim == "payments":
@@ -2640,13 +3322,21 @@ def _should_prune_inapplicable_missing(
     )
 
 
-def _build_dimension_context_reason(
-    dimension: CompletenessDimension,
-    status: Literal["CONFIRMED", "UNCLEAR", "MISSING", "NOT_APPLICABLE"],
-    profile: ProjectContextProfile,
-) -> str:
-    """Return a context-grounded explanation of why a completeness dimension matters (or why it is N/A)."""
-    domain_labels = {
+def _resolve_context_domain_label(profile: ProjectContextProfile) -> str:
+    """Return a clean industry/project phrase without leaking unrelated ecommerce terminology."""
+    if getattr(profile, "domain_confidence", "MEDIUM") == "LOW":
+        return "software project"
+    sector = getattr(profile, "industry_sector", profile.domain)
+    sector_labels = {
+        "manufacturing": "manufacturing operations system",
+        "logistics": "logistics and fleet operations system",
+        "education": "education and learning platform",
+        "finance": "financial services platform",
+        "hospitality": "hospitality and reservation system",
+        "construction": "construction and inspection workflow",
+        "government": "public sector portal",
+        "research": "research workflow platform",
+        "marketing": "marketing analytics workspace",
         "ecommerce": "e-commerce storefront",
         "food_delivery": "food delivery marketplace",
         "saas": "SaaS product",
@@ -2657,7 +3347,17 @@ def _build_dimension_context_reason(
         "booking": "booking and scheduling platform",
         "general": "software project",
     }
-    domain_label = domain_labels[profile.domain]
+    return sector_labels.get(sector, "software project")
+
+
+def _build_dimension_context_reason(
+    dimension: CompletenessDimension,
+    status: Literal["CONFIRMED", "UNCLEAR", "MISSING", "NOT_APPLICABLE"],
+    profile: ProjectContextProfile,
+) -> str:
+    """Return a context-grounded explanation of why a completeness dimension matters (or why it is N/A)."""
+    domain_label = _resolve_context_domain_label(profile)
+    sector = getattr(profile, "industry_sector", profile.domain)
 
     if status == "NOT_APPLICABLE":
         if dimension.id == "design_ux":
@@ -2686,25 +3386,38 @@ def _build_dimension_context_reason(
                 f"Important for this {domain_label}: privacy, data retention, and organization access policies "
                 "(SSO/MFA/RBAC) determine compliance and account protection."
             )
+        if getattr(profile, "is_internal_operations", False) or sector in {"manufacturing", "logistics", "construction"}:
+            return (
+                f"Important for this {domain_label}: company security policies, internal employee access boundaries, "
+                "and operational data-handling rules guide authentication and access design."
+            )
     elif dim_id == "design_ux" and profile.accessibility_critical:
         return (
             f"Accessibility standards (such as WCAG/ADA, screen-reader support, and contrast targets) directly govern "
             f"frontend components and compliance risk for this {domain_label}."
         )
+    elif dim_id == "design_ux" and (getattr(profile, "is_internal_operations", False) or sector in {"manufacturing", "logistics", "construction", "government", "research"}):
+        return (
+            f"Target devices and operator workstation environments ensure screens fit daily workflows in this {domain_label}."
+        )
     elif dim_id == "users_roles":
         if profile.domain == "healthcare" or profile.regulated_compliance:
             return (
-                f"Role and permission boundaries in a {domain_label} directly govern sensitive record isolation, "
+                f"Role and permission boundaries in this {domain_label} directly govern sensitive record isolation, "
                 "auditability, and regulatory compliance."
             )
         if profile.domain == "internal_tool":
             return (
-                f"Clarifying staff vs. supervisor/admin roles in an {domain_label} prevents under-scoping access controls."
+                f"Clarifying staff vs. supervisor/admin roles in this {domain_label} prevents under-scoping access controls."
             )
     elif dim_id == "payments" and profile.financial_transactional:
+        if sector in {"ecommerce", "food_delivery"}:
+            return (
+                f"Checkout payment gateways, accepted methods (e.g., UPI/cards/COD), refunds, and tax rules sit on the "
+                f"critical revenue path of this {domain_label}."
+            )
         return (
-            f"Checkout payment gateways, accepted methods (e.g., UPI/cards/COD), refunds, and tax rules sit on the "
-            f"critical revenue path of a {domain_label}."
+            f"Billing workflows, accepted payment methods, refunds, and invoicing rules govern revenue settlement in this {domain_label}."
         )
     elif dim_id == "delivery_fulfillment" and profile.domain in {"ecommerce", "food_delivery"}:
         return (
@@ -2741,6 +3454,9 @@ _DEVELOPER_OWNED_ENGINEERING_RE = re.compile(
     r"|authorization\s+(?:mechanism|internals?|middleware)"
     r"|password\s+hashing|bcrypt|argon2|csrf\s+(?:protection|token)|sql\s+injection|xss\s+(?:protection|prevention)|input\s+sanitization"
     r"|internal\s+security\s+(?:implementation|mechanisms?|controls?|hardening)"
+    r"|encryption\s+(?:algorithm|algorithms|implementation|key\s+management)"
+    r"|csp\s+headers?|cors\s+(?:config(?:uration)?|policy|headers?)|rate[- ]limiting\s+(?:implementation|middleware)"
+    r"|oauth\s*2?(?:\.0)?\s+(?:flow|token\s+handling|implementation)"
     r"|https\s*/?\s*tls\s+(?:config(?:uration)?|setup)|session\s+cookie\s+internals?|jwt\s+(?:signing|implementation)"
     r"|performance\s+optimization\s+(?:techniques?|methods?|strategy|tuning)"
     r"|database\s+indexing|query\s+optimization|bundle\s+splitting|lazy\s+loading|asset\s+minification"
@@ -2940,9 +3656,14 @@ def evaluate_completeness(
                     primary_assigned = True
 
         if dimension.is_covered(combined_source_text, base_requirements, resolved_categories):
-            if any(req.status == RequirementStatus.MISSING for req in matching_reqs):
+            active_matching_reqs = [
+                req
+                for req in matching_reqs
+                if not req.is_future_phase and not _is_scope_exclusion_applicable_to_item(req)
+            ]
+            if any(req.status == RequirementStatus.MISSING for req in active_matching_reqs):
                 dim_status: Literal["CONFIRMED", "UNCLEAR", "MISSING", "NOT_APPLICABLE"] = "MISSING"
-            elif any(req.status == RequirementStatus.UNCLEAR for req in matching_reqs):
+            elif any(req.status == RequirementStatus.UNCLEAR for req in active_matching_reqs):
                 dim_status = "UNCLEAR"
             else:
                 dim_status = "CONFIRMED"
@@ -2971,10 +3692,21 @@ def evaluate_completeness(
         )
 
         item_id = _next_synthetic_id(dimension.id, used_ids)
+        gap_title = dimension.title
+        gap_description = dimension.description
+        if dimension.id == "design_ux" and _is_operational_device_first_context(
+            combined_source_text,
+            base_requirements,
+        ):
+            gap_title = "Target devices and operating environment"
+            gap_description = (
+                "Target operator devices, terminal screen sizes, and workstation environment "
+                "expectations are not specified."
+            )
         synthetic_item = RequirementItem(
             id=item_id,
-            title=dimension.title,
-            description=dimension.description,
+            title=gap_title,
+            description=gap_description,
             status=RequirementStatus.MISSING,
             evidence_quote=None,
             evidence_status=EvidenceStatus.NOT_APPLICABLE,

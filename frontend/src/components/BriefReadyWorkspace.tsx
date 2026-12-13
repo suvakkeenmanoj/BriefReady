@@ -29,6 +29,7 @@ import {
   downloadTextFile,
   formatWorkspaceExportMarkdown,
   formatWorkspaceExportText,
+  isBriefEdited,
   toggleDeliverableById,
 } from "@/lib/export";
 import {
@@ -302,14 +303,21 @@ export function BriefReadyWorkspace() {
     const confirmed: RequirementItem[] = [];
     const unclear: RequirementItem[] = [];
     const missing: RequirementItem[] = [];
+    const deferred: RequirementItem[] = [];
 
     if (!analysis) {
-      return { confirmed, unclear, missing };
+      return { confirmed, unclear, missing, deferred };
     }
 
     for (const item of analysis.requirements) {
       if (item.status === "CONFIRMED") {
         confirmed.push(item);
+      } else if (
+        item.is_future_phase === true &&
+        item.change_status !== "SUPERSEDED" &&
+        item.change_status !== "CONFLICTED"
+      ) {
+        deferred.push(item);
       } else if (item.status === "UNCLEAR") {
         unclear.push(item);
       } else {
@@ -317,7 +325,7 @@ export function BriefReadyWorkspace() {
       }
     }
 
-    return { confirmed, unclear, missing };
+    return { confirmed, unclear, missing, deferred };
   }, [analysis]);
 
   const requirementMap = useMemo(() => {
@@ -336,7 +344,9 @@ export function BriefReadyWorkspace() {
       return [];
     }
     return analysis.clarification_questions.filter(
-      (question) => requirementMap.get(question.target_item_id)?.decision_owner !== "DEVELOPER"
+      (question) =>
+        requirementMap.get(question.target_item_id)?.decision_owner !== "DEVELOPER" &&
+        requirementMap.get(question.target_item_id)?.is_future_phase !== true
     );
   }, [analysis, requirementMap]);
 
@@ -488,11 +498,15 @@ export function BriefReadyWorkspace() {
         return;
       }
 
+      const hasCustomDraft = Boolean(
+        analysis && isBriefEdited(briefDraft, analysis.project_brief.rendered_markdown)
+      );
       const repo = ensureRepository();
       setStorageStatus("saving");
       const committed = await repo.commitAnalysisSnapshot(targetProjectId, reconciled, {
         latestClarificationResponse: submittedClarification,
         customTasks,
+        briefDraft: hasCustomDraft ? briefDraft : undefined,
       });
       if (workspaceEpochRef.current !== epoch) return;
 
@@ -568,6 +582,9 @@ export function BriefReadyWorkspace() {
         return;
       }
 
+      const hasCustomDraft = Boolean(
+        analysis && isBriefEdited(briefDraft, analysis.project_brief.rendered_markdown)
+      );
       const repo = ensureRepository();
       setStorageStatus("saving");
       const committed = await repo.commitAnalysisSnapshot(
@@ -578,6 +595,7 @@ export function BriefReadyWorkspace() {
             updatedAnalysis.latest_clarification_response ??
             latestClarificationResponse,
           customTasks,
+          briefDraft: hasCustomDraft ? briefDraft : undefined,
         }
       );
       if (workspaceEpochRef.current !== epoch) return;
@@ -1244,6 +1262,7 @@ export function BriefReadyWorkspace() {
                   confirmed={groupedRequirements.confirmed}
                   unclear={groupedRequirements.unclear}
                   missing={groupedRequirements.missing}
+                  deferred={groupedRequirements.deferred}
                   highlightedRequirementId={highlightedRequirementId}
                   onHighlightEvidence={handleHighlightEvidence}
                   onReclassifyRequirement={(reqId, nextStatus) => {
@@ -1266,6 +1285,9 @@ export function BriefReadyWorkspace() {
                   onResetDraft={() =>
                     handleChangeBriefDraft(analysis.project_brief.rendered_markdown)
                   }
+                  analysisRequirements={analysis.requirements}
+                  analysisQuestions={analysis.clarification_questions}
+                  deliverables={deliverables}
                 />
 
                 <DeliverablesChecklistPanel
