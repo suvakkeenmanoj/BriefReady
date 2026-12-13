@@ -77,6 +77,13 @@ class RequirementChangeStatus(StrEnum):
     CONFLICTED = "CONFLICTED"
 
 
+class DecisionOwner(StrEnum):
+    """Responsibility owner for an unresolved requirement or project decision."""
+
+    CLIENT = "CLIENT"
+    DEVELOPER = "DEVELOPER"
+
+
 class ImpactFactorScores(BaseModel):
     """Transparent per-factor breakdown behind an unresolved decision score."""
 
@@ -237,13 +244,21 @@ class RequirementItem(BaseModel):
     impact_reason: str | None = None
     risk_if_unresolved: str | None = None
     change_status: RequirementChangeStatus | None = None
+    decision_owner: DecisionOwner | None = None
+    parent_requirement_id: str | None = None
+    subfacet_key: str | None = None
 
     @field_validator("id", "title", "description")
     @classmethod
     def validate_required_text(cls, value: str, info) -> str:
         return _require_non_blank(value, info.field_name)
 
-    @field_validator("impact_reason", "risk_if_unresolved")
+    @field_validator(
+        "impact_reason",
+        "risk_if_unresolved",
+        "parent_requirement_id",
+        "subfacet_key",
+    )
     @classmethod
     def validate_optional_priority_text(cls, value: str | None, info) -> str | None:
         if value is None:
@@ -357,6 +372,9 @@ class ReclassificationRequest(BaseModel):
                 evidence_items=[],
                 evidence_note=self.item.evidence_note,
                 change_status=self.item.change_status,
+                decision_owner=self.item.decision_owner,
+                parent_requirement_id=self.item.parent_requirement_id,
+                subfacet_key=self.item.subfacet_key,
             )
 
         return RequirementItem(
@@ -378,6 +396,9 @@ class ReclassificationRequest(BaseModel):
             if self.target_status == RequirementStatus.CONFIRMED
             else self.item.risk_if_unresolved,
             change_status=self.item.change_status,
+            decision_owner=self.item.decision_owner,
+            parent_requirement_id=self.item.parent_requirement_id,
+            subfacet_key=self.item.subfacet_key,
         )
 
 
@@ -515,6 +536,7 @@ class PrioritizedDecision(BaseModel):
     reason: str
     risk_if_unresolved: str
     dependency_notes: list[str] = Field(default_factory=list)
+    decision_owner: DecisionOwner | None = None
 
     @field_validator("decision_id", "title", "reason", "risk_if_unresolved")
     @classmethod

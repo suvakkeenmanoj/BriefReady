@@ -44,21 +44,41 @@ const IMPACT_BADGE_STYLES: Record<
   { label: string; className: string }
 > = {
   HIGH: {
-    label: "High impact",
+    label: "High severity",
     className: "border-rose-200 bg-rose-50 text-rose-800",
   },
   MEDIUM: {
-    label: "Medium impact",
+    label: "Medium severity",
     className: "border-amber-200 bg-amber-50 text-amber-800",
   },
   LOW: {
-    label: "Low impact",
+    label: "Low severity",
     className: "border-slate-200 bg-slate-100 text-slate-700",
   },
 };
 
+const SUBFACET_LABELS: Record<string, string> = {
+  responsive_support: "Responsive layout",
+  design_simplicity: "Design simplicity",
+  visual_aesthetic: "Visual aesthetic",
+  brand_guidelines: "Brand identity",
+};
+
+function formatSubfacetLabel(subfacetKey: string): string {
+  const known = SUBFACET_LABELS[subfacetKey];
+  if (known) {
+    return known;
+  }
+  return subfacetKey
+    .split(/[_-]+/)
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join(" ");
+}
+
 interface RequirementCardProps {
   item: RequirementItem;
+  parentTitle?: string;
   isHighlighted: boolean;
   onHighlightEvidence: (target: HighlightTarget) => void;
   onReclassify?: (requirementId: string, targetStatus: RequirementStatus) => void;
@@ -103,6 +123,7 @@ const EVIDENCE_BADGE_STYLES: Record<
 
 export function RequirementCard({
   item,
+  parentTitle,
   isHighlighted,
   onHighlightEvidence,
   onReclassify,
@@ -117,6 +138,8 @@ export function RequirementCard({
     item.status !== "CONFIRMED" && item.impact_level
       ? IMPACT_BADGE_STYLES[item.impact_level]
       : null;
+  const isDeveloperOwned = item.decision_owner === "DEVELOPER";
+  const subfacetLabel = item.subfacet_key ? formatSubfacetLabel(item.subfacet_key) : null;
   const displayedPassages: EvidenceItem[] =
     item.evidence_items && item.evidence_items.length > 0
       ? item.evidence_items
@@ -167,6 +190,17 @@ export function RequirementCard({
               className={`inline-flex items-center rounded-md border px-2 py-0.5 text-xs font-medium ${impactBadge.className}`}
             >
               {impactBadge.label}
+            </span>
+          ) : null}
+          {isDeveloperOwned ? (
+            <span className="inline-flex items-center rounded-md border border-sky-200 bg-sky-50 px-2 py-0.5 text-xs font-medium text-sky-800">
+              Developer responsibility
+            </span>
+          ) : null}
+          {subfacetLabel || item.parent_requirement_id ? (
+            <span className="inline-flex items-center rounded-md border border-indigo-200 bg-indigo-50/70 px-2 py-0.5 text-xs font-medium text-indigo-800">
+              {subfacetLabel ? `Subfacet: ${subfacetLabel}` : "Split subfacet"}
+              {parentTitle ? ` (${parentTitle})` : ""}
             </span>
           ) : null}
         </div>

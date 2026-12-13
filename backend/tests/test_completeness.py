@@ -3424,3 +3424,121 @@ def test_cod_order_threshold_below_2000_does_not_satisfy_project_budget() -> Non
         additional_source_text=cod_quote,
     )
     assert "req-gap-budget" in {item.id for item in outcome.requirements}
+
+
+def test_decision_ownership_classification_separates_developer_from_client_and_respects_constraints() -> None:
+    """Wave 2: Engineering gaps stay MISSING + DEVELOPER while client decisions & explicit tech preferences stay CLIENT."""
+    from app.schemas import DecisionOwner
+    from app.services.completeness import classify_decision_owner
+
+    store_request = "Build an online shop for ceramic mugs with shopping cart and checkout."
+
+    dev_items = [
+        RequirementItem(
+            id="req-db",
+            title="Database Selection",
+            description="No database technology or schema specified.",
+            status=RequirementStatus.MISSING,
+        ),
+        RequirementItem(
+            id="req-lang",
+            title="Programming Language",
+            description="Backend programming language has not been chosen.",
+            status=RequirementStatus.MISSING,
+        ),
+        RequirementItem(
+            id="req-api",
+            title="Internal API Architecture",
+            description="Internal REST vs GraphQL API architecture and endpoints are undefined.",
+            status=RequirementStatus.MISSING,
+        ),
+        RequirementItem(
+            id="req-cache",
+            title="Caching Strategy",
+            description="Redis caching layer and query optimization strategy not specified.",
+            status=RequirementStatus.MISSING,
+        ),
+        RequirementItem(
+            id="req-code",
+            title="Code Organization",
+            description="Repository folder structure and code organization conventions not defined.",
+            status=RequirementStatus.MISSING,
+        ),
+        RequirementItem(
+            id="req-sec-int",
+            title="Internal Security Implementation",
+            description="Password hashing and internal input sanitization mechanics.",
+            status=RequirementStatus.MISSING,
+        ),
+    ]
+    client_items = [
+        RequirementItem(
+            id="req-pay",
+            title="Payment Methods",
+            description="Accepted checkout payment methods not specified.",
+            status=RequirementStatus.MISSING,
+        ),
+        RequirementItem(
+            id="req-del",
+            title="Delivery Regions",
+            description="Delivery locations and shipping fees undecided.",
+            status=RequirementStatus.MISSING,
+        ),
+        RequirementItem(
+            id="req-roles",
+            title="Admin Dashboard Access",
+            description="Who can open and manage the admin dashboard.",
+            status=RequirementStatus.MISSING,
+        ),
+        RequirementItem(
+            id="req-host",
+            title="Hosting Provider Preference",
+            description="Whether client prefers a hosting provider or team recommendation.",
+            status=RequirementStatus.MISSING,
+        ),
+    ]
+
+    outcome = evaluate_completeness(store_request, [*dev_items, *client_items])
+    by_id = {req.id: req for req in outcome.requirements}
+
+    # Every developer gap remains present as MISSING in completeness without dropping detection.
+    for dev_req in dev_items:
+        assert by_id[dev_req.id].status == RequirementStatus.MISSING
+        assert by_id[dev_req.id].decision_owner == DecisionOwner.DEVELOPER
+
+    for client_req in client_items:
+        assert by_id[client_req.id].decision_owner == DecisionOwner.CLIENT
+
+    # Client-stated explicit PostgreSQL preference stays CLIENT-owned.
+    pg_req = RequirementItem(
+        id="req-pg",
+        title="PostgreSQL Database Constraint",
+        description="Clarify whether PostgreSQL 16 is mandatory or flexible.",
+        status=RequirementStatus.UNCLEAR,
+        evidence_quote="Prefer PostgreSQL 16 for orders",
+        evidence_status=EvidenceStatus.VERIFIED,
+    )
+    assert (
+        classify_decision_owner(
+            pg_req,
+            original_request="Build an online shop. Prefer PostgreSQL 16 for orders.",
+        )
+        == DecisionOwner.CLIENT
+    )
+
+    # Conflicting technical item stays CLIENT-owned.
+    assert (
+        classify_decision_owner(
+            dev_items[0],
+            original_request="Use PostgreSQL for database. Actually use MongoDB instead.",
+            conflict_involved_ids={"req-db"},
+        )
+        == DecisionOwner.CLIENT
+    )
+
+    # Generated completeness questions stay plain-language without technical DevOps/protocol jargon.
+    for q_text, _ in outcome.suggested_questions.values():
+        lowered = q_text.lower()
+        assert "authentication protocol" not in lowered
+        assert "authorization mechanism" not in lowered
+        assert "environment configuration" not in lowered

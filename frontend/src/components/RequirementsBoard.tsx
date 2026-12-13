@@ -19,6 +19,7 @@ interface RequirementGroupProps {
   title: string;
   subtitle: string;
   items: RequirementItem[];
+  titleById: Map<string, string>;
   emptyMessage: string;
   accentClassName: string;
   highlightedRequirementId: string | null;
@@ -31,6 +32,7 @@ function RequirementGroup({
   title,
   subtitle,
   items,
+  titleById,
   emptyMessage,
   accentClassName,
   highlightedRequirementId,
@@ -38,6 +40,9 @@ function RequirementGroup({
   onReclassifyRequirement,
   reclassifyingRequirementId,
 }: RequirementGroupProps) {
+  const clientItems = items.filter((item) => item.decision_owner !== "DEVELOPER");
+  const developerItems = items.filter((item) => item.decision_owner === "DEVELOPER");
+
   return (
     <section className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs">
       <div className="mb-4 flex flex-wrap items-baseline justify-between gap-2 border-b border-slate-100 pb-3">
@@ -57,17 +62,56 @@ function RequirementGroup({
       </div>
 
       {items.length > 0 ? (
-        <div className="space-y-3">
-          {items.map((item) => (
-            <RequirementCard
-              key={item.id}
-              item={item}
-              isHighlighted={highlightedRequirementId === item.id}
-              onHighlightEvidence={onHighlightEvidence}
-              onReclassify={onReclassifyRequirement}
-              isReclassifying={reclassifyingRequirementId === item.id}
-            />
-          ))}
+        <div className="space-y-4">
+          {clientItems.length > 0 ? (
+            <div className="space-y-3">
+              {clientItems.map((item) => (
+                <RequirementCard
+                  key={item.id}
+                  item={item}
+                  parentTitle={
+                    item.parent_requirement_id
+                      ? titleById.get(item.parent_requirement_id)
+                      : undefined
+                  }
+                  isHighlighted={highlightedRequirementId === item.id}
+                  onHighlightEvidence={onHighlightEvidence}
+                  onReclassify={onReclassifyRequirement}
+                  isReclassifying={reclassifyingRequirementId === item.id}
+                />
+              ))}
+            </div>
+          ) : null}
+
+          {developerItems.length > 0 ? (
+            <div className="space-y-3 rounded-lg border border-slate-200 bg-slate-50/70 p-3.5">
+              <div>
+                <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-700">
+                  Developer responsibilities ({developerItems.length})
+                </h3>
+                <p className="mt-0.5 text-xs text-slate-600">
+                  Implementation and technical choices tracked for the engineering team rather than asked as client clarification questions.
+                </p>
+              </div>
+              <div className="space-y-3">
+                {developerItems.map((item) => (
+                  <RequirementCard
+                    key={item.id}
+                    item={item}
+                    parentTitle={
+                      item.parent_requirement_id
+                        ? titleById.get(item.parent_requirement_id)
+                        : undefined
+                    }
+                    isHighlighted={highlightedRequirementId === item.id}
+                    onHighlightEvidence={onHighlightEvidence}
+                    onReclassify={onReclassifyRequirement}
+                    isReclassifying={reclassifyingRequirementId === item.id}
+                  />
+                ))}
+              </div>
+            </div>
+          ) : null}
         </div>
       ) : (
         <p className="rounded-lg border border-dashed border-slate-200 bg-slate-50 px-4 py-4 text-sm text-slate-600">
@@ -87,12 +131,18 @@ export function RequirementsBoard({
   onReclassifyRequirement,
   reclassifyingRequirementId = null,
 }: RequirementsBoardProps) {
+  const titleById = new Map<string, string>();
+  for (const item of [...confirmed, ...unclear, ...missing]) {
+    titleById.set(item.id, item.title);
+  }
+
   return (
     <div id="requirements-board" className="space-y-5">
       <RequirementGroup
         title="Confirmed requirements"
         subtitle="Explicitly stated in the request with verified verbatim quotations."
         items={confirmed}
+        titleById={titleById}
         emptyMessage="No requirements had verified verbatim evidence in this request."
         accentClassName="bg-emerald-600"
         highlightedRequirementId={highlightedRequirementId}
@@ -105,6 +155,7 @@ export function RequirementsBoard({
         title="Unclear requirements"
         subtitle="Ambiguous, subjective, or lacking verified evidence; requires client clarification."
         items={unclear}
+        titleById={titleById}
         emptyMessage="No unclear or downgraded requirements were identified."
         accentClassName="bg-amber-500"
         highlightedRequirementId={highlightedRequirementId}
@@ -117,6 +168,7 @@ export function RequirementsBoard({
         title="Missing decisions"
         subtitle="Important project decisions absent from the client request."
         items={missing}
+        titleById={titleById}
         emptyMessage="No missing project decisions were flagged."
         accentClassName="bg-slate-400"
         highlightedRequirementId={highlightedRequirementId}

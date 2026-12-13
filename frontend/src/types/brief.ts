@@ -20,6 +20,8 @@ export type RequirementChangeStatus =
   | "SUPERSEDED"
   | "CONFLICTED";
 
+export type DecisionOwner = "CLIENT" | "DEVELOPER";
+
 export interface EvidenceItem {
   source_id: EvidenceSourceId;
   quote: string;
@@ -69,6 +71,7 @@ export interface PrioritizedDecision {
   reason: string;
   risk_if_unresolved: string;
   dependency_notes: string[];
+  decision_owner?: DecisionOwner | null;
 }
 
 export interface ConflictItem {
@@ -100,6 +103,9 @@ export interface RequirementItem {
   impact_reason?: string | null;
   risk_if_unresolved?: string | null;
   change_status?: RequirementChangeStatus | null;
+  decision_owner?: DecisionOwner | null;
+  parent_requirement_id?: string | null;
+  subfacet_key?: string | null;
 }
 
 export interface ClarificationQuestion {

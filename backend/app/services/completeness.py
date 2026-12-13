@@ -1,11 +1,12 @@
 """Deterministic Software Project Completeness Framework (Round 2)."""
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence, Set as AbstractSet
 from dataclasses import dataclass, field
 import re
 from typing import Literal
 
 from app.schemas.brief import (
+    DecisionOwner,
     EvidenceSourceId,
     EvidenceStatus,
     RequirementItem,
@@ -1493,8 +1494,9 @@ def _build_users_roles_question(
         )
 
     return (
-        "Which user types and permission levels are needed (for example, customer accounts vs. guest access, staff workflows, and admin controls)?",
-        "Role and permission boundaries shape authentication, access control, and administrative workflows.",
+        "Who should have accounts or admin access (for example, customer accounts vs. guest checkout, "
+        "staff members, and business owners)?",
+        "Knowing which user groups need access ensures each person sees only the right screens and actions.",
     )
 
 
@@ -1509,8 +1511,8 @@ def _build_security_question(
             "Healthcare privacy and retention rules govern how patient records and access logs are handled.",
         )
     return (
-        "Are there specific data privacy regulations, compliance obligations (such as GDPR or DPDP), or organization-specific access policies (such as SSO or multi-factor approval) this project must meet?",
-        "Client-specific privacy, compliance, and access policies affect data handling and onboarding design.",
+        "Are there specific privacy laws or company security rules this application must follow (for example, GDPR, DPDP, or extra staff login verification codes)?",
+        "Client-specific privacy, compliance, and login rules guide how sensitive customer data is handled.",
     )
 
 
@@ -1521,17 +1523,17 @@ def _build_payments_question(
     combined = _strip_non_physical_delivery(_active_trigger_context(original_request, requirements))
     if _SAAS_SUBSCRIPTION_RE.search(combined) and not _PHYSICAL_DELIVERY_TRIGGER_RE.search(combined):
         return (
-            "Which payment gateway (such as Stripe or Razorpay), billing cadence (monthly/annual), plan tiers, and tax or invoicing rules should be supported?",
-            "Gateway choice, billing cadence, and invoicing rules directly shape subscription architecture.",
+            "Which payment methods and billing cadence (monthly vs. annual) should be supported, and do customers need GST or tax invoices?",
+            "Subscription billing intervals, payment options, and invoicing rules shape how customers are billed.",
         )
     if _PHYSICAL_DELIVERY_TRIGGER_RE.search(combined):
         return (
-            "Which payment methods and gateway should be supported (for example, UPI, cards, wallets, or Cash on Delivery), and are tax or invoicing rules needed?",
-            "Payment providers, Cash on Delivery support, and tax rules materially impact checkout workflows.",
+            "Which payment methods should customers be able to use at checkout (for example, UPI, cards, wallets, or Cash on Delivery)?",
+            "Customer payment choices determine which checkout options are presented and how orders are settled.",
         )
     return (
-        "Which payment methods and gateway should be supported (for example, UPI, cards, or online transfer), and are receipts, refunds, or tax rules needed?",
-        "Payment provider and refund rules govern checkout integration and financial workflows.",
+        "Which payment methods should customers be able to use (for example, UPI, cards, or bank transfer), and are receipts or refunds needed?",
+        "Payment methods and refund expectations govern checkout behavior and financial workflows.",
     )
 
 
@@ -1601,8 +1603,8 @@ COMPLETENESS_DIMENSIONS: tuple[CompletenessDimension, ...] = (
         id="users_roles",
         title="Users, accounts, and roles",
         description="User types, account expectations, and admin or staff permission boundaries are not clearly defined.",
-        default_question="Which user types and permission levels are needed (for example, customer accounts vs. guest access, staff workflows, and admin controls)?",
-        rationale="Role and permission boundaries shape authentication, access control, and administrative workflows.",
+        default_question="Who should be allowed to log in or access the admin area (for example, customer accounts vs. guest checkout, staff members, or only the business owner)?",
+        rationale="Knowing who can use each area avoids assumptions about customer accounts and staff permissions.",
         is_applicable=_is_users_roles_applicable,
         is_covered=_users_roles_covered,
         question_builder=_build_users_roles_question,
@@ -1611,8 +1613,8 @@ COMPLETENESS_DIMENSIONS: tuple[CompletenessDimension, ...] = (
         id="functional_scope",
         title="Core functional scope and workflows",
         description="Core user workflows and functional deliverables are not yet clearly defined.",
-        default_question="What core features and step-by-step user workflows must be included in the initial release?",
-        rationale="Explicit workflow scope prevents assumptions about included features.",
+        default_question="What key customer actions and features must be working in the first version of the product?",
+        rationale="Clear customer workflows prevent assumptions about included features.",
         is_applicable=_always_applicable,
         is_covered=_functional_scope_covered,
     ),
@@ -1620,8 +1622,8 @@ COMPLETENESS_DIMENSIONS: tuple[CompletenessDimension, ...] = (
         id="design_ux",
         title="Design, branding, and user experience",
         description="Brand assets, visual style preferences, and target device expectations are not specified.",
-        default_question="Do you already have brand guidelines, logos, or design references, and which user devices should be prioritized?",
-        rationale="Design readiness determines whether branding and UI design are included in project scope.",
+        default_question="Do you already have a logo, brand colors, or 1–2 websites whose look and feel you like?",
+        rationale="Knowing your existing brand assets determines whether visual branding is part of the project.",
         is_applicable=_is_ui_applicable,
         is_covered=_design_ux_covered,
     ),
@@ -1629,8 +1631,8 @@ COMPLETENESS_DIMENSIONS: tuple[CompletenessDimension, ...] = (
         id="infrastructure_hosting",
         title="Infrastructure, hosting, and domain",
         description="Hosting environment and deployment ownership are not yet specified.",
-        default_question="Where should the application be hosted, and should hosting setup or domain configuration be included in scope?",
-        rationale="Hosting and deployment ownership affect infrastructure setup and ongoing operating costs.",
+        default_question="Do you already have a preferred hosting provider, or would you like our development team to recommend one?",
+        rationale="Knowing your hosting preference clarifies whether setup or provider accounts are needed.",
         is_applicable=_is_hosting_applicable,
         is_covered=_hosting_covered,
     ),
@@ -1638,8 +1640,8 @@ COMPLETENESS_DIMENSIONS: tuple[CompletenessDimension, ...] = (
         id="security_privacy",
         title="Client-specific security, privacy, and compliance",
         description="Applicable data privacy regulations, compliance rules, or organization-specific access policies are not specified.",
-        default_question="Are there specific data privacy regulations, compliance obligations (such as GDPR or DPDP), or organization-specific access policies (such as SSO or multi-factor approval) this project must meet?",
-        rationale="Client-specific privacy, compliance, and access policies affect data handling and onboarding design.",
+        default_question="Are there specific privacy laws or company security rules this application must follow (for example, GDPR, DPDP, or extra staff login verification codes)?",
+        rationale="Client-specific privacy and compliance obligations affect how personal data is collected and retained.",
         is_applicable=_is_security_applicable,
         is_covered=_security_covered,
         question_builder=_build_security_question,
@@ -1648,8 +1650,8 @@ COMPLETENESS_DIMENSIONS: tuple[CompletenessDimension, ...] = (
         id="maintenance_support",
         title="Maintenance and post-launch support",
         description="Expectations for post-launch content ownership and ongoing support or maintenance arrangements are not stated.",
-        default_question="Who will own routine content or data updates after launch, and what post-launch support or maintenance arrangement do you expect?",
-        rationale="Clarifying post-launch ownership defines admin tooling needs and support boundaries.",
+        default_question="After launch, who will update text, products, or photos on the site, and do you expect ongoing support from our team?",
+        rationale="Clarifying who updates content and handles support avoids surprises after launch.",
         is_applicable=_always_applicable,
         is_covered=_maintenance_covered,
     ),
@@ -1657,8 +1659,8 @@ COMPLETENESS_DIMENSIONS: tuple[CompletenessDimension, ...] = (
         id="acceptance_criteria",
         title="Acceptance criteria and launch sign-off",
         description="Business acceptance criteria, key workflows, or launch sign-off expectations are not defined.",
-        default_question="What business acceptance criteria, key user workflows, or launch sign-off requirements will confirm the project is ready to go live?",
-        rationale="Agreed sign-off criteria prevent scope disputes during final delivery.",
+        default_question="What key customer workflows or launch checks will confirm the project is ready to go live?",
+        rationale="Agreed sign-off checks prevent disagreements when handing over the finished product.",
         is_applicable=_always_applicable,
         is_covered=_acceptance_covered,
     ),
@@ -1666,8 +1668,8 @@ COMPLETENESS_DIMENSIONS: tuple[CompletenessDimension, ...] = (
         id="integrations",
         title="Third-party integrations and notifications",
         description="Required external integrations or Phase 1 vs. future notification scope are not specified.",
-        default_question="Which third-party services or notifications must be included in the initial launch versus deferred to a later phase?",
-        rationale="External integrations and notification channels introduce API credentials and scope boundaries.",
+        default_question="Which outside tools or customer notifications must be included at launch (for example, order emails, SMS alerts, or accounting tools)?",
+        rationale="External tools and notifications clarify account access and Phase 1 scope boundaries.",
         is_applicable=_is_integrations_applicable,
         is_covered=_integrations_covered,
     ),
@@ -1675,8 +1677,8 @@ COMPLETENESS_DIMENSIONS: tuple[CompletenessDimension, ...] = (
         id="payments",
         title="Payments and financial workflows",
         description="Accepted payment methods, payment gateway, currency, and tax/invoicing rules are not specified.",
-        default_question="Which payment methods and gateway should be supported, and are tax or invoicing rules needed?",
-        rationale="Payment providers and financial rules materially impact checkout architecture.",
+        default_question="Which payment methods should customers be able to use at checkout (for example, UPI, cards, or Cash on Delivery)?",
+        rationale="Accepted payment methods shape the customer checkout flow and settlement rules.",
         is_applicable=_is_payments_applicable,
         is_covered=_payments_covered,
         question_builder=_build_payments_question,
@@ -1685,8 +1687,8 @@ COMPLETENESS_DIMENSIONS: tuple[CompletenessDimension, ...] = (
         id="delivery_fulfillment",
         title="Delivery, shipping, and fulfillment",
         description="Shipping coverage, delivery fees, fulfillment workflow, or special handling rules are not specified.",
-        default_question="What shipping or delivery rules apply to orders?",
-        rationale="Fulfillment rules govern checkout calculations, address fields, and order tracking.",
+        default_question="Where will you deliver orders (for example, one city or nationwide), and what shipping fee or pickup rules apply?",
+        rationale="Delivery regions and fee rules govern checkout totals and order fulfillment.",
         is_applicable=_is_delivery_applicable,
         is_covered=_delivery_covered,
         question_builder=_build_delivery_question,
@@ -2719,6 +2721,129 @@ def _build_dimension_context_reason(
     return f"In this {domain_label}, {dimension.rationale[:1].lower()}{dimension.rationale[1:]}"
 
 
+_DEVELOPER_OWNED_ENGINEERING_RE = re.compile(
+    r"\b("
+    r"programming\s+language(?:s)?|coding\s+language(?:s)?|backend\s+language|frontend\s+language"
+    r"|(?:frontend|backend|ui|web|server|css|js|javascript)\s+framework(?:s)?"
+    r"|framework\s+(?:selection|choice)"
+    r"|(?:backend|frontend|tech(?:nology)?)\s+stack"
+    r"|\borm\b(?:\s+(?:selection|choice))?"
+    r"|database\s+(?:selection|choice|engine|technology|architecture|schema|design|stack|modeling)"
+    r"|(?:relational|sql|nosql)\s+(?:vs\.?|or)\s+(?:relational|sql|nosql)"
+    r"|db\s+(?:selection|architecture|schema)"
+    r"|internal\s+api\s+(?:architecture|design|structure|endpoints?|layer(?:ing)?)"
+    r"|api\s+(?:architecture|endpoint\s+structure|versioning\s+scheme|design\s+pattern)"
+    r"|rest\s+vs\.?\s+graphql"
+    r"|caching\s+(?:strategy|layer|mechanism|policy|architecture)"
+    r"|code\s+(?:organization|structure|architecture|layout|splitting|modularity)"
+    r"|directory\s+structure|folder\s+structure|repository\s+structure|state\s+management(?:\s+library)?"
+    r"|authentication\s+(?:protocol|implementation|mechanism|internals?|tokens?)"
+    r"|authorization\s+(?:mechanism|internals?|middleware)"
+    r"|password\s+hashing|bcrypt|argon2|csrf\s+(?:protection|token)|sql\s+injection|xss\s+(?:protection|prevention)|input\s+sanitization"
+    r"|internal\s+security\s+(?:implementation|mechanisms?|controls?|hardening)"
+    r"|https\s*/?\s*tls\s+(?:config(?:uration)?|setup)|session\s+cookie\s+internals?|jwt\s+(?:signing|implementation)"
+    r"|performance\s+optimization\s+(?:techniques?|methods?|strategy|tuning)"
+    r"|database\s+indexing|query\s+optimization|bundle\s+splitting|lazy\s+loading|asset\s+minification"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_CLIENT_HOSTING_OR_OPS_OWNERSHIP_RE = re.compile(
+    r"\b("
+    r"hosting\s+provider|preferred\s+hosting|cloud\s+provider|domain\s+(?:name|ownership|registrar)"
+    r"|deployment\s+ownership|who\s+(?:owns|manages|handles)\s+deployment"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_CLIENT_BUSINESS_RULE_GUARD_RE = re.compile(
+    r"\b("
+    r"budget|pricing|milestone\s+payment|retainer|deposit|timeline|deadline|launch\s+date"
+    r"|payment\s+method|upi|stripe|razorpay|cash\s+on\s+delivery|cod|refund|tax|gst|invoice"
+    r"|shipping|delivery\s+(?:zone|region|area|fee|charge|location)|courier|pickup|perishable"
+    r"|who\s+(?:can|should)\s+(?:log\s*in|access)|admin\s+dashboard|staff\s+roles|customer\s+accounts|guest\s+checkout"
+    r"|gdpr|hipaa|dpdp|pci|compliance|regulatory|audit\s+log|consent\s+record|patient\s+privacy|sso|2fa|mfa"
+    r"|brand\s+(?:identity|guidelines?|colors?|assets?|logo)|visual\s+(?:appearance|design|style)|simple\s+design"
+    r"|acceptance\s+criteria|sign-?off|content\s+updates|post-?launch\s+support"
+    r"|third-?party\s+integrations?|crm|erp|whatsapp|sms\s+alert|email\s+notification"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_EXPLICIT_TECH_NAME_RE = re.compile(
+    r"\b("
+    r"python|typescript|javascript|java|golang|rust|ruby|php|node\.?js|"
+    r"react|next\.?js|vue|angular|svelte|fastapi|django|flask|express|spring|rails|laravel|"
+    r"postgres(?:ql)?|mysql|mariadb|mongodb|sqlite|dynamodb|redis|memcached|"
+    r"graphql|rest\s+api|grpc|docker|kubernetes|terraform"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def classify_decision_owner(
+    item: RequirementItem,
+    *,
+    original_request: str = "",
+    category_by_id: Mapping[str, str] | None = None,
+    conflict_involved_ids: AbstractSet[str] = frozenset(),
+) -> DecisionOwner:
+    """Classify an unresolved requirement deterministically as CLIENT- or DEVELOPER-owned."""
+    if item.id in conflict_involved_ids or (
+        item.evidence_note and "conflict" in item.evidence_note.casefold()
+    ):
+        return DecisionOwner.CLIENT
+
+    resolved_cats = category_by_id or {}
+    category = resolved_cats.get(item.id)
+    title_desc = f"{item.title} {item.description}".strip()
+    verified_quotes = " ".join(
+        q
+        for q in (
+            item.evidence_quote,
+            *(ev.quote for ev in item.evidence_items),
+        )
+        if q
+    )
+
+    # Explicit verified client mention/preference or constraint on a technical choice keeps CLIENT ownership
+    # (e.g., "Prefer PostgreSQL 16 or MySQL" needing client confirmation, or conflicting tech statements).
+    if item.evidence_status == EvidenceStatus.VERIFIED and verified_quotes:
+        quote_tech_mentions = {m.group(0).casefold() for m in _EXPLICIT_TECH_NAME_RE.finditer(verified_quotes)}
+        if quote_tech_mentions:
+            return DecisionOwner.CLIENT
+
+    if original_request:
+        orig_techs = {m.group(0).casefold() for m in _EXPLICIT_TECH_NAME_RE.finditer(original_request)}
+        item_techs = {m.group(0).casefold() for m in _EXPLICIT_TECH_NAME_RE.finditer(title_desc)}
+        if orig_techs and (orig_techs & item_techs):
+            return DecisionOwner.CLIENT
+
+    is_dev_engineering = bool(_DEVELOPER_OWNED_ENGINEERING_RE.search(title_desc))
+    is_client_hosting = bool(_CLIENT_HOSTING_OR_OPS_OWNERSHIP_RE.search(title_desc))
+    is_client_business = bool(_CLIENT_BUSINESS_RULE_GUARD_RE.search(title_desc))
+
+    if is_dev_engineering and not is_client_hosting:
+        return DecisionOwner.DEVELOPER
+
+    if category in {
+        "budget",
+        "timeline_constraints",
+        "payments",
+        "delivery_fulfillment",
+        "design_ux",
+        "acceptance_criteria",
+        "maintenance_support",
+        "integrations",
+    } and not is_dev_engineering:
+        return DecisionOwner.CLIENT
+
+    if is_client_business or is_client_hosting:
+        return DecisionOwner.CLIENT
+
+    return DecisionOwner.CLIENT
+
+
 def evaluate_completeness(
     original_request: str,
     verified_requirements: Sequence[RequirementItem],
@@ -2805,7 +2930,7 @@ def evaluate_completeness(
                             suggested_questions.setdefault(
                                 existing.id,
                                 (
-                                    "Who will own deployment setup, environment configuration, and ongoing infrastructure management?",
+                                    "Who should set up and manage the live website hosting and domain name (our development team, or someone on your side)?",
                                     existing.description or dimension.rationale,
                                 ),
                             )
@@ -2861,8 +2986,23 @@ def evaluate_completeness(
             reason if dimension.question_builder is None else dimension_question[1],
         )
 
+    stamped_requirements: list[RequirementItem] = []
+    for req in (*base_requirements, *synthetic_items):
+        if req.status == RequirementStatus.CONFIRMED:
+            stamped_requirements.append(req)
+        else:
+            owner = classify_decision_owner(
+                req,
+                original_request=combined_source_text,
+                category_by_id=resolved_categories,
+            )
+            if req.decision_owner != owner:
+                stamped_requirements.append(req.model_copy(update={"decision_owner": owner}))
+            else:
+                stamped_requirements.append(req)
+
     return CompletenessOutcome(
-        requirements=[*base_requirements, *synthetic_items],
+        requirements=stamped_requirements,
         suggested_questions=suggested_questions,
         context_profile=context_profile,
         dimension_assessments=tuple(dimension_assessments),

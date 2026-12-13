@@ -331,6 +331,15 @@ export function BriefReadyWorkspace() {
     return map;
   }, [analysis]);
 
+  const clientClarificationQuestions = useMemo(() => {
+    if (!analysis) {
+      return [];
+    }
+    return analysis.clarification_questions.filter(
+      (question) => requirementMap.get(question.target_item_id)?.decision_owner !== "DEVELOPER"
+    );
+  }, [analysis, requirementMap]);
+
   const conflicts = analysis?.conflicts ?? [];
   const prioritizedDecisions = analysis?.prioritized_decisions ?? [];
   const isBaselineLocked = analysis !== null;
@@ -1134,7 +1143,7 @@ export function BriefReadyWorkspace() {
                   href="#clarification-questions"
                   className="rounded-md bg-slate-100 px-2.5 py-1 hover:bg-indigo-50 hover:text-indigo-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
                 >
-                  Clarification questions ({analysis.clarification_questions.length})
+                  Clarification questions ({clientClarificationQuestions.length})
                 </a>
                 <a
                   href="#project-brief"
@@ -1244,7 +1253,7 @@ export function BriefReadyWorkspace() {
                 />
 
                 <ClarificationQuestionsPanel
-                  questions={analysis.clarification_questions}
+                  questions={clientClarificationQuestions}
                   requirementMap={requirementMap}
                   highlightedQuestionId={highlightedQuestionId}
                   onSelectRequirement={handleSelectRequirement}

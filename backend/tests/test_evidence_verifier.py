@@ -1555,3 +1555,177 @@ def test_reclassification_preserves_change_status_and_valid_previous_accepted_st
     )
     assert unclear_unsupported.evidence_status == EvidenceStatus.UNSUPPORTED
     assert unclear_unsupported.change_status == RequirementChangeStatus.NEW
+
+
+def test_chocolate_compound_requirement_decomposes_into_confirmed_and_unclear_subfacets() -> None:
+    """Client A Chocolate compound design requirement splits into CONFIRMED responsive + 3 UNCLEAR subfacets with exact offsets."""
+    original = (
+        "The website should work properly on mobile phones and desktops. "
+        "We want a simple, attractive design that reflects our chocolate brand."
+    )
+
+    candidate_variants = [
+        ExtractedRequirementCandidate(
+            id="req-brand-design",
+            title="Responsive Design and Brand Aesthetic",
+            description="Responsive website with simple attractive chocolate brand aesthetic.",
+            proposed_status=RequirementStatus.CONFIRMED,
+            evidence_quote=original,
+            category="design_ux",
+        ),
+        ExtractedRequirementCandidate(
+            id="req-brand-design",
+            title="Responsive Design and Brand Aesthetic",
+            description="Responsive website with simple attractive chocolate brand aesthetic.",
+            proposed_status=RequirementStatus.UNCLEAR,
+            evidence_quotes=[
+                "The website should work properly on mobile phones and desktops.",
+                "We want a simple, attractive design that reflects our chocolate brand.",
+            ],
+            category="design_ux",
+        ),
+    ]
+
+    for candidate in candidate_variants:
+        outcome = verify_requirements(original, [candidate])
+        by_subfacet = {req.subfacet_key: req for req in outcome.requirements}
+        assert set(by_subfacet.keys()) == {
+            "responsive_support",
+            "design_simplicity",
+            "visual_aesthetic",
+            "brand_guidelines",
+        }
+        assert all(req.parent_requirement_id == "req-brand-design" for req in outcome.requirements)
+
+        resp = by_subfacet["responsive_support"]
+        assert resp.status == RequirementStatus.CONFIRMED
+        assert resp.evidence_status == EvidenceStatus.VERIFIED
+        assert resp.evidence_quote == "work properly on mobile phones and desktops"
+        assert (
+            original[resp.evidence_items[0].start_offset : resp.evidence_items[0].end_offset]
+            == resp.evidence_quote
+        )
+
+        simple = by_subfacet["design_simplicity"]
+        assert simple.status == RequirementStatus.UNCLEAR
+        assert simple.evidence_status == EvidenceStatus.VERIFIED
+        assert simple.evidence_quote == "simple"
+        assert (
+            original[simple.evidence_items[0].start_offset : simple.evidence_items[0].end_offset]
+            == "simple"
+        )
+
+        aesthetic = by_subfacet["visual_aesthetic"]
+        assert aesthetic.status == RequirementStatus.UNCLEAR
+        assert aesthetic.evidence_status == EvidenceStatus.VERIFIED
+        assert aesthetic.evidence_quote == "attractive design"
+        assert (
+            original[
+                aesthetic.evidence_items[0].start_offset : aesthetic.evidence_items[0].end_offset
+            ]
+            == "attractive design"
+        )
+
+        brand = by_subfacet["brand_guidelines"]
+        assert brand.status == RequirementStatus.UNCLEAR
+        assert brand.evidence_status == EvidenceStatus.VERIFIED
+        assert brand.title == "Chocolate brand identity and guidelines"
+        assert brand.evidence_quote == "reflects our chocolate brand"
+        assert (
+            original[brand.evidence_items[0].start_offset : brand.evidence_items[0].end_offset]
+            == "reflects our chocolate brand"
+        )
+
+        # Every subfacet keeps independent non-overlapping span offsets in original text.
+        spans = [
+            (req.evidence_items[0].start_offset, req.evidence_items[0].end_offset)
+            for req in outcome.requirements
+        ]
+        assert len(set(spans)) == 4
+
+
+def test_subjective_design_claim_not_confirmed_while_concrete_ui_specs_stay_confirmed() -> None:
+    """Standalone subjective aesthetic claims downgrade to UNCLEAR while concrete UI specs stay CONFIRMED."""
+    original = (
+        "We want a sleek, modern visual design for our site. "
+        "Support WCAG 2.1 AA accessibility with keyboard navigation. "
+        "Provide a dark mode toggle using brand hex #4B2E2B. "
+        "Follow our attached Figma design guidelines PDF."
+    )
+    outcome = verify_requirements(
+        original,
+        [
+            ExtractedRequirementCandidate(
+                id="req-vague-ui",
+                title="Visual design aesthetic",
+                description="Sleek and modern visual design.",
+                proposed_status=RequirementStatus.CONFIRMED,
+                evidence_quote="sleek, modern visual design",
+                category="design_ux",
+            ),
+            ExtractedRequirementCandidate(
+                id="req-wcag",
+                title="WCAG Accessibility",
+                description="Support WCAG 2.1 AA accessibility with keyboard navigation.",
+                proposed_status=RequirementStatus.CONFIRMED,
+                evidence_quote="Support WCAG 2.1 AA accessibility with keyboard navigation.",
+                category="design_ux",
+            ),
+            ExtractedRequirementCandidate(
+                id="req-dark-hex",
+                title="Dark mode palette",
+                description="Provide dark mode toggle using #4B2E2B.",
+                proposed_status=RequirementStatus.CONFIRMED,
+                evidence_quote="Provide a dark mode toggle using brand hex #4B2E2B.",
+                category="design_ux",
+            ),
+            ExtractedRequirementCandidate(
+                id="req-figma",
+                title="Figma Design Handoff",
+                description="Implement from attached Figma design guidelines PDF.",
+                proposed_status=RequirementStatus.CONFIRMED,
+                evidence_quote="Follow our attached Figma design guidelines PDF.",
+                category="design_ux",
+            ),
+        ],
+    )
+    by_id = {req.id: req for req in outcome.requirements}
+
+    assert by_id["req-vague-ui"].status == RequirementStatus.UNCLEAR
+    assert by_id["req-vague-ui"].evidence_status == EvidenceStatus.VERIFIED
+    assert by_id["req-vague-ui"].evidence_quote == "sleek, modern visual design"
+    assert any("subjective design" in w.lower() for w in outcome.warnings)
+
+    for concrete_id in ("req-wcag", "req-dark-hex", "req-figma"):
+        assert by_id[concrete_id].status == RequirementStatus.CONFIRMED
+        assert by_id[concrete_id].evidence_status == EvidenceStatus.VERIFIED
+
+
+def test_reclassification_preserves_subfacet_traceability_and_ownership() -> None:
+    """verify_reclassification retains parent_requirement_id, subfacet_key, and decision_owner."""
+    from app.schemas import DecisionOwner
+
+    original = "The website should work properly on mobile phones and desktops."
+    ev = EvidenceItem(
+        source_id=EvidenceSourceId.ORIGINAL_REQUEST,
+        quote="mobile phones and desktops",
+        start_offset=35,
+        end_offset=60,
+        verification_status=EvidenceStatus.VERIFIED,
+    )
+    item = RequirementItem(
+        id="req-1-sub",
+        title="Responsive mobile and desktop support",
+        description="Cross-device support.",
+        status=RequirementStatus.UNCLEAR,
+        evidence_quote="mobile phones and desktops",
+        evidence_status=EvidenceStatus.VERIFIED,
+        evidence_items=[ev],
+        decision_owner=DecisionOwner.CLIENT,
+        parent_requirement_id="req-1",
+        subfacet_key="responsive_support",
+    )
+    confirmed = verify_reclassification(original, item, RequirementStatus.CONFIRMED)
+    assert confirmed.decision_owner == DecisionOwner.CLIENT
+    assert confirmed.parent_requirement_id == "req-1"
+    assert confirmed.subfacet_key == "responsive_support"

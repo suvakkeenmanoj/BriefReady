@@ -1977,3 +1977,139 @@ def test_build_analysis_response_ranks_unresolved_decisions_and_preserves_confir
     assert by_req["req-style"].priority.value == "LOW"
     assert [q.target_item_id for q in response.clarification_questions] == ["req-hipaa", "req-style"]
     assert [d.source_requirement_id for d in response.project_brief.deliverables] == ["req-book"]
+
+
+def test_developer_owned_items_excluded_from_client_questions_while_tracked_for_developers() -> None:
+    """Wave 2: Developer-owned MISSING items stay tracked in requirements/priorities/brief notes without becoming client questions."""
+    from app.schemas import DecisionOwner
+
+    raw_request = "Build an online shop for artisan mugs with shopping cart and checkout."
+    payload = ExtractedAnalysisPayload(
+        requirements=[
+            ExtractedRequirementCandidate(
+                id="req-cart",
+                title="Shopping cart and checkout",
+                description="Online cart and checkout workflow.",
+                proposed_status=RequirementStatus.CONFIRMED,
+                evidence_quote="shopping cart and checkout",
+                category="functional_scope",
+            ),
+            ExtractedRequirementCandidate(
+                id="req-db",
+                title="Database Selection",
+                description="Choose PostgreSQL or MySQL schema architecture.",
+                proposed_status=RequirementStatus.MISSING,
+                evidence_quote=None,
+            ),
+            ExtractedRequirementCandidate(
+                id="req-api",
+                title="Internal API Architecture",
+                description="Select internal REST vs GraphQL endpoint architecture.",
+                proposed_status=RequirementStatus.MISSING,
+                evidence_quote=None,
+            ),
+            ExtractedRequirementCandidate(
+                id="req-pay",
+                title="Payment Methods",
+                description="Accepted checkout payment methods not specified.",
+                proposed_status=RequirementStatus.MISSING,
+                evidence_quote=None,
+                category="payments",
+            ),
+            ExtractedRequirementCandidate(
+                id="req-del",
+                title="Delivery Location",
+                description="Delivery areas and zones are unspecified.",
+                proposed_status=RequirementStatus.MISSING,
+                evidence_quote=None,
+                category="delivery_fulfillment",
+            ),
+        ],
+        clarification_questions=[
+            ExtractedClarificationCandidate(
+                id="q-db",
+                question="Which database technology and hosting architecture do you prefer?",
+                target_item_id="req-db",
+            ),
+            ExtractedClarificationCandidate(
+                id="q-vague-pay",
+                question="What specific scope, constraints, or acceptance details are expected for 'Payment Methods'?",
+                target_item_id="req-pay",
+            ),
+            ExtractedClarificationCandidate(
+                id="q-speculative-del",
+                question="Should orders use blockchain drone delivery tracking?",
+                target_item_id="req-del",
+            ),
+        ],
+    )
+
+    response = build_analysis_response(raw_request, payload)
+    by_req = {req.id: req for req in response.requirements}
+
+    assert by_req["req-db"].status == RequirementStatus.MISSING
+    assert by_req["req-db"].decision_owner == DecisionOwner.DEVELOPER
+    assert by_req["req-api"].status == RequirementStatus.MISSING
+    assert by_req["req-api"].decision_owner == DecisionOwner.DEVELOPER
+    assert by_req["req-pay"].decision_owner == DecisionOwner.CLIENT
+    assert by_req["req-del"].decision_owner == DecisionOwner.CLIENT
+
+    # Developer-owned items stay tracked in prioritized_decisions and rendered brief developer notes.
+    prio_by_req = {d.related_requirement_id: d for d in response.prioritized_decisions}
+    assert prio_by_req["req-db"].decision_owner == DecisionOwner.DEVELOPER
+    assert prio_by_req["req-db"].linked_question_id is None
+    assert prio_by_req["req-api"].decision_owner == DecisionOwner.DEVELOPER
+    assert "## Developer Implementation Notes" in response.project_brief.rendered_markdown
+    assert "Database Selection" in response.project_brief.rendered_markdown
+    assert "Internal API Architecture" in response.project_brief.rendered_markdown
+
+    # Client clarification questions must omit developer gaps AND replace rejected poor questions.
+    q_by_target = {q.target_item_id: q for q in response.clarification_questions}
+    assert "req-db" not in q_by_target
+    assert "req-api" not in q_by_target
+    assert "req-pay" in q_by_target
+    assert "req-del" in q_by_target
+    assert "what specific scope" not in q_by_target["req-pay"].question.lower()
+    assert "blockchain" not in q_by_target["req-del"].question.lower()
+    assert "deliver" in q_by_target["req-del"].question.lower()
+
+
+def test_chocolate_brand_subfacets_emit_client_friendly_clarification_questions() -> None:
+    """Wave 2 + Wave 1: Client A Chocolate subfacets emit client-friendly questions tailored to simplicity, aesthetic, and chocolate brand."""
+    raw_request = (
+        "Build a storefront for Client A Chocolates. "
+        "The website should work properly on mobile phones and desktops. "
+        "We want a simple, attractive design that reflects our chocolate brand."
+    )
+    payload = ExtractedAnalysisPayload(
+        requirements=[
+            ExtractedRequirementCandidate(
+                id="req-design",
+                title="Responsive Design and Brand Aesthetic",
+                description="Responsive site with simple attractive chocolate brand aesthetic.",
+                proposed_status=RequirementStatus.CONFIRMED,
+                evidence_quote=(
+                    "The website should work properly on mobile phones and desktops. "
+                    "We want a simple, attractive design that reflects our chocolate brand."
+                ),
+                category="design_ux",
+            )
+        ],
+        clarification_questions=[],
+    )
+
+    response = build_analysis_response(raw_request, payload)
+    by_sub = {req.subfacet_key: req for req in response.requirements if req.subfacet_key}
+    assert by_sub["responsive_support"].status == RequirementStatus.CONFIRMED
+    assert by_sub["design_simplicity"].status == RequirementStatus.UNCLEAR
+    assert by_sub["visual_aesthetic"].status == RequirementStatus.UNCLEAR
+    assert by_sub["brand_guidelines"].status == RequirementStatus.UNCLEAR
+
+    q_by_target = {q.target_item_id: q.question for q in response.clarification_questions}
+    for key in ("design_simplicity", "visual_aesthetic", "brand_guidelines"):
+        req_id = by_sub[key].id
+        assert req_id in q_by_target
+        assert "what specific scope" not in q_by_target[req_id].lower()
+    assert "simple" in q_by_target[by_sub["design_simplicity"].id].lower()
+    assert "websites" in q_by_target[by_sub["visual_aesthetic"].id].lower()
+    assert "chocolate brand" in q_by_target[by_sub["brand_guidelines"].id].lower()

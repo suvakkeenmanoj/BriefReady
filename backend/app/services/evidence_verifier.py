@@ -52,6 +52,67 @@ _MIXED_PLATFORM_UI_RE = re.compile(
     re.IGNORECASE,
 )
 
+_RESPONSIVE_PLATFORM_SUBFACET_RE = re.compile(
+    r"(?:(?:work(?:s|ing)?\s+(?:properly\s+|well\s+|cleanly\s+)?on|support(?:s|ing)?|compatible\s+with)\s+)?"
+    r"(?:desktops?\s+and\s+mobile(?:\s+(?:phones?|devices?|browsers?))?"
+    r"|mobile(?:\s+(?:phones?|devices?|browsers?))?\s+and\s+desktops?"
+    r"|ios\s+and\s+android(?:\s+(?:phones?|devices?|apps?))?"
+    r"|web\s+and\s+mobile(?:\s+(?:apps?|browsers?))?)",
+    re.IGNORECASE,
+)
+
+_UI_DESIGN_CONTEXT_RE = re.compile(
+    r"\b(?:design|layout|interface|ui|ux|look|style|styling|appearance|aesthetic|visuals?|website|site|web\s+app|portal|store|storefront|brand)\b",
+    re.IGNORECASE,
+)
+
+_CONCRETE_VISUAL_SPEC_RE = re.compile(
+    r"(?:#[0-9a-fA-F]{3,8}\b"
+    r"|\b(?:wcag(?:\s*(?:2\.[01]|a{1,3}))?|ada\b|section\s*508|screen\s*readers?|keyboard[- ]only|aria\b|"
+    r"figma|storybook|sketch|tailwind|dark\s+mode\s+toggle|theme\s+switcher|"
+    r"brand\s+guidelines?\s+(?:attached|provided|pdf|doc(?:ument)?)|"
+    r"logo\s+(?:attached|provided)|provided\s+(?:logo|brand\s+guidelines?|design\s+files?))\b)",
+    re.IGNORECASE,
+)
+
+_CONCRETE_CAPABILITY_OR_METRIC_RE = re.compile(
+    r"(?:"
+    r"\b\d+(?:\.\d+)?\s*(?:ms|s|sec|seconds?|fps|px|rem|%|mb|gb|users?|employees?|customers?|patients?)\b"
+    r"|\b(?:cart|checkout|booking|appointment|search|login|sign[- ]in|dashboard|kanban|catalog|upload|"
+    r"api|export|filter|notification|sms|email|whatsapp|upi|stripe|razorpay|shipping|delivery|portfolio|"
+    r"database|postgres\w*|mysql|redis|aws|gcp|azure|vercel|render)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+_SIMPLE_DESIGN_SUBFACET_RE = re.compile(
+    r"\b(?:simple|minimal(?:ist)?|uncluttered)(?:\s+(?:and\s+(?:clean|minimal(?:ist)?|intuitive)\s+)?(?:design|layout|interface|ui))?\b",
+    re.IGNORECASE,
+)
+
+_ATTRACTIVE_VISUAL_SUBFACET_RE = re.compile(
+    r"\b(?:attractive|visually\s+appealing|eye[- ]catching|striking|stylish|sleek|modern|polished|aesthetic)(?:\s+(?:visual\s+)?(?:design|appearance|look|interface|ui|layout|styling))?\b",
+    re.IGNORECASE,
+)
+
+_BRAND_IDENTITY_SUBFACET_RE = re.compile(
+    r"\b(?:(?:reflect(?:s|ing)?|represent(?:s|ing)?|match(?:es|ing)?|express(?:es|ing)?|fit(?:s|ting)?|align(?:s|ed)?\s+with)\s+"
+    r"(?:(?:our|the|their|this)\s+)?(?:(?P<prefix>[a-z0-9][a-z0-9'-]*(?:\s+[a-z0-9][a-z0-9'-]*){0,2})\s+)?brand(?:\s+(?:identity|guidelines?|aesthetic|look|style|personality|story|voice))?"
+    r"|brand\s+(?:identity|guidelines?))\b",
+    re.IGNORECASE,
+)
+
+_BRAND_GENERIC_PREFIX_WORDS = frozenset(
+    {"our", "the", "a", "an", "new", "own", "existing", "company", "current", "visual"}
+)
+
+_SUBJECTIVE_DESIGN_CLAIM_RE = re.compile(
+    r"\b(?:simple|clean|minimal(?:ist)?|uncluttered|attractive|modern|sleek|stylish|striking|"
+    r"visually\s+appealing|eye[- ]catching|professional|premium|intuitive|user[- ]friendly|"
+    r"aesthetic|polished|super\s+fast|very\s+fast)\b",
+    re.IGNORECASE,
+)
+
 _MIXED_CAPACITY_SCALING_RE = re.compile(
     r"(?P<left>(?:initially\s+)?(?:support|handle|serve|accommodate|launch\s+(?:for|with))\s+(?:up\s+to\s+|at\s+least\s+)?\d[\d,]*\+?\s+(?:employees?|users?|staff|members?|customers?|patients?|concurrent\s+users?)(?:\s+initially)?)"
     r"\s*(?:,\s*and|and)\s+"
@@ -1098,8 +1159,10 @@ def _split_mixed_unclear_item(
     used_ids: set[str],
     category_by_id: dict[str, str],
 ) -> list[RequirementItem] | None:
-    """Split verified UNCLEAR items containing distinct concrete + subjective clauses."""
-    if item.status != RequirementStatus.UNCLEAR or item.evidence_status != EvidenceStatus.VERIFIED:
+    """Split verified items combining distinct concrete + subjective clauses."""
+    if item.status not in (RequirementStatus.UNCLEAR, RequirementStatus.CONFIRMED):
+        return None
+    if item.evidence_status != EvidenceStatus.VERIFIED:
         return None
 
     passage_pairs: list[tuple[str, EvidenceItem | None]] = (
@@ -1180,6 +1243,236 @@ def _split_mixed_unclear_item(
                 )
 
     return None
+
+
+def _build_brand_subfacet_title(raw_prefix: str | None) -> str:
+    if not raw_prefix:
+        return "Brand identity and visual guidelines"
+    words = [
+        word
+        for word in raw_prefix.strip().split()
+        if word.casefold() not in _BRAND_GENERIC_PREFIX_WORDS
+    ]
+    if not words:
+        return "Brand identity and visual guidelines"
+    brand_phrase = " ".join(words)
+    return f"{brand_phrase[0].upper()}{brand_phrase[1:]} brand identity and guidelines"
+
+
+def _spans_overlap_ranges(
+    span_a: tuple[str, int, int],
+    span_b: tuple[str, int, int],
+) -> bool:
+    return span_a[0] == span_b[0] and max(span_a[1], span_b[1]) < min(span_a[2], span_b[2])
+
+
+def _split_compound_design_subfacets(
+    original_request: str,
+    item: RequirementItem,
+    used_ids: set[str],
+    category_by_id: dict[str, str],
+) -> tuple[list[RequirementItem], str | None] | None:
+    """Decompose compound device-support + subjective aesthetic/brand items into subfacets with exact offsets."""
+    if item.evidence_status != EvidenceStatus.VERIFIED:
+        return None
+    if item.status not in (RequirementStatus.CONFIRMED, RequirementStatus.UNCLEAR):
+        return None
+
+    passage_pairs: list[tuple[str, EvidenceItem | None]] = (
+        [(ev.quote, ev) for ev in item.evidence_items]
+        if item.evidence_items
+        else [(q, None) for q in _candidate_item_quotes(item)]
+    )
+    if not passage_pairs:
+        return None
+
+    combined_quote_text = " ".join(quote for quote, _ in passage_pairs)
+    single_clause_m1_ui = bool(_MIXED_PLATFORM_UI_RE.search(combined_quote_text))
+
+    responsive_candidate: tuple[EvidenceItem, str, str] | None = None
+    subjective_candidates: dict[str, tuple[EvidenceItem, str, str]] = {}
+    used_sub_spans: list[tuple[str, int, int]] = []
+
+    for quote_text, source_passage in passage_pairs:
+        if responsive_candidate is None:
+            resp_match = _RESPONSIVE_PLATFORM_SUBFACET_RE.search(quote_text)
+            if resp_match is not None:
+                resp_res = _find_quote_within_evidence_span(
+                    original_request, source_passage, resp_match.group(0)
+                )
+                if resp_res.is_verified and resp_res.matched_quote is not None:
+                    if not _is_scope_exclusion_applicable_to_item(
+                        item,
+                        confirmed_clause_text=resp_res.matched_quote,
+                    ):
+                        resp_ev = _build_verified_evidence_item(resp_res)
+                        resp_span = (
+                            resp_ev.source_id.value,
+                            resp_ev.start_offset or 0,
+                            resp_ev.end_offset or 0,
+                        )
+                        responsive_candidate = (
+                            resp_ev,
+                            "Responsive mobile and desktop support",
+                            "Verified responsive mobile and desktop support explicitly stated in the request.",
+                        )
+                        used_sub_spans.append(resp_span)
+
+        has_ui_context = bool(
+            _UI_DESIGN_CONTEXT_RE.search(quote_text)
+            or _UI_DESIGN_CONTEXT_RE.search(f"{item.title} {item.description}")
+        )
+        if not has_ui_context or _CONCRETE_VISUAL_SPEC_RE.search(quote_text):
+            continue
+
+        for subfacet_key, pattern, title_fn, desc_text in (
+            (
+                "design_simplicity",
+                _SIMPLE_DESIGN_SUBFACET_RE,
+                lambda _m: "Simple design",
+                "Clarify layout simplicity, content density, and navigation expectations.",
+            ),
+            (
+                "visual_aesthetic",
+                _ATTRACTIVE_VISUAL_SUBFACET_RE,
+                lambda m: (
+                    "Attractive visual appearance"
+                    if re.search(r"\b(?:attractive|appealing|eye[- ]catching|stylish|striking)\b", m.group(0), re.IGNORECASE)
+                    else "Visual design and aesthetic polish"
+                ),
+                "Clarify visual style references, palette direction, and aesthetic expectations.",
+            ),
+            (
+                "brand_guidelines",
+                _BRAND_IDENTITY_SUBFACET_RE,
+                lambda m: _build_brand_subfacet_title(
+                    m.group("prefix") if "prefix" in m.re.groupindex else None
+                ),
+                "Clarify brand guidelines, logo assets, colors, and typography to reflect the brand.",
+            ),
+        ):
+            if subfacet_key in subjective_candidates:
+                continue
+            match = pattern.search(quote_text)
+            if match is None:
+                continue
+            sub_res = _find_quote_within_evidence_span(
+                original_request, source_passage, match.group(0)
+            )
+            if not sub_res.is_verified or sub_res.matched_quote is None:
+                continue
+            sub_ev = _build_verified_evidence_item(sub_res)
+            sub_span = (
+                sub_ev.source_id.value,
+                sub_ev.start_offset or 0,
+                sub_ev.end_offset or 0,
+            )
+            if any(_spans_overlap_ranges(sub_span, existing) for existing in used_sub_spans):
+                continue
+            used_sub_spans.append(sub_span)
+            subjective_candidates[subfacet_key] = (
+                sub_ev,
+                title_fn(match),
+                desc_text,
+            )
+
+    should_decompose = (
+        len(subjective_candidates) >= 2
+        or (
+            responsive_candidate is not None
+            and len(subjective_candidates) >= 1
+            and not single_clause_m1_ui
+        )
+    )
+    if not should_decompose:
+        return None
+
+    parent_id = item.id
+    parent_category = category_by_id.get(parent_id, "design_ux")
+    children: list[RequirementItem] = []
+
+    if responsive_candidate is not None:
+        resp_ev, resp_title, resp_desc = responsive_candidate
+        resp_id = _resolve_unique_id(f"{parent_id}-responsive", len(used_ids), used_ids)
+        category_by_id.setdefault(resp_id, "functional_scope")
+        children.append(
+            RequirementItem(
+                id=resp_id,
+                title=resp_title,
+                description=resp_desc,
+                status=RequirementStatus.CONFIRMED,
+                evidence_quote=resp_ev.quote,
+                evidence_status=EvidenceStatus.VERIFIED,
+                evidence_items=[resp_ev],
+                decision_owner=item.decision_owner,
+                parent_requirement_id=parent_id,
+                subfacet_key="responsive_support",
+            )
+        )
+
+    suffix_by_key = {
+        "design_simplicity": "simple",
+        "visual_aesthetic": "aesthetic",
+        "brand_guidelines": "brand",
+    }
+    primary_unclear_id: str | None = None
+    for subfacet_key in ("design_simplicity", "visual_aesthetic", "brand_guidelines"):
+        if subfacet_key not in subjective_candidates:
+            continue
+        sub_ev, sub_title, sub_desc = subjective_candidates[subfacet_key]
+        child_id = _resolve_unique_id(
+            f"{parent_id}-{suffix_by_key[subfacet_key]}",
+            len(used_ids),
+            used_ids,
+        )
+        if primary_unclear_id is None:
+            primary_unclear_id = child_id
+        category_by_id.setdefault(child_id, parent_category or "design_ux")
+        children.append(
+            RequirementItem(
+                id=child_id,
+                title=sub_title,
+                description=sub_desc,
+                status=RequirementStatus.UNCLEAR,
+                evidence_quote=sub_ev.quote,
+                evidence_status=EvidenceStatus.VERIFIED,
+                evidence_items=[sub_ev],
+                evidence_note="Decomposed subjective subfacet requiring client clarification.",
+                decision_owner=item.decision_owner,
+                parent_requirement_id=parent_id,
+                subfacet_key=subfacet_key,
+            )
+        )
+
+    return children, primary_unclear_id
+
+
+def _is_subjective_unactionable_design_claim(
+    candidate: ExtractedRequirementCandidate,
+    verified_evidence_items: Sequence[EvidenceItem],
+) -> bool:
+    """Return True when a CONFIRMED-proposed item cites only subjective design/qualitative phrases without concrete specs."""
+    quotes = [ev.quote for ev in verified_evidence_items if ev.quote]
+    if not quotes:
+        return False
+
+    combined_quotes = " ".join(quotes)
+    combined_all = f"{candidate.title} {candidate.description} {combined_quotes}"
+    if (
+        _CONCRETE_VISUAL_SPEC_RE.search(combined_all)
+        or _RESPONSIVE_PLATFORM_SUBFACET_RE.search(combined_quotes)
+        or _CONCRETE_CAPABILITY_OR_METRIC_RE.search(combined_quotes)
+    ):
+        return False
+
+    has_subjective_phrase = bool(
+        _SUBJECTIVE_DESIGN_CLAIM_RE.search(combined_quotes)
+        or _BRAND_IDENTITY_SUBFACET_RE.search(combined_quotes)
+    )
+    if not has_subjective_phrase:
+        return False
+
+    return bool(_UI_DESIGN_CONTEXT_RE.search(combined_all))
 
 
 def _split_mixed_domain_hosting_item(
@@ -1447,8 +1740,47 @@ def verify_requirements(
                                 evidence_note="Downgraded from CONFIRMED: quote indicates undecided hosting or negated domain ownership.",
                             )
                         )
-                    elif not _is_duplicate_domain_ownership_item(confirmed_item, verified_items):
-                        verified_items.append(confirmed_item)
+                    else:
+                        subfacet_outcome = _split_compound_design_subfacets(
+                            original_request,
+                            confirmed_item,
+                            used_ids,
+                            category_by_id,
+                        )
+                        if subfacet_outcome is not None:
+                            subfacet_items, primary_unclear_id = subfacet_outcome
+                            if raw_id and primary_unclear_id:
+                                id_mapping[raw_id] = primary_unclear_id
+                            verified_items.extend(subfacet_items)
+                        else:
+                            mixed_confirmed_split = _split_mixed_unclear_item(
+                                original_request,
+                                confirmed_item,
+                                used_ids,
+                                category_by_id,
+                            )
+                            if mixed_confirmed_split is not None:
+                                verified_items.extend(mixed_confirmed_split)
+                            elif _is_subjective_unactionable_design_claim(
+                                candidate, verified_evidence_items
+                            ):
+                                warnings.append(
+                                    f"Downgraded '{candidate.title}' ({resolved_id}) from CONFIRMED to UNCLEAR: subjective design or qualitative expectation requires concrete clarification."
+                                )
+                                verified_items.append(
+                                    RequirementItem(
+                                        id=resolved_id,
+                                        title=candidate.title,
+                                        description=candidate.description,
+                                        status=RequirementStatus.UNCLEAR,
+                                        evidence_quote=primary_quote,
+                                        evidence_status=EvidenceStatus.VERIFIED,
+                                        evidence_items=verified_evidence_items,
+                                        evidence_note="Downgraded from CONFIRMED: subjective design or qualitative expectation requires concrete clarification.",
+                                    )
+                                )
+                            elif not _is_duplicate_domain_ownership_item(confirmed_item, verified_items):
+                                verified_items.append(confirmed_item)
             else:
                 warnings.append(
                     f"Downgraded '{candidate.title}' ({resolved_id}) from CONFIRMED to UNCLEAR: {primary_failure}"
@@ -1493,23 +1825,39 @@ def verify_requirements(
                 evidence_items=verified_evidence_items,
                 evidence_note=out_of_scope_note,
             )
-            split_items = _split_mixed_domain_hosting_item(
-                original_request,
-                unclear_item,
-                used_ids,
-                category_by_id,
-            ) or _split_mixed_unclear_item(
-                original_request,
-                unclear_item,
-                used_ids,
-                category_by_id,
+            subfacet_outcome = (
+                _split_compound_design_subfacets(
+                    original_request,
+                    unclear_item,
+                    used_ids,
+                    category_by_id,
+                )
+                if not out_of_scope_note
+                else None
             )
-            if split_items is not None:
-                for split_item in split_items:
-                    if not _is_duplicate_domain_ownership_item(split_item, verified_items):
-                        verified_items.append(split_item)
+            if subfacet_outcome is not None:
+                subfacet_items, primary_unclear_id = subfacet_outcome
+                if raw_id and primary_unclear_id:
+                    id_mapping[raw_id] = primary_unclear_id
+                verified_items.extend(subfacet_items)
             else:
-                verified_items.append(unclear_item)
+                split_items = _split_mixed_domain_hosting_item(
+                    original_request,
+                    unclear_item,
+                    used_ids,
+                    category_by_id,
+                ) or _split_mixed_unclear_item(
+                    original_request,
+                    unclear_item,
+                    used_ids,
+                    category_by_id,
+                )
+                if split_items is not None:
+                    for split_item in split_items:
+                        if not _is_duplicate_domain_ownership_item(split_item, verified_items):
+                            verified_items.append(split_item)
+                else:
+                    verified_items.append(unclear_item)
         else:
             has_candidate_quote = bool(
                 (candidate.evidence_quote and candidate.evidence_quote.strip())
@@ -1622,6 +1970,9 @@ def verify_reclassification(
             evidence_items=reverified_items,
             evidence_note=item.evidence_note,
             change_status=item.change_status,
+            decision_owner=item.decision_owner,
+            parent_requirement_id=item.parent_requirement_id,
+            subfacet_key=item.subfacet_key,
         )
 
     # target_status == RequirementStatus.UNCLEAR
@@ -1636,6 +1987,9 @@ def verify_reclassification(
             evidence_items=reverified_items,
             evidence_note=item.evidence_note,
             change_status=item.change_status,
+            decision_owner=item.decision_owner,
+            parent_requirement_id=item.parent_requirement_id,
+            subfacet_key=item.subfacet_key,
         )
 
     return RequirementItem(
@@ -1648,4 +2002,7 @@ def verify_reclassification(
         evidence_items=[],
         evidence_note=failure_reason or item.evidence_note,
         change_status=item.change_status,
+        decision_owner=item.decision_owner,
+        parent_requirement_id=item.parent_requirement_id,
+        subfacet_key=item.subfacet_key,
     )

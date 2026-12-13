@@ -606,3 +606,150 @@ test("M3 clarification validators, source labels, and /api/clarify + /api/reclas
     globalThis.fetch = originalFetch;
   }
 });
+
+test("Wave 3 ownership and compound subfacet fields validate cleanly while keeping legacy payloads valid", () => {
+  const chocolateText =
+    "The website should work properly on mobile phones and desktops. We want a simple, attractive design that reflects our chocolate brand.";
+  const chocolatePayload = {
+    original_request: chocolateText,
+    requirements: [
+      {
+        id: "req-resp",
+        title: "Responsive mobile and desktop support",
+        description: "Support responsive layouts on mobile phones and desktop screens.",
+        status: "CONFIRMED",
+        evidence_quote: "work properly on mobile phones and desktops.",
+        evidence_status: "VERIFIED",
+        evidence_note: null,
+        evidence_items: [
+          {
+            source_id: "original_request",
+            quote: "work properly on mobile phones and desktops.",
+            start_offset: 22,
+            end_offset: 64,
+            verification_status: "VERIFIED",
+          },
+        ],
+        parent_requirement_id: "req-compound-design",
+        subfacet_key: "responsive_support",
+        decision_owner: "CLIENT",
+      },
+      {
+        id: "req-simple",
+        title: "Simple design",
+        description: "Clarify layout simplicity and visual density.",
+        status: "UNCLEAR",
+        evidence_quote: "We want a simple, attractive design that reflects our chocolate brand.",
+        evidence_status: "VERIFIED",
+        evidence_note: null,
+        evidence_items: [
+          {
+            source_id: "original_request",
+            quote: "We want a simple, attractive design that reflects our chocolate brand.",
+            start_offset: 65,
+            end_offset: 137,
+            verification_status: "VERIFIED",
+          },
+        ],
+        parent_requirement_id: "req-compound-design",
+        subfacet_key: "design_simplicity",
+        decision_owner: "CLIENT",
+        impact_level: "LOW",
+      },
+      {
+        id: "req-db-arch",
+        title: "Database Schema and Caching Strategy",
+        description: "Select internal database engine and caching architecture.",
+        status: "MISSING",
+        evidence_quote: null,
+        evidence_status: "NOT_APPLICABLE",
+        evidence_note: null,
+        decision_owner: "DEVELOPER",
+        impact_level: "MEDIUM",
+      },
+    ],
+    clarification_questions: [
+      {
+        id: "q-simple",
+        question: "What does a simple layout mean for your homepage and product catalog?",
+        target_item_id: "req-simple",
+        target_status: "UNCLEAR",
+        rationale: "Visual simplicity preferences vary by storefront.",
+        impact_level: "LOW",
+      },
+    ],
+    conflicts: [],
+    prioritized_decisions: [
+      {
+        decision_id: "dec-simple",
+        target_type: "REQUIREMENT",
+        target_id: "req-simple",
+        title: "Simple design",
+        target_status: "UNCLEAR",
+        priority: "LOW",
+        score: 2,
+        factor_scores: {
+          scope: 1,
+          budget_cost: 0,
+          timeline: 0,
+          architecture: 0,
+          operational_risk: 1,
+          total_score: 2,
+        },
+        reason: "Visual density can be refined during design review.",
+        risk_if_unresolved: "Can be decided during implementation.",
+        dependency_notes: [],
+        related_requirement_id: "req-simple",
+        related_conflict_id: null,
+        linked_question_id: "q-simple",
+        dimension_id: null,
+        rank: 1,
+        decision_owner: "CLIENT",
+      },
+      {
+        decision_id: "dec-db",
+        target_type: "REQUIREMENT",
+        target_id: "req-db-arch",
+        title: "Database Schema and Caching Strategy",
+        target_status: "MISSING",
+        priority: "MEDIUM",
+        score: 6,
+        factor_scores: {
+          scope: 1,
+          budget_cost: 1,
+          timeline: 1,
+          architecture: 3,
+          operational_risk: 0,
+          total_score: 6,
+        },
+        reason: "Engineering architecture choice required before backend build.",
+        risk_if_unresolved: "Data model may require refactoring later.",
+        dependency_notes: [],
+        related_requirement_id: "req-db-arch",
+        related_conflict_id: null,
+        linked_question_id: null,
+        dimension_id: null,
+        rank: 2,
+        decision_owner: "DEVELOPER",
+      },
+    ],
+    project_brief: makeBaseBrief(),
+    warnings: [],
+  };
+
+  assert.equal(isAnalysisResponse(chocolatePayload), true);
+
+  // Invalid decision_owner must fail validation
+  const invalidOwnerPayload = structuredClone(chocolatePayload);
+  invalidOwnerPayload.requirements[0].decision_owner = "ADMIN";
+  assert.equal(isAnalysisResponse(invalidOwnerPayload), false);
+
+  const invalidDecisionOwner = structuredClone(chocolatePayload.prioritized_decisions[0]);
+  invalidDecisionOwner.decision_owner = "OTHER";
+  assert.equal(isPrioritizedDecision(invalidDecisionOwner), false);
+
+  // Invalid non-string subfacet_key or parent_requirement_id must fail validation
+  const invalidSubfacetPayload = structuredClone(chocolatePayload);
+  invalidSubfacetPayload.requirements[0].subfacet_key = 42;
+  assert.equal(isAnalysisResponse(invalidSubfacetPayload), false);
+});

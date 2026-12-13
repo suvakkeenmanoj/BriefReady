@@ -10,6 +10,7 @@ from app.schemas.brief import (
     ConflictItem,
     ConflictRelationship,
     ConflictResolutionStatus,
+    DecisionOwner,
     ImpactFactorScores,
     ImpactLevel,
     PrioritizedDecision,
@@ -19,6 +20,7 @@ from app.schemas.brief import (
 from app.services.completeness import (
     ProjectContextProfile,
     build_project_context_profile,
+    classify_decision_owner,
     infer_requirement_dimension,
     infer_requirement_subfacet,
 )
@@ -836,8 +838,29 @@ def prioritize_decisions(
                 reason=spec.reason,
                 risk_if_unresolved=spec.risk_if_unresolved,
                 dependency_notes=list(spec.dependency_notes),
+                decision_owner=DecisionOwner.CLIENT,
             )
         )
+
+    active_conflict_involved_ids: set[str] = set(conflict_represented_req_ids)
+    for conflict in active_conflicts:
+        active_conflict_involved_ids.update(conflict.involved_requirement_ids)
+
+    owner_by_req_id: dict[str, DecisionOwner] = {}
+    for item in requirements:
+        if item.status == RequirementStatus.CONFIRMED:
+            continue
+        if item.id in active_conflict_involved_ids:
+            owner_by_req_id[item.id] = DecisionOwner.CLIENT
+        elif item.decision_owner is not None:
+            owner_by_req_id[item.id] = item.decision_owner
+        else:
+            owner_by_req_id[item.id] = classify_decision_owner(
+                item,
+                original_request=original_request,
+                category_by_id=resolved_categories,
+                conflict_involved_ids=active_conflict_involved_ids,
+            )
 
     for item in requirements:
         if item.status == RequirementStatus.CONFIRMED:
@@ -868,6 +891,7 @@ def prioritize_decisions(
                 reason=spec.reason,
                 risk_if_unresolved=spec.risk_if_unresolved,
                 dependency_notes=list(spec.dependency_notes),
+                decision_owner=owner_by_req_id.get(item.id),
             )
         )
 
@@ -906,6 +930,7 @@ def prioritize_decisions(
                     "impact_level": spec.priority,
                     "impact_reason": spec.reason,
                     "risk_if_unresolved": spec.risk_if_unresolved,
+                    "decision_owner": owner_by_req_id.get(item.id, item.decision_owner),
                 }
             )
         )

@@ -326,3 +326,199 @@ test("M3 custom tasks and synchronized Markdown/plain-text workspace exports wor
   assert.match(txt, /Where should the portal be hosted\?/);
   assert.match(txt, /Confirm staging DNS TTL/);
 });
+
+test("Wave 3 exports separate client decisions, developer responsibilities, evidence traceability, and omit numerical scores", () => {
+  const chocolateText =
+    "The website should work properly on mobile phones and desktops. We want a simple, attractive design that reflects our chocolate brand.";
+  const requirements = [
+    {
+      id: "req-resp",
+      title: "Responsive mobile and desktop support",
+      description: "Works on phones and desktop browsers.",
+      status: "CONFIRMED",
+      evidence_quote: "work properly on mobile phones and desktops.",
+      evidence_status: "VERIFIED",
+      evidence_items: [
+        {
+          source_id: "original_request",
+          quote: "work properly on mobile phones and desktops.",
+          start_offset: 22,
+          end_offset: 64,
+          verification_status: "VERIFIED",
+        },
+      ],
+      parent_requirement_id: "req-brand",
+      subfacet_key: "responsive_support",
+      decision_owner: "CLIENT",
+    },
+    {
+      id: "req-brand-guide",
+      title: "Chocolate brand identity and visual guidelines",
+      description: "Brand colors, typography, and imagery need confirmation.",
+      status: "UNCLEAR",
+      evidence_quote: "reflects our chocolate brand.",
+      evidence_status: "VERIFIED",
+      evidence_items: [
+        {
+          source_id: "original_request",
+          quote: "reflects our chocolate brand.",
+          start_offset: 108,
+          end_offset: 137,
+          verification_status: "VERIFIED",
+        },
+      ],
+      parent_requirement_id: "req-brand",
+      subfacet_key: "brand_guidelines",
+      decision_owner: "CLIENT",
+      impact_level: "MEDIUM",
+    },
+    {
+      id: "req-dev-cache",
+      title: "Database and Caching Architecture",
+      description: "Internal database indexing and cache selection.",
+      status: "MISSING",
+      evidence_quote: null,
+      evidence_status: "NOT_APPLICABLE",
+      decision_owner: "DEVELOPER",
+      impact_level: "MEDIUM",
+    },
+  ];
+
+  const reqMap = new Map(requirements.map((item) => [item.id, item]));
+  const clarificationQuestions = [
+    {
+      id: "q-brand",
+      question: "Do you already have brand colors, logo files, or product photos we should match?",
+      target_item_id: "req-brand-guide",
+      target_status: "UNCLEAR",
+      rationale: "Needed to design the storefront visuals accurately.",
+      impact_level: "MEDIUM",
+    },
+    {
+      id: "q-dev-leak",
+      question: "Which cache eviction policy should the backend use?",
+      target_item_id: "req-dev-cache",
+      target_status: "MISSING",
+      rationale: "Internal technical question should never be exported for the client.",
+      impact_level: "MEDIUM",
+    },
+  ];
+
+  // Client-facing clarification export must omit DEVELOPER-owned targets
+  const exportedQuestions = formatClarificationQuestionsText(clarificationQuestions, reqMap);
+  assert.match(exportedQuestions, /brand colors, logo files/);
+  assert.doesNotMatch(exportedQuestions, /cache eviction policy/);
+
+  const projectRecord = {
+    project_id: "proj-choc",
+    name: "Artisan Chocolate Store",
+    schema_version: 1,
+    updated_at: "2026-12-13T10:00:00.000Z",
+    original_request: chocolateText,
+    latest_clarification_response: null,
+    previous_project_snapshot: null,
+    current_project_snapshot: {
+      analysis: {
+        original_request: chocolateText,
+        requirements,
+        clarification_questions: clarificationQuestions,
+        conflicts: [],
+        prioritized_decisions: [
+          {
+            decision_id: "dec-brand",
+            target_type: "REQUIREMENT",
+            target_id: "req-brand-guide",
+            title: "Chocolate brand identity and visual guidelines",
+            target_status: "UNCLEAR",
+            priority: "MEDIUM",
+            score: 7,
+            factor_scores: {
+              scope: 2,
+              budget_cost: 1,
+              timeline: 1,
+              architecture: 1,
+              operational_risk: 2,
+              total_score: 7,
+            },
+            reason: "Design styling depends on existing brand assets.",
+            risk_if_unresolved: "Visual layout and styling may need revision after review.",
+            dependency_notes: [],
+            related_requirement_id: "req-brand-guide",
+            related_conflict_id: null,
+            linked_question_id: "q-brand",
+            dimension_id: null,
+            rank: 1,
+            decision_owner: "CLIENT",
+          },
+          {
+            decision_id: "dec-dev",
+            target_type: "REQUIREMENT",
+            target_id: "req-dev-cache",
+            title: "Database and Caching Architecture",
+            target_status: "MISSING",
+            priority: "MEDIUM",
+            score: 5,
+            factor_scores: {
+              scope: 1,
+              budget_cost: 0,
+              timeline: 1,
+              architecture: 3,
+              operational_risk: 0,
+              total_score: 5,
+            },
+            reason: "Selected by the engineering team during implementation.",
+            risk_if_unresolved: "Internal database structure could need tuning later.",
+            dependency_notes: [],
+            related_requirement_id: "req-dev-cache",
+            related_conflict_id: null,
+            linked_question_id: null,
+            dimension_id: null,
+            rank: 2,
+            decision_owner: "DEVELOPER",
+          },
+        ],
+        project_brief: {
+          summary: "Responsive storefront for a chocolate brand.",
+          confirmed_scope: ["Responsive mobile and desktop support"],
+          unresolved_decisions: ["Chocolate brand identity — [To be confirmed]"],
+          deliverables: [
+            {
+              id: "del-resp",
+              title: "Responsive mobile and desktop support",
+              description: "Implement responsive layout across phones and desktops.",
+              source_requirement_id: "req-resp",
+              completed: false,
+            },
+          ],
+          rendered_markdown: "# Project Brief\n\n## Confirmed Scope\n- Responsive mobile and desktop support",
+        },
+        warnings: [],
+      },
+      brief_draft: "# Project Brief\n\n## Confirmed Scope\n- Responsive mobile and desktop support",
+      deliverable_checks_by_req_id: { "req-resp": false },
+    },
+    change_summary: null,
+    custom_tasks: [],
+  };
+
+  const md = formatWorkspaceExportMarkdown(projectRecord);
+  assert.match(md, /## Confirmed Requirements & Evidence Traceability/);
+  assert.match(md, /work properly on mobile phones and desktops\./);
+  assert.match(md, /## Open Client Decisions & Risks/);
+  assert.match(md, /Medium severity/);
+  assert.match(md, /Risk if unresolved: Visual layout and styling may need revision/);
+  assert.match(md, /## Developer Implementation Notes/);
+  assert.match(md, /\*\*Database and Caching Architecture\*\* — \[Developer responsibility\]/);
+  assert.doesNotMatch(md, /Which cache eviction policy should the backend use\?/);
+  assert.doesNotMatch(md, /\bScore\b/i);
+  assert.doesNotMatch(md, /\b\d\/3\b/);
+
+  const txt = formatWorkspaceExportText(projectRecord);
+  assert.match(txt, /Confirmed Requirements & Evidence Traceability/);
+  assert.match(txt, /Open Client Decisions \(\[To be confirmed\]\) & Risks:/);
+  assert.match(txt, /Developer Implementation Notes/);
+  assert.match(txt, /Database and Caching Architecture — \[Developer responsibility\]/);
+  assert.doesNotMatch(txt, /Which cache eviction policy should the backend use\?/);
+  assert.doesNotMatch(txt, /\bScore\b/i);
+  assert.doesNotMatch(txt, /\b\d\/3\b/);
+});

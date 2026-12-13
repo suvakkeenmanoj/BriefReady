@@ -542,3 +542,115 @@ def test_reclassify_endpoint_synchronizes_all_transitions_and_blocks_invalid_pro
         assert wish_item.status == RequirementStatus.MISSING
         assert wish_item.evidence_items == []
         assert all("req-wish" not in c.involved_requirement_ids for c in missing_snap.conflicts)
+
+
+def test_clarify_and_reclassify_preserve_ownership_subfacets_and_reevaluate_constraints(
+    test_settings: Settings,
+) -> None:
+    """Wave 2: Multi-turn clarify and /api/reclassify preserve subfacet traceability while re-evaluating explicit client constraints."""
+    orig = (
+        "Build a storefront for Client A Chocolates. "
+        "The website should work properly on mobile phones and desktops. "
+        "We want a simple, attractive design that reflects our chocolate brand."
+    )
+    initial_payload = {
+        "requirements": [
+            {
+                "id": "r-design",
+                "title": "Responsive Design and Brand Aesthetic",
+                "description": "Responsive design and brand aesthetic.",
+                "proposed_status": "CONFIRMED",
+                "evidence_quote": (
+                    "The website should work properly on mobile phones and desktops. "
+                    "We want a simple, attractive design that reflects our chocolate brand."
+                ),
+                "category": "design_ux",
+            },
+            {
+                "id": "r-db",
+                "title": "Database Selection",
+                "description": "Choose relational database engine and schema structure.",
+                "proposed_status": "MISSING",
+                "evidence_quote": None,
+            },
+        ],
+        "clarification_questions": [],
+    }
+    clar_text = "We must use PostgreSQL 16 for order data."
+    clar_payload = {
+        "requirements": [
+            {
+                "id": "r-db",
+                "title": "PostgreSQL 16 Requirement",
+                "description": "Store order data in PostgreSQL 16.",
+                "proposed_status": "UNCLEAR",
+                "source_id": "latest_clarification_response",
+                "evidence_quote": "must use PostgreSQL 16 for order data",
+                "proposed_change_status": "CHANGED",
+            }
+        ],
+        "question_updates": [],
+        "clarification_questions": [],
+        "conflicts": [],
+    }
+
+    responses = [
+        SimpleNamespace(text=json.dumps(initial_payload)),
+        SimpleNamespace(text=json.dumps(clar_payload)),
+    ]
+    call_idx = 0
+
+    async def create_response(**_):
+        nonlocal call_idx
+        resp = responses[call_idx]
+        call_idx += 1
+        return resp
+
+    mock_client = _mock_client(create_response)
+    for client in _build_client(test_settings, lambda _: mock_client):
+        s1_resp = client.post("/api/analyze", json={"client_request": orig})
+        assert s1_resp.status_code == 200
+        s1 = AnalysisResponse.model_validate(s1_resp.json())
+
+        s1_by_sub = {r.subfacet_key: r for r in s1.requirements if r.subfacet_key}
+        brand_item = s1_by_sub["brand_guidelines"]
+        assert brand_item.parent_requirement_id == "r-design"
+        assert brand_item.decision_owner == "CLIENT"
+
+        s1_by_id = {r.id: r for r in s1.requirements}
+        assert s1_by_id["r-db"].decision_owner == "DEVELOPER"
+        assert "r-db" not in {q.target_item_id for q in s1.clarification_questions}
+
+        # Reclassify responsive_support CONFIRMED -> UNCLEAR and ensure parent/subfacet/owner persist cleanly
+        resp_item = s1_by_sub["responsive_support"]
+        reclass_resp = client.post(
+            "/api/reclassify",
+            json={
+                "original_request": orig,
+                "current_analysis": s1.model_dump(),
+                "requirement_id": resp_item.id,
+                "target_status": "UNCLEAR",
+            },
+        )
+        assert reclass_resp.status_code == 200
+        reclassified = AnalysisResponse.model_validate(reclass_resp.json())
+        reclass_resp_item = next(r for r in reclassified.requirements if r.id == resp_item.id)
+        assert reclass_resp_item.parent_requirement_id == "r-design"
+        assert reclass_resp_item.subfacet_key == "responsive_support"
+        assert reclass_resp_item.decision_owner == "CLIENT"
+
+        # Clarify adds explicit PostgreSQL constraint -> r-db ownership updates from DEVELOPER to CLIENT
+        s2_resp = client.post(
+            "/api/clarify",
+            json={
+                "original_request": orig,
+                "latest_clarification_response": clar_text,
+                "previous_analysis": reclassified.model_dump(),
+            },
+        )
+        assert s2_resp.status_code == 200
+        s2 = AnalysisResponse.model_validate(s2_resp.json())
+        s2_by_id = {r.id: r for r in s2.requirements}
+        assert s2_by_id["r-db"].decision_owner == "CLIENT"
+        assert s2_by_id[brand_item.id].parent_requirement_id == "r-design"
+        assert s2_by_id[brand_item.id].subfacet_key == "brand_guidelines"

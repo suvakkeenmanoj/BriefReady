@@ -12,6 +12,7 @@ from app.schemas import (
     ClarificationResolutionStatus,
     ClarificationSummary,
     ClarifyRequest,
+    DecisionOwner,
     DeliverableItem,
     EvidenceItem,
     EvidenceSourceId,
@@ -938,3 +939,96 @@ def test_max_clarify_body_bytes_settings_and_route_limits() -> None:
     assert get_max_body_bytes_for_path("/api/clarify", custom) == 262144
     assert get_max_body_bytes_for_path("/api/clarify/", custom) == 262144
     assert get_max_body_bytes_for_path("/api/reclassify", custom) == 262144
+
+
+def test_decision_owner_and_subfacet_fields_preserve_backward_compatibility() -> None:
+    """New Wave 1 ownership and subfacet fields remain optional without assigning CLIENT to legacy items."""
+    legacy_tech = RequirementItem(
+        id="req-db-legacy",
+        title="Database Selection",
+        description="No database technology specified.",
+        status=RequirementStatus.MISSING,
+    )
+    assert legacy_tech.decision_owner is None
+    assert legacy_tech.parent_requirement_id is None
+    assert legacy_tech.subfacet_key is None
+
+    subfacet = RequirementItem(
+        id="req-brand",
+        title="Chocolate brand identity and guidelines",
+        description="Clarify chocolate brand visual identity.",
+        status=RequirementStatus.UNCLEAR,
+        evidence_quote="reflects our chocolate brand",
+        evidence_status=EvidenceStatus.VERIFIED,
+        evidence_items=[
+            EvidenceItem(
+                source_id=EvidenceSourceId.ORIGINAL_REQUEST,
+                quote="reflects our chocolate brand",
+                start_offset=0,
+                end_offset=28,
+                verification_status=EvidenceStatus.VERIFIED,
+            )
+        ],
+        decision_owner=DecisionOwner.CLIENT,
+        parent_requirement_id="req-design",
+        subfacet_key="brand_guidelines",
+    )
+    reclassified = ReclassificationRequest(
+        item=subfacet,
+        target_status=RequirementStatus.CONFIRMED,
+    ).apply()
+    assert reclassified.decision_owner == DecisionOwner.CLIENT
+    assert reclassified.parent_requirement_id == "req-design"
+    assert reclassified.subfacet_key == "brand_guidelines"
+
+    reclassified_missing = ReclassificationRequest(
+        item=subfacet,
+        target_status=RequirementStatus.MISSING,
+    ).apply()
+    assert reclassified_missing.decision_owner == DecisionOwner.CLIENT
+    assert reclassified_missing.parent_requirement_id == "req-design"
+    assert reclassified_missing.subfacet_key == "brand_guidelines"
+
+    with pytest.raises(ValidationError, match="parent_requirement_id"):
+        RequirementItem(
+            id="req-bad-parent",
+            title="Invalid parent",
+            description="Blank parent ID rejected.",
+            status=RequirementStatus.MISSING,
+            parent_requirement_id="   ",
+        )
+
+    decision = PrioritizedDecision(
+        decision_id="prio-dev",
+        rank=1,
+        priority=ImpactLevel.LOW,
+        score=3,
+        factor_scores=ImpactFactorScores(
+            scope=1, budget_cost=0, timeline=0, architecture=2, operational_risk=0, total_score=3
+        ),
+        title="Database technology",
+        target_type="REQUIREMENT",
+        target_status=RequirementStatus.MISSING,
+        related_requirement_id="req-db-legacy",
+        reason="Engineering choice.",
+        risk_if_unresolved="Decided during technical setup.",
+        decision_owner=DecisionOwner.DEVELOPER,
+    )
+    assert decision.decision_owner == DecisionOwner.DEVELOPER
+
+    legacy_decision = PrioritizedDecision(
+        decision_id="prio-legacy",
+        rank=2,
+        priority=ImpactLevel.LOW,
+        score=3,
+        factor_scores=ImpactFactorScores(
+            scope=1, budget_cost=0, timeline=0, architecture=2, operational_risk=0, total_score=3
+        ),
+        title="Legacy item",
+        target_type="REQUIREMENT",
+        target_status=RequirementStatus.MISSING,
+        related_requirement_id="req-db-legacy",
+        reason="Legacy reason.",
+        risk_if_unresolved="Legacy risk.",
+    )
+    assert legacy_decision.decision_owner is None

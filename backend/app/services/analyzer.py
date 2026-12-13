@@ -85,6 +85,7 @@ async def analyze_client_request(
         conflicts=conflict_outcome.conflicts,
         conflict_target_by_id=conflict_outcome.conflict_target_by_id,
         conflict_questions=conflict_outcome.suggested_questions,
+        original_request=verbatim_request,
     )
     linked_conflicts = reconcile_conflict_questions(conflict_outcome.conflicts, questions)
     prioritization = prioritize_decisions(

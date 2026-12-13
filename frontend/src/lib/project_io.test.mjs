@@ -211,3 +211,75 @@ test("duplicate project_id collision detection supports safe copy import or expl
   assert.equal(replaced.current_project_snapshot?.brief_draft, "# Imported Edited Brief");
   assert.equal((await repo.listProjects()).length, 2);
 });
+
+test("JSON export/import preserves Wave 3 ownership and subfacet fields while accepting legacy M1-M3 imports", () => {
+  // Legacy M1-M3 snapshot without decision_owner, parent_requirement_id, or subfacet_key
+  const legacyRecord = buildValidStoredProject("proj-legacy-m3");
+  const legacyParsed = parseAndValidateProjectImport(serializeProjectJson(legacyRecord));
+  assert.equal(legacyParsed.project_id, "proj-legacy-m3");
+  assert.equal(legacyParsed.current_project_snapshot?.analysis.requirements[0].decision_owner, undefined);
+
+  // Wave 3 snapshot with parent_requirement_id, subfacet_key, and decision_owner on requirements and decisions
+  const wave3Record = buildValidStoredProject("proj-wave3");
+  wave3Record.current_project_snapshot.analysis.requirements.push({
+    id: "req-sub-1",
+    title: "Simple design",
+    description: "Clarify desired visual simplicity.",
+    status: "UNCLEAR",
+    evidence_quote: "5-day delivery",
+    evidence_status: "VERIFIED",
+    evidence_note: null,
+    evidence_items: [
+      {
+        source_id: "original_request",
+        quote: "5-day delivery",
+        start_offset: 46,
+        end_offset: 60,
+        verification_status: "VERIFIED",
+      },
+    ],
+    parent_requirement_id: "req-1",
+    subfacet_key: "design_simplicity",
+    decision_owner: "CLIENT",
+    impact_level: "LOW",
+  });
+  wave3Record.current_project_snapshot.analysis.prioritized_decisions = [
+    {
+      decision_id: "dec-1",
+      target_type: "REQUIREMENT",
+      target_id: "req-sub-1",
+      title: "Simple design",
+      target_status: "UNCLEAR",
+      priority: "LOW",
+      score: 2,
+      factor_scores: {
+        scope: 1,
+        budget_cost: 0,
+        timeline: 0,
+        architecture: 0,
+        operational_risk: 1,
+        total_score: 2,
+      },
+      reason: "Aesthetic choice can be tuned during review.",
+      risk_if_unresolved: "Can be decided during implementation.",
+      dependency_notes: [],
+      related_requirement_id: "req-sub-1",
+      related_conflict_id: null,
+      linked_question_id: null,
+      dimension_id: null,
+      rank: 1,
+      decision_owner: "CLIENT",
+    },
+  ];
+
+  const serialized = serializeProjectJson(wave3Record);
+  const reimported = parseAndValidateProjectImport(serialized);
+  const importedSubfacet = reimported.current_project_snapshot?.analysis.requirements[1];
+  assert.equal(importedSubfacet?.parent_requirement_id, "req-1");
+  assert.equal(importedSubfacet?.subfacet_key, "design_simplicity");
+  assert.equal(importedSubfacet?.decision_owner, "CLIENT");
+  assert.equal(
+    reimported.current_project_snapshot?.analysis.prioritized_decisions?.[0]?.decision_owner,
+    "CLIENT"
+  );
+});

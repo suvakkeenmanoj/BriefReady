@@ -9,6 +9,7 @@ from app.schemas.brief import (
     ClarificationQuestion,
     ConflictItem,
     ConflictResolutionStatus,
+    DecisionOwner,
     DeliverableItem,
     EvidenceSourceId,
     EvidenceStatus,
@@ -25,6 +26,7 @@ from app.services.completeness import (
     _canonical_payment_providers,
     _confirmed_evidence_answers_missing_decision,
     _strip_non_deferred_confirmed_clauses,
+    classify_decision_owner,
     infer_requirement_dimension,
     infer_requirement_subfacet,
     resolved_confirmed_subfacets,
@@ -583,6 +585,306 @@ _DOWNGRADED_CONFLICT_ID_RE = re.compile(
 )
 
 
+_VAGUE_QUESTION_RE = re.compile(
+    r"(?:"
+    r"^\s*what\s+specific\s+scope,\s*constraints,\s*or\s+acceptance\s+details\s+are\s+expected\s+for\b"
+    r"|^\s*how\s+should\s+['\"][^'\"]+['\"]\s+be\s+defined\s+for\s+this\s+project\b"
+    r"|^\s*please\s+(?:clarify|provide)\s+(?:more\s+)?details(?:\s+about|\s+for|\s+on)?\s+this\b"
+    r"|^\s*anything\s+else\s+(?:to\s+add|we\s+should\s+know)\b"
+    r"|^\s*what\s+are\s+(?:your|the)\s+requirements\s+for\b"
+    r")",
+    re.IGNORECASE,
+)
+
+_DEV_JARGON_QUESTION_RE = re.compile(
+    r"\b("
+    r"authentication\s+protocol|authorization\s+mechanism"
+    r"|database\s+(?:technology|engine|architecture|schema|stack)\b"
+    r"|(?:which|what)\s+(?:programming|coding)\s+language"
+    r"|(?:which|what)\s+(?:frontend|backend|ui|web|css|js)\s+framework"
+    r"|caching\s+(?:strategy|layer|mechanism|policy)"
+    r"|code\s+(?:organization|structure|architecture)"
+    r"|internal\s+api\s+(?:architecture|design|endpoints?)"
+    r"|rest\s+vs\.?\s+graphql|password\s+hashing|sql\s+injection"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_ILLUSTRATIVE_EXAMPLE_RE = re.compile(
+    r"\((?:for\s+example|e\.g\.|such\s+as)[^)]*\)"
+    r"|(?:for\s+example|such\s+as),\s*[^?.!;]+",
+    re.IGNORECASE,
+)
+
+_OUT_OF_CONTEXT_SPECULATION_RE = re.compile(
+    r"\b(blockchain|cryptocurrency|crypto\s+wallet|web3|nft|metaverse|drone\s+delivery|vr|virtual\s+reality)\b",
+    re.IGNORECASE,
+)
+
+
+def _strip_example_phrases(text: str) -> str:
+    return _ILLUSTRATIVE_EXAMPLE_RE.sub(" ", text)
+
+
+def _extract_brand_subject_phrase(item: RequirementItem) -> str:
+    match = re.search(
+        r"\b([a-z0-9][a-z0-9'-]*(?:\s+[a-z0-9][a-z0-9'-]*)?)\s+brand\b",
+        f"{item.title} {item.description} {_item_evidence_text(item)}",
+        re.IGNORECASE,
+    )
+    if match:
+        prefix = match.group(1).strip()
+        if prefix.casefold() not in {"our", "the", "a", "an", "your", "their", "this", "visual"}:
+            return f"{prefix} brand"
+    return "brand"
+
+
+def _build_client_friendly_fallback_question(
+    item: RequirementItem,
+    *,
+    subfacet: str | None,
+    category_by_id: Mapping[str, str] | None = None,
+) -> tuple[str, str]:
+    """Generate a specific, plain-language client clarification question without technical jargon."""
+    title_desc = f"{item.title} {item.description}".strip()
+    evidence = _item_evidence_text(item)
+    combined = f"{title_desc} {evidence}".strip()
+    rationale = item.description.strip()
+
+    if item.subfacet_key == "design_simplicity":
+        return (
+            "What does a simple design mean for your visitors (for example, fewer pages, short copy, or clean navigation menus)?",
+            "Clarifying layout simplicity prevents redesigns and sets expectations for page density.",
+        )
+    if item.subfacet_key == "visual_aesthetic":
+        return (
+            "Are there 1–2 websites or visual styles you like as examples of the attractive look you want?",
+            "Concrete visual examples align layout, typography, and aesthetic direction before design work starts.",
+        )
+    if item.subfacet_key == "brand_guidelines":
+        brand_label = _extract_brand_subject_phrase(item)
+        return (
+            f"Do you already have a logo, colors, or photos for your {brand_label}, or would you like our team to help define that visual style?",
+            f"Knowing whether {brand_label} visual assets exist determines branding effort and design scope.",
+        )
+
+    effective_subfacet = subfacet or infer_requirement_subfacet(item, category_by_id)
+    if effective_subfacet == "budget":
+        if re.search(r"\b(?:milestone|installment)\b", combined, re.IGNORECASE):
+            return (
+                "How should project payments be scheduled across milestones (for example, split across design, build, and launch)?",
+                rationale,
+            )
+        if re.search(r"\bretainer\b", combined, re.IGNORECASE):
+            return (
+                "Do you want a monthly support retainer after launch, or pay-as-you-go updates?",
+                rationale,
+            )
+        if re.search(r"\b(?:pricing|structure|model|tier|fixed|hourly)\b", combined, re.IGNORECASE):
+            return (
+                "Do you prefer a fixed-price quote for the full scope or flexible time-and-materials pricing?",
+                rationale,
+            )
+        if re.search(r"\b(?:invoic|billing|terms)\b", combined, re.IGNORECASE):
+            return (
+                "What invoicing schedule and commercial billing details does your team need?",
+                rationale,
+            )
+        if re.search(r"\b(?:deposit|advance|upfront)\b", combined, re.IGNORECASE):
+            return (
+                "What upfront deposit amount or percentage works for starting the project?",
+                rationale,
+            )
+        return (
+            "What is your target total budget or budget range for building and launching this project?",
+            rationale,
+        )
+    if effective_subfacet == "timeline_constraints":
+        if re.search(r"\b(?:milestone|phase|cadence|sprint)\b", combined, re.IGNORECASE):
+            return (
+                "Are there key review milestones or phased release dates needed before final launch?",
+                rationale,
+            )
+        return (
+            "What target launch date or deadline are you aiming for?",
+            rationale,
+        )
+    if effective_subfacet == "payments":
+        if re.search(r"\b(?:refund|cancellation|chargeback|dispute)\b", combined, re.IGNORECASE):
+            return (
+                "What refund or order cancellation policy should apply (for example, return window or conditions)?",
+                rationale,
+            )
+        if re.search(r"\b(?:tax|gst|vat|invoic|receipt)\b", combined, re.IGNORECASE):
+            return (
+                "Do customer orders need GST or tax breakdowns and downloadable invoices or receipts?",
+                rationale,
+            )
+        if re.search(r"\b(?:billing\s+cadence|subscription|monthly|annual)\b", combined, re.IGNORECASE):
+            return (
+                "How often should customers be billed (for example, monthly vs. annual plans)?",
+                rationale,
+            )
+        providers = sorted(_canonical_payment_providers(combined))
+        if providers:
+            provider_list = ", ".join(p.upper() if p in {"upi", "cod"} else p.title() for p in providers)
+            return (
+                f"Should {provider_list} be connected for live customer payments (for example, cards, UPI, or wallets)?",
+                rationale,
+            )
+        return (
+            "Which payment methods should customers be able to use (for example, UPI, cards, or Cash on Delivery)?",
+            rationale,
+        )
+    if effective_subfacet == "delivery_fulfillment":
+        if re.search(r"\b(?:courier|partner|carrier|rider|fleet|dispatch|pickup)\b", combined, re.IGNORECASE):
+            return (
+                "Who will deliver orders to customers (for example, your own riders, a courier service, or local pickup)?",
+                rationale,
+            )
+        if re.search(r"\b(?:zone|region|area|coverage|destination|location|radius|nationwide|local)\b", combined, re.IGNORECASE):
+            return (
+                "Where will you deliver orders (for example, one city, selected pin codes, or nationwide)?",
+                rationale,
+            )
+        if re.search(r"\b(?:fee|charge|cost|rate|threshold|free)\b", combined, re.IGNORECASE):
+            return (
+                "What delivery fees or free-shipping rules should apply at checkout?",
+                rationale,
+            )
+        if re.search(r"\b(?:perishable|handling|cold|fragile)\b", combined, re.IGNORECASE):
+            return (
+                "Do orders need special handling instructions (for example, insulated packaging or time slots)?",
+                rationale,
+            )
+        return (
+            "Where will you deliver orders (for example, one city or nationwide), and what shipping fee or pickup rules apply?",
+            rationale,
+        )
+    if effective_subfacet == "delivery_tracking":
+        return (
+            "What order tracking functionality or status updates should customers see after placing an order (for example, packed, shipped, or live status)?",
+            rationale,
+        )
+    if effective_subfacet == "users_roles":
+        if re.search(r"\b(?:rbac|granular\s+permissions?|permissions?)\b", combined, re.IGNORECASE):
+            return (
+                "What specific actions should staff or admin members be allowed vs. restricted from viewing or changing?",
+                rationale,
+            )
+        return (
+            "Who should be allowed to log in or manage the admin area (for example, only the business owner, staff members, or customers)?",
+            rationale,
+        )
+    if effective_subfacet == "infrastructure_hosting":
+        if re.search(r"\b(?:deployment\s+ownership|owns?\s+deployment|manage(?:s|ment)?\s+(?:the\s+)?deployment)\b", combined, re.IGNORECASE):
+            return (
+                "Who should set up and manage the live website hosting and domain name (our development team, or someone on your side)?",
+                rationale,
+            )
+        return (
+            "Do you already have a preferred hosting provider, or would you like our development team to recommend one?",
+            rationale,
+        )
+    if effective_subfacet == "security_privacy":
+        return (
+            "Are there specific privacy laws or company security rules this application must follow (for example, GDPR, DPDP, or extra staff login verification codes)?",
+            rationale,
+        )
+    if effective_subfacet == "maintenance_support":
+        return (
+            "After launch, who will update text, products, or photos on the site, and do you expect ongoing support from our team?",
+            rationale,
+        )
+    if effective_subfacet == "acceptance_criteria":
+        return (
+            "What key customer workflows or launch checks will confirm the project is ready to go live?",
+            rationale,
+        )
+    if effective_subfacet == "integrations":
+        return (
+            "Which outside tools or notifications should connect at launch (for example, email receipts, SMS alerts, or CRM sync)?",
+            rationale,
+        )
+    if effective_subfacet == "design_ux":
+        clean_title = item.title.strip().rstrip(".")
+        if clean_title and "brand color" in clean_title.lower():
+            return (
+                f"Which {clean_title} or existing brand style guidelines should we follow?",
+                rationale,
+            )
+        return (
+            "Do you already have a logo, brand colors, or 1–2 websites whose look and feel you like?",
+            rationale,
+        )
+
+    if re.search(r"\b(?:super\s+fast|fast|speed|latency|load(?:ing)?\s+time|performance)\b", combined, re.IGNORECASE):
+        return (
+            "What loading speed or capacity goal matters most for your visitors (for example, pages opening in under 2 seconds on mobile)?",
+            rationale,
+        )
+    if re.search(r"\b(?:scale|scaling|grow|growth|future\s+capacity)\b", combined, re.IGNORECASE):
+        return (
+            "Roughly how many users or daily orders should the system comfortably handle as your business grows?",
+            rationale,
+        )
+
+    clean_title = item.title.strip().rstrip(".")
+    if item.status == RequirementStatus.UNCLEAR:
+        return (
+            f"What concrete customer behavior or outcome do you expect for '{clean_title}'?",
+            rationale,
+        )
+    return (
+        f"What rules or preferences should we plan for regarding '{clean_title}'?",
+        rationale,
+    )
+
+
+def _is_low_quality_client_question(
+    prompt: str,
+    target_item: RequirementItem,
+    *,
+    original_request: str | None = None,
+    subfacet: str | None = None,
+) -> bool:
+    """Reject vague, overly technical, compound, or ungrounded candidate questions so clean replacements emit."""
+    stripped = prompt.strip()
+    if not stripped or len(stripped) < 12:
+        return True
+    if _VAGUE_QUESTION_RE.search(stripped):
+        return True
+    if stripped.count("?") >= 2:
+        return True
+    if _DEV_JARGON_QUESTION_RE.search(stripped):
+        return True
+
+    stripped_no_examples = _strip_example_phrases(stripped)
+    context_text = f"{original_request or ''} {target_item.title} {target_item.description} {_item_evidence_text(target_item)}".casefold()
+    for spec_match in _OUT_OF_CONTEXT_SPECULATION_RE.finditer(stripped_no_examples):
+        if spec_match.group(0).casefold() not in context_text:
+            return True
+
+    # If original_request is supplied, check that candidate question shares semantic grounding
+    # with either the original request OR the target requirement item itself.
+    if original_request:
+        q_tokens = _question_content_tokens(stripped_no_examples)
+        target_tokens = _question_content_tokens(
+            f"{target_item.title} {target_item.description} {_item_evidence_text(target_item)}"
+        )
+        orig_tokens = _question_content_tokens(original_request)
+        subfacet_tokens = _question_content_tokens(subfacet.replace("_", " ")) if subfacet else frozenset()
+        domain_vocab: set[str] = set()
+        if subfacet and subfacet in _SUBFACET_DECISION_TOPICS:
+            for kws in _SUBFACET_DECISION_TOPICS[subfacet].values():
+                domain_vocab.update(kws)
+        grounding_tokens = target_tokens | orig_tokens | subfacet_tokens | domain_vocab
+        if q_tokens and not (q_tokens & grounding_tokens):
+            return True
+
+    return False
+
+
 def _resolve_conflict_target_map(
     requirements: Sequence[RequirementItem],
     conflicts: Sequence[ConflictItem],
@@ -635,6 +937,8 @@ def build_clarification_questions(
     conflicts: Sequence[ConflictItem] = (),
     conflict_target_by_id: Mapping[str, str] | None = None,
     conflict_questions: Mapping[str, tuple[str, str]] | None = None,
+    *,
+    original_request: str | None = None,
 ) -> tuple[list[ClarificationQuestion], list[str]]:
     """Link deduplicated clarification questions strictly to UNCLEAR and MISSING requirements."""
     items_by_id = {item.id: item for item in requirements}
@@ -771,6 +1075,23 @@ def build_clarification_questions(
         match = _DOWNGRADED_CONFLICT_ID_RE.search(item.evidence_note)
         return bool(match and match.group("conflict_id") in active_conflict_ids)
 
+    conflict_involved_ids: set[str] = set(target_to_conflict.keys())
+    for conflict in conflicts:
+        if conflict.resolution_status != ConflictResolutionStatus.RESOLVED:
+            conflict_involved_ids.update(conflict.involved_requirement_ids)
+
+    def _effective_owner(item: RequirementItem) -> DecisionOwner:
+        if item.id in conflict_involved_ids or _is_secondary_downgraded_conflict_sibling(item):
+            return DecisionOwner.CLIENT
+        if item.decision_owner is not None:
+            return item.decision_owner
+        return classify_decision_owner(
+            item,
+            original_request=original_request or "",
+            category_by_id=resolved_cats,
+            conflict_involved_ids=conflict_involved_ids,
+        )
+
     suggested_questions_map: dict[str, tuple[str, str]] = dict(suggested_questions or {})
     conflict_questions_map: dict[str, tuple[str, str]] = dict(conflict_questions or {})
     for idx, candidate in enumerate(candidates, start=1):
@@ -795,6 +1116,10 @@ def build_clarification_questions(
             # Reserve conflict-assigned requirements strictly for conflict-specific questions in Loop 2.
             continue
 
+        if _effective_owner(target_item) == DecisionOwner.DEVELOPER:
+            covered_item_ids.add(target_item.id)
+            continue
+
         if _is_explicitly_out_of_current_scope(target_item):
             covered_item_ids.add(target_item.id)
             continue
@@ -802,6 +1127,15 @@ def build_clarification_questions(
         subfacet = _effective_question_subfacet(target_item, category_by_id)
         if _is_answered_in_confirmed_state(target_item, subfacet):
             covered_item_ids.add(target_item.id)
+            continue
+
+        if _is_low_quality_client_question(
+            candidate.question,
+            target_item,
+            original_request=original_request,
+            subfacet=subfacet,
+        ):
+            # Reject poor model question without marking the target covered so Loop 2 replaces it cleanly.
             continue
 
         question_key = _normalize_question_key(candidate.question)
@@ -847,6 +1181,9 @@ def build_clarification_questions(
             continue
 
         is_conflict_target = item.id in target_to_conflict
+        if not is_conflict_target and _effective_owner(item) == DecisionOwner.DEVELOPER:
+            covered_item_ids.add(item.id)
+            continue
         if not is_conflict_target and _is_explicitly_out_of_current_scope(item):
             continue
         if _is_secondary_downgraded_conflict_sibling(item):
@@ -867,12 +1204,12 @@ def build_clarification_questions(
             rationale = conflict_obj.explanation
         elif item.id in suggested_questions_map:
             prompt, rationale = suggested_questions_map[item.id]
-        elif item.status == RequirementStatus.UNCLEAR:
-            prompt = f"What specific scope, constraints, or acceptance details are expected for '{item.title}'?"
-            rationale = item.description
         else:
-            prompt = f"How should '{item.title}' be defined for this project?"
-            rationale = item.description
+            prompt, rationale = _build_client_friendly_fallback_question(
+                item,
+                subfacet=subfacet,
+                category_by_id=resolved_cats,
+            )
 
         question_key = _normalize_question_key(prompt)
         if not is_conflict_target and question_key in seen_question_keys:
@@ -1036,6 +1373,7 @@ def _render_brief_markdown(
     unresolved_decisions: Sequence[str],
     deliverables: Sequence[DeliverableItem],
     superseded_scope: Sequence[str] = (),
+    developer_notes: Sequence[str] = (),
 ) -> str:
     """Render deterministic Markdown for the confirmed-only project brief."""
     lines: list[str] = [
@@ -1061,6 +1399,10 @@ def _render_brief_markdown(
         lines.extend(f"- {entry}" for entry in unresolved_decisions)
     else:
         lines.append("- None.")
+
+    if developer_notes:
+        lines.extend(["", "## Developer Implementation Notes"])
+        lines.extend(f"- {entry}" for entry in developer_notes)
 
     lines.extend(["", "## Deliverables Checklist"])
     if deliverables:
@@ -1093,28 +1435,48 @@ def build_project_brief(
         if item.status != RequirementStatus.CONFIRMED
         and item.change_status != RequirementChangeStatus.SUPERSEDED
     ]
+    client_unresolved_items = [
+        item for item in unresolved_items if item.decision_owner != DecisionOwner.DEVELOPER
+    ]
+    developer_unresolved_items = [
+        item for item in unresolved_items if item.decision_owner == DecisionOwner.DEVELOPER
+    ]
 
     confirmed_scope = [f"{item.title}: {item.description}" for item in confirmed_items]
     superseded_scope = [f"{item.title}: {item.description}" for item in superseded_items]
     unresolved_decisions = [
-        f"{item.title} — [To be confirmed]: {item.description}" for item in unresolved_items
+        f"{item.title} — [To be confirmed]: {item.description}" for item in client_unresolved_items
+    ]
+    developer_notes = [
+        f"{item.title} — [Developer responsibility]: {item.description}"
+        for item in developer_unresolved_items
     ]
     deliverables = build_deliverables(requirements, category_by_id=category_by_id)
 
-    if confirmed_items and unresolved_items:
+    if confirmed_items and client_unresolved_items:
         summary = (
             f"Project brief generated from {len(confirmed_items)} verified confirmed requirement(s); "
-            f"{len(unresolved_items)} unresolved item(s) remain [To be confirmed]."
+            f"{len(client_unresolved_items)} unresolved item(s) remain [To be confirmed]."
+        )
+    elif confirmed_items and developer_unresolved_items:
+        summary = (
+            f"Project brief generated from {len(confirmed_items)} verified confirmed requirement(s); "
+            f"{len(developer_unresolved_items)} internal developer implementation note(s) recorded."
         )
     elif confirmed_items:
         summary = (
             f"Project brief generated from {len(confirmed_items)} verified confirmed requirement(s) "
             "with no unresolved decisions."
         )
-    elif unresolved_items:
+    elif client_unresolved_items:
         summary = (
             "No confirmed requirements were verified from the original request. "
-            f"{len(unresolved_items)} unresolved item(s) remain [To be confirmed]."
+            f"{len(client_unresolved_items)} unresolved item(s) remain [To be confirmed]."
+        )
+    elif developer_unresolved_items:
+        summary = (
+            "No confirmed requirements were verified from the original request. "
+            f"{len(developer_unresolved_items)} internal developer implementation note(s) recorded."
         )
     else:
         summary = "No requirements were extracted; project scope remains [To be confirmed]."
@@ -1125,6 +1487,7 @@ def build_project_brief(
         unresolved_decisions=unresolved_decisions,
         deliverables=deliverables,
         superseded_scope=superseded_scope,
+        developer_notes=developer_notes,
     )
 
     return ProjectBrief(
@@ -1152,19 +1515,49 @@ def build_analysis_response(
         id_mapping=verification.id_mapping,
         category_by_id=verification.category_by_id,
     )
+    active_conflict_req_ids = {
+        rid
+        for conflict in conflict_outcome.conflicts
+        if conflict.resolution_status != ConflictResolutionStatus.RESOLVED
+        for rid in conflict.involved_requirement_ids
+    } | set(conflict_outcome.conflict_target_by_id.values())
+    classified_requirements = [
+        req
+        if req.status == RequirementStatus.CONFIRMED
+        else (
+            req.model_copy(update={"decision_owner": DecisionOwner.CLIENT})
+            if req.id in active_conflict_req_ids
+            else (
+                req
+                if req.decision_owner is not None
+                else req.model_copy(
+                    update={
+                        "decision_owner": classify_decision_owner(
+                            req,
+                            original_request=verbatim_request,
+                            category_by_id=verification.category_by_id,
+                            conflict_involved_ids=active_conflict_req_ids,
+                        )
+                    }
+                )
+            )
+        )
+        for req in conflict_outcome.requirements
+    ]
     questions, question_warnings = build_clarification_questions(
-        requirements=conflict_outcome.requirements,
+        requirements=classified_requirements,
         candidates=payload.clarification_questions,
         id_mapping=verification.id_mapping,
         category_by_id=verification.category_by_id,
         conflicts=conflict_outcome.conflicts,
         conflict_target_by_id=conflict_outcome.conflict_target_by_id,
         conflict_questions=conflict_outcome.suggested_questions,
+        original_request=verbatim_request,
     )
     linked_conflicts = reconcile_conflict_questions(conflict_outcome.conflicts, questions)
     prioritization = prioritize_decisions(
         verbatim_request,
-        conflict_outcome.requirements,
+        classified_requirements,
         questions,
         linked_conflicts,
         category_by_id=verification.category_by_id,

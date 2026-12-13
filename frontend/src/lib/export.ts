@@ -2,9 +2,45 @@ import type {
   ClarificationQuestion,
   CustomChecklistItem,
   DeliverableItem,
+  EvidenceSourceId,
+  ImpactLevel,
   RequirementItem,
   StoredProjectRecord,
 } from "@/types/brief";
+
+function formatExportSeverity(level: ImpactLevel | null | undefined): string {
+  if (level === "HIGH") return "High severity";
+  if (level === "MEDIUM") return "Medium severity";
+  if (level === "LOW") return "Low severity";
+  return "";
+}
+
+function formatExportSourceLabel(sourceId: EvidenceSourceId): string {
+  if (sourceId === "latest_clarification_response") return "Latest clarification";
+  if (sourceId === "previous_accepted_stage") return "Previous accepted stage";
+  return "Original request";
+}
+
+function formatRequirementTraceabilityNote(item: RequirementItem): string {
+  const passages =
+    item.evidence_items && item.evidence_items.length > 0
+      ? item.evidence_items
+      : item.evidence_quote
+        ? [
+            {
+              source_id: "original_request" as EvidenceSourceId,
+              quote: item.evidence_quote,
+              start_offset: null,
+              end_offset: null,
+              verification_status: item.evidence_status,
+            },
+          ]
+        : [];
+  if (passages.length === 0) return "";
+  return passages
+    .map((ev) => `${formatExportSourceLabel(ev.source_id)}: "${ev.quote}"`)
+    .join(" | ");
+}
 
 export const BRIEF_EXPORT_FILENAME = "briefready-project-brief.md";
 export const BRIEF_EXPORT_MIME_TYPE = "text/markdown;charset=utf-8";
@@ -97,7 +133,12 @@ export function formatClarificationQuestionsText(
   questions: readonly ClarificationQuestion[],
   requirementMap: ReadonlyMap<string, RequirementItem>
 ): string {
-  if (questions.length === 0) {
+  const clientQuestions = questions.filter((question) => {
+    const target = requirementMap.get(question.target_item_id);
+    return target?.decision_owner !== "DEVELOPER";
+  });
+
+  if (clientQuestions.length === 0) {
     return "BriefReady Clarification Questions\n==================================\n\nNo clarification questions are needed for this request.";
   }
 
@@ -107,7 +148,7 @@ export function formatClarificationQuestionsText(
     "",
   ];
 
-  questions.forEach((question, index) => {
+  clientQuestions.forEach((question, index) => {
     const target = requirementMap.get(question.target_item_id);
     const statusLabel = question.target_status === "UNCLEAR" ? "Unclear" : "Missing";
     const targetLabel = target ? target.title : question.target_item_id;
@@ -211,11 +252,84 @@ export function formatWorkspaceExportMarkdown(project: StoredProjectRecord): str
   if (snapshot) {
     const analysis = snapshot.analysis;
     const reqMap = new Map(analysis.requirements.map((req) => [req.id, req]));
+    const confirmedItems = analysis.requirements.filter(
+      (req) => req.status === "CONFIRMED" && req.change_status !== "SUPERSEDED"
+    );
+    const openClientItems = analysis.requirements.filter(
+      (req) =>
+        req.status !== "CONFIRMED" &&
+        req.change_status !== "SUPERSEDED" &&
+        req.decision_owner !== "DEVELOPER"
+    );
+    const developerItems = analysis.requirements.filter(
+      (req) =>
+        req.status !== "CONFIRMED" &&
+        req.change_status !== "SUPERSEDED" &&
+        req.decision_owner === "DEVELOPER"
+    );
+    const clientQuestions = analysis.clarification_questions.filter(
+      (q) => reqMap.get(q.target_item_id)?.decision_owner !== "DEVELOPER"
+    );
+    const riskByReqId = new Map<string, string>();
+    for (const decision of analysis.prioritized_decisions ?? []) {
+      if (decision.related_requirement_id && decision.risk_if_unresolved) {
+        riskByReqId.set(decision.related_requirement_id, decision.risk_if_unresolved);
+      }
+    }
+
     lines.push("", "## Current Project Brief", snapshot.brief_draft);
 
-    if (analysis.clarification_questions.length > 0) {
+    lines.push("", "## Confirmed Requirements & Evidence Traceability");
+    if (confirmedItems.length > 0) {
+      for (const item of confirmedItems) {
+        const trace = formatRequirementTraceabilityNote(item);
+        const subfacetTag = item.subfacet_key ? ` [Subfacet: ${item.subfacet_key}]` : "";
+        lines.push(`- **${item.title}**${subfacetTag}: ${item.description}`);
+        if (trace) {
+          lines.push(`  - Evidence: ${trace}`);
+        }
+      }
+    } else {
+      lines.push("- [To be confirmed] No requirements have been confirmed with verified evidence yet.");
+    }
+
+    lines.push("", "## Open Client Decisions & Risks");
+    if (openClientItems.length > 0) {
+      for (const item of openClientItems) {
+        const sev = formatExportSeverity(item.impact_level);
+        const sevPrefix = sev ? `[${sev}] ` : "";
+        const trace = formatRequirementTraceabilityNote(item);
+        const riskText = item.risk_if_unresolved ?? riskByReqId.get(item.id);
+        lines.push(`- ${sevPrefix}**${item.title}** — [To be confirmed]: ${item.description}`);
+        if (riskText) {
+          lines.push(`  - Risk if unresolved: ${riskText}`);
+        }
+        if (trace) {
+          lines.push(`  - Evidence: ${trace}`);
+        }
+      }
+    } else {
+      lines.push("- None.");
+    }
+
+    if (developerItems.length > 0) {
+      lines.push("", "## Developer Implementation Notes");
+      for (const item of developerItems) {
+        const sev = formatExportSeverity(item.impact_level);
+        const sevPrefix = sev ? `[${sev}] ` : "";
+        const riskText = item.risk_if_unresolved ?? riskByReqId.get(item.id);
+        lines.push(
+          `- ${sevPrefix}**${item.title}** — [Developer responsibility]: ${item.description}`
+        );
+        if (riskText) {
+          lines.push(`  - Engineering impact: ${riskText}`);
+        }
+      }
+    }
+
+    if (clientQuestions.length > 0) {
       lines.push("", "## Open Clarification Questions");
-      lines.push(formatClarificationQuestionsText(analysis.clarification_questions, reqMap));
+      lines.push(formatClarificationQuestionsText(clientQuestions, reqMap));
     }
 
     lines.push("", "## Deliverables & Custom Checklist");
@@ -269,20 +383,79 @@ export function formatWorkspaceExportText(project: StoredProjectRecord): string 
   if (snapshot) {
     const analysis = snapshot.analysis;
     const reqMap = new Map(analysis.requirements.map((req) => [req.id, req]));
-    const unresolved = analysis.requirements.filter(
-      (req) => req.status !== "CONFIRMED" && req.change_status !== "SUPERSEDED"
+    const confirmedItems = analysis.requirements.filter(
+      (req) => req.status === "CONFIRMED" && req.change_status !== "SUPERSEDED"
     );
-
-    lines.push("", "Project Brief Draft:", snapshot.brief_draft);
-    if (unresolved.length > 0) {
-      lines.push("", "Unresolved Decisions ([To be confirmed]):");
-      for (const req of unresolved) {
-        lines.push(`- ${req.title} — [To be confirmed]: ${req.description}`);
+    const openClientItems = analysis.requirements.filter(
+      (req) =>
+        req.status !== "CONFIRMED" &&
+        req.change_status !== "SUPERSEDED" &&
+        req.decision_owner !== "DEVELOPER"
+    );
+    const developerItems = analysis.requirements.filter(
+      (req) =>
+        req.status !== "CONFIRMED" &&
+        req.change_status !== "SUPERSEDED" &&
+        req.decision_owner === "DEVELOPER"
+    );
+    const clientQuestions = analysis.clarification_questions.filter(
+      (q) => reqMap.get(q.target_item_id)?.decision_owner !== "DEVELOPER"
+    );
+    const riskByReqId = new Map<string, string>();
+    for (const decision of analysis.prioritized_decisions ?? []) {
+      if (decision.related_requirement_id && decision.risk_if_unresolved) {
+        riskByReqId.set(decision.related_requirement_id, decision.risk_if_unresolved);
       }
     }
+
+    lines.push("", "Project Brief Draft:", snapshot.brief_draft);
+
+    lines.push("", "Confirmed Requirements & Evidence Traceability:");
+    if (confirmedItems.length > 0) {
+      for (const item of confirmedItems) {
+        const trace = formatRequirementTraceabilityNote(item);
+        lines.push(`- ${item.title}: ${item.description}`);
+        if (trace) {
+          lines.push(`  Evidence: ${trace}`);
+        }
+      }
+    } else {
+      lines.push("- [To be confirmed] No confirmed requirements yet.");
+    }
+
+    if (openClientItems.length > 0) {
+      lines.push("", "Open Client Decisions ([To be confirmed]) & Risks:");
+      for (const req of openClientItems) {
+        const sev = formatExportSeverity(req.impact_level);
+        const sevTag = sev ? `[${sev}] ` : "";
+        const trace = formatRequirementTraceabilityNote(req);
+        const riskText = req.risk_if_unresolved ?? riskByReqId.get(req.id);
+        lines.push(`- ${sevTag}${req.title} — [To be confirmed]: ${req.description}`);
+        if (riskText) {
+          lines.push(`  Risk if unresolved: ${riskText}`);
+        }
+        if (trace) {
+          lines.push(`  Evidence: ${trace}`);
+        }
+      }
+    }
+
+    if (developerItems.length > 0) {
+      lines.push("", "Developer Implementation Notes:");
+      for (const req of developerItems) {
+        const sev = formatExportSeverity(req.impact_level);
+        const sevTag = sev ? `[${sev}] ` : "";
+        const riskText = req.risk_if_unresolved ?? riskByReqId.get(req.id);
+        lines.push(`- ${sevTag}${req.title} — [Developer responsibility]: ${req.description}`);
+        if (riskText) {
+          lines.push(`  Risk if unresolved: ${riskText}`);
+        }
+      }
+    }
+
     lines.push(
       "",
-      formatClarificationQuestionsText(analysis.clarification_questions, reqMap),
+      formatClarificationQuestionsText(clientQuestions, reqMap),
       "",
       formatDeliverablesText(
         analysis.project_brief.deliverables,

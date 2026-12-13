@@ -9,6 +9,7 @@ import type {
   ConflictRelationship,
   ConflictResolutionStatus,
   CustomChecklistItem,
+  DecisionOwner,
   DeliverableItem,
   ErrorResponse,
   EvidenceItem,
@@ -80,6 +81,8 @@ const VALID_CONFLICT_RESOLUTION_STATUSES = new Set<ConflictResolutionStatus>([
 ]);
 
 const VALID_IMPACT_LEVELS = new Set<ImpactLevel>(["HIGH", "MEDIUM", "LOW"]);
+
+const VALID_DECISION_OWNERS = new Set<DecisionOwner>(["CLIENT", "DEVELOPER"]);
 
 export class ApiClientError extends Error {
   readonly status?: number;
@@ -284,7 +287,10 @@ export function isPrioritizedDecision(value: unknown): value is PrioritizedDecis
     !isNullableNonBlankString(value.dimension_id) ||
     !isNonBlankString(value.reason) ||
     !isNonBlankString(value.risk_if_unresolved) ||
-    !isStringArray(value.dependency_notes)
+    !isStringArray(value.dependency_notes) ||
+    (value.decision_owner !== undefined &&
+      value.decision_owner !== null &&
+      !isDecisionOwner(value.decision_owner))
   ) {
     return false;
   }
@@ -371,6 +377,10 @@ export function isRequirementChangeStatus(value: unknown): value is RequirementC
     typeof value === "string" &&
     VALID_REQUIREMENT_CHANGE_STATUSES.has(value as RequirementChangeStatus)
   );
+}
+
+export function isDecisionOwner(value: unknown): value is DecisionOwner {
+  return typeof value === "string" && VALID_DECISION_OWNERS.has(value as DecisionOwner);
 }
 
 export function isQuestionResolutionRecord(value: unknown): value is QuestionResolutionRecord {
@@ -466,7 +476,14 @@ function isRequirementItem(value: unknown): value is RequirementItem {
       typeof value.risk_if_unresolved === "string") &&
     (value.change_status === undefined ||
       value.change_status === null ||
-      isRequirementChangeStatus(value.change_status));
+      isRequirementChangeStatus(value.change_status)) &&
+    (value.decision_owner === undefined ||
+      value.decision_owner === null ||
+      isDecisionOwner(value.decision_owner)) &&
+    (value.parent_requirement_id === undefined ||
+      isNullableNonBlankString(value.parent_requirement_id)) &&
+    (value.subfacet_key === undefined ||
+      isNullableNonBlankString(value.subfacet_key));
 
   if (!baseValid) return false;
   if (

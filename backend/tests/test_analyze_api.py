@@ -1030,3 +1030,167 @@ def test_analyze_endpoint_m2_cross_domain_prioritisation_and_completeness(
             assert conf_decision["priority"] == "HIGH"
             assert conf_decision["linked_question_id"] == body["conflicts"][0]["linked_question_id"]
             assert len(by_req[scenario["confirmed_id"]]["evidence_items"]) == 2
+
+
+def test_analyze_endpoint_chocolate_compound_requirement_splits_safely_single_call(
+    test_settings: Settings,
+) -> None:
+    """Client A Chocolate compound CONFIRMED design candidate decomposes into responsive CONFIRMED + 3 UNCLEAR subfacets."""
+    raw_request = (
+        "Build an online store for Client A Chocolates. "
+        "The website should work properly on mobile phones and desktops. "
+        "We want a simple, attractive design that reflects our chocolate brand."
+    )
+    payload = {
+        "requirements": [
+            {
+                "id": "r-store",
+                "title": "Chocolate online storefront",
+                "description": "Build an online store for Client A Chocolates.",
+                "proposed_status": "CONFIRMED",
+                "evidence_quote": "online store for Client A Chocolates",
+                "category": "functional_scope",
+            },
+            {
+                "id": "r-brand-design",
+                "title": "Responsive Design and Brand Aesthetic",
+                "description": "Mobile/desktop responsive design that is simple, attractive, and reflects our chocolate brand.",
+                "proposed_status": "CONFIRMED",
+                "evidence_quote": (
+                    "The website should work properly on mobile phones and desktops. "
+                    "We want a simple, attractive design that reflects our chocolate brand."
+                ),
+                "category": "design_ux",
+            },
+        ],
+        "clarification_questions": [],
+    }
+    mock_client = _make_mock_client(
+        lambda **_: _async_return(SimpleNamespace(text=json.dumps(payload)))
+    )
+    for client in _build_test_client(test_settings, lambda _: mock_client):
+        response = client.post("/api/analyze", json={"client_request": raw_request})
+
+    assert response.status_code == 200
+    assert mock_client.models_mock.call_count == 1
+    body = response.json()
+    assert body["original_request"] == raw_request
+
+    subfacets = [
+        req for req in body["requirements"] if req.get("parent_requirement_id") == "r-brand-design"
+    ]
+    by_subfacet = {req["subfacet_key"]: req for req in subfacets}
+    assert set(by_subfacet.keys()) == {
+        "responsive_support",
+        "design_simplicity",
+        "visual_aesthetic",
+        "brand_guidelines",
+    }
+
+    assert by_subfacet["responsive_support"]["status"] == "CONFIRMED"
+    assert by_subfacet["design_simplicity"]["status"] == "UNCLEAR"
+    assert by_subfacet["visual_aesthetic"]["status"] == "UNCLEAR"
+    assert by_subfacet["brand_guidelines"]["status"] == "UNCLEAR"
+
+    for sub in subfacets:
+        ev = sub["evidence_items"][0]
+        assert ev["verification_status"] == "VERIFIED"
+        assert raw_request[ev["start_offset"] : ev["end_offset"]] == ev["quote"]
+
+    deliverable_sources = {d["source_requirement_id"] for d in body["project_brief"]["deliverables"]}
+    assert by_subfacet["responsive_support"]["id"] in deliverable_sources
+    for unclear_key in ("design_simplicity", "visual_aesthetic", "brand_guidelines"):
+        assert by_subfacet[unclear_key]["id"] not in deliverable_sources
+
+
+def test_analyze_endpoint_chocolate_and_developer_gap_routing_single_call(
+    test_settings: Settings,
+) -> None:
+    """Wave 2 E2E: /api/analyze suppresses developer-owned questions & jargon while preserving completeness & brief notes."""
+    raw_request = (
+        "Build an online store for Client A Chocolates. "
+        "The website should work properly on mobile phones and desktops. "
+        "We want a simple, attractive design that reflects our chocolate brand."
+    )
+    payload = {
+        "requirements": [
+            {
+                "id": "r-store",
+                "title": "Chocolate online storefront",
+                "description": "Build an online store for Client A Chocolates.",
+                "proposed_status": "CONFIRMED",
+                "evidence_quote": "online store for Client A Chocolates",
+                "category": "functional_scope",
+            },
+            {
+                "id": "r-brand-design",
+                "title": "Responsive Design and Brand Aesthetic",
+                "description": "Responsive site with simple attractive chocolate brand aesthetic.",
+                "proposed_status": "CONFIRMED",
+                "evidence_quote": (
+                    "The website should work properly on mobile phones and desktops. "
+                    "We want a simple, attractive design that reflects our chocolate brand."
+                ),
+                "category": "design_ux",
+            },
+            {
+                "id": "r-lang",
+                "title": "Backend Programming Language",
+                "description": "Programming language selection for backend service.",
+                "proposed_status": "MISSING",
+                "evidence_quote": None,
+            },
+            {
+                "id": "r-db",
+                "title": "Database Selection",
+                "description": "Choose database technology and schema architecture.",
+                "proposed_status": "MISSING",
+                "evidence_quote": None,
+            },
+            {
+                "id": "r-admin",
+                "title": "Admin Dashboard Permissions",
+                "description": "Clarify who should be allowed to manage orders and products.",
+                "proposed_status": "MISSING",
+                "evidence_quote": None,
+                "category": "users_roles",
+            },
+        ],
+        "clarification_questions": [
+            {
+                "id": "q-lang",
+                "question": "Which backend programming language should we write the server in?",
+                "target_item_id": "r-lang",
+            },
+            {
+                "id": "q-auth-jargon",
+                "question": "Which authentication protocol and authorization mechanism should be implemented?",
+                "target_item_id": "r-admin",
+            },
+        ],
+    }
+    mock_client = _make_mock_client(
+        lambda **_: _async_return(SimpleNamespace(text=json.dumps(payload)))
+    )
+    for client in _build_test_client(test_settings, lambda _: mock_client):
+        response = client.post("/api/analyze", json={"client_request": raw_request})
+
+    assert response.status_code == 200
+    assert mock_client.models_mock.call_count == 1
+    body = response.json()
+
+    by_req = {r["id"]: r for r in body["requirements"]}
+    assert by_req["r-lang"]["status"] == "MISSING"
+    assert by_req["r-lang"]["decision_owner"] == "DEVELOPER"
+    assert by_req["r-db"]["status"] == "MISSING"
+    assert by_req["r-db"]["decision_owner"] == "DEVELOPER"
+
+    q_by_target = {q["target_item_id"]: q["question"] for q in body["clarification_questions"]}
+    assert "r-lang" not in q_by_target
+    assert "r-db" not in q_by_target
+    assert "r-admin" in q_by_target
+    assert "authentication protocol" not in q_by_target["r-admin"].lower()
+
+    assert "## Developer Implementation Notes" in body["project_brief"]["rendered_markdown"]
+    assert "Backend Programming Language" in body["project_brief"]["rendered_markdown"]
+    assert "Database Selection" in body["project_brief"]["rendered_markdown"]

@@ -20,15 +20,15 @@ const PRIORITY_BADGE_STYLES: Record<
   { label: string; className: string }
 > = {
   HIGH: {
-    label: "High impact",
+    label: "High severity",
     className: "border-rose-200 bg-rose-50 text-rose-800",
   },
   MEDIUM: {
-    label: "Medium impact",
+    label: "Medium severity",
     className: "border-amber-200 bg-amber-50 text-amber-800",
   },
   LOW: {
-    label: "Low impact",
+    label: "Low severity",
     className: "border-slate-200 bg-slate-100 text-slate-700",
   },
 };
@@ -47,10 +47,13 @@ export function ClarificationQuestionsPanel({
   onSelectRequirement,
 }: ClarificationQuestionsPanelProps) {
   const { feedback, showFeedback } = useTimedFeedback();
-  const canExport = questions.length > 0;
+  const clientQuestions = questions.filter(
+    (question) => requirementMap.get(question.target_item_id)?.decision_owner !== "DEVELOPER"
+  );
+  const canExport = clientQuestions.length > 0;
 
   async function handleCopyQuestions() {
-    const text = formatClarificationQuestionsText(questions, requirementMap);
+    const text = formatClarificationQuestionsText(clientQuestions, requirementMap);
     const result = await copyTextToClipboard(text);
     if (result.ok) {
       showFeedback({
@@ -63,7 +66,7 @@ export function ClarificationQuestionsPanel({
   }
 
   function handleDownloadQuestions() {
-    const text = formatClarificationQuestionsText(questions, requirementMap);
+    const text = formatClarificationQuestionsText(clientQuestions, requirementMap);
     const result = downloadTextFile(
       text,
       QUESTIONS_EXPORT_FILENAME,
@@ -95,11 +98,11 @@ export function ClarificationQuestionsPanel({
               Clarification questions
             </h2>
             <span className="rounded-md bg-slate-100 px-2 py-0.5 text-xs font-medium tabular-nums text-slate-700">
-              {questions.length} {questions.length === 1 ? "question" : "questions"}
+              {clientQuestions.length} {clientQuestions.length === 1 ? "question" : "questions"}
             </span>
           </div>
           <p className="mt-0.5 text-xs text-slate-600">
-            Questions linked directly to unclear requirements or missing client decisions.
+            Client-facing questions linked to unclear requirements or missing client decisions.
           </p>
         </div>
 
@@ -129,9 +132,9 @@ export function ClarificationQuestionsPanel({
         </div>
       ) : null}
 
-      {questions.length > 0 ? (
+      {clientQuestions.length > 0 ? (
         <ol className="space-y-3">
-          {questions.map((question, index) => {
+          {clientQuestions.map((question, index) => {
             const target = requirementMap.get(question.target_item_id);
             const statusLabel =
               question.target_status === "UNCLEAR" ? "Unclear" : "Missing";

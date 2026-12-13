@@ -19,6 +19,7 @@ from app.schemas.brief import (
     ConflictItem,
     ConflictRelationship,
     ConflictResolutionStatus,
+    DecisionOwner,
     EvidenceItem,
     EvidenceSourceId,
     EvidenceStatus,
@@ -40,6 +41,7 @@ from app.services.brief_builder import (
     reconcile_conflict_questions,
 )
 from app.services.completeness import (
+    classify_decision_owner,
     evaluate_completeness,
     infer_requirement_dimension,
 )
@@ -957,6 +959,9 @@ async def clarify_project_state(
                     evidence_items=[],
                     evidence_note="Clarification left requirement unresolved.",
                     change_status=target_change or RequirementChangeStatus.CHANGED,
+                    decision_owner=existing.decision_owner,
+                    parent_requirement_id=existing.parent_requirement_id,
+                    subfacet_key=existing.subfacet_key,
                 )
             elif target_change == RequirementChangeStatus.SUPERSEDED and verified_evs:
                 updated_item = RequirementItem(
@@ -969,6 +974,9 @@ async def clarify_project_state(
                     evidence_items=verified_evs,
                     evidence_note="Superseded per latest client clarification.",
                     change_status=RequirementChangeStatus.SUPERSEDED,
+                    decision_owner=existing.decision_owner,
+                    parent_requirement_id=existing.parent_requirement_id,
+                    subfacet_key=existing.subfacet_key,
                 )
             elif verified_evs:
                 merged_evs = _merge_evidence_items(existing.evidence_items, verified_evs)
@@ -982,6 +990,9 @@ async def clarify_project_state(
                     evidence_items=merged_evs,
                     evidence_note=existing.evidence_note if cand.proposed_status == RequirementStatus.UNCLEAR else None,
                     change_status=target_change or RequirementChangeStatus.CHANGED,
+                    decision_owner=existing.decision_owner,
+                    parent_requirement_id=existing.parent_requirement_id,
+                    subfacet_key=existing.subfacet_key,
                 )
             elif existing.evidence_items:
                 # Re-use carried-forward verified evidence cleanly
@@ -1002,6 +1013,9 @@ async def clarify_project_state(
                     evidence_note=existing.evidence_note if reverted_status == RequirementStatus.UNCLEAR else None,
                     change_status=target_change
                     or (RequirementChangeStatus.CHANGED if did_change else RequirementChangeStatus.UNCHANGED),
+                    decision_owner=existing.decision_owner,
+                    parent_requirement_id=existing.parent_requirement_id,
+                    subfacet_key=existing.subfacet_key,
                 )
             else:
                 reason = "; ".join(failure_reasons) or "Supporting quotation could not be verified."
@@ -1019,6 +1033,9 @@ async def clarify_project_state(
                     evidence_items=[],
                     evidence_note=reason,
                     change_status=target_change or RequirementChangeStatus.CHANGED,
+                    decision_owner=existing.decision_owner,
+                    parent_requirement_id=existing.parent_requirement_id,
+                    subfacet_key=existing.subfacet_key,
                 )
 
             working_by_id[matched_id] = updated_item
@@ -1163,6 +1180,7 @@ async def clarify_project_state(
         conflicts=conflict_outcome.conflicts,
         conflict_target_by_id=conflict_outcome.conflict_target_by_id,
         conflict_questions=conflict_outcome.suggested_questions,
+        original_request=f"{verbatim_orig}\n{verbatim_clar}",
     )
     linked_conflicts = reconcile_conflict_questions(conflict_outcome.conflicts, built_questions)
 
@@ -1180,7 +1198,7 @@ async def clarify_project_state(
     )
     synced_conflicts = reconcile_conflict_questions(linked_conflicts, filtered_questions)
 
-    # Stamp clean change_status on every final requirement
+    # Stamp clean change_status and ensure conflict-involved items keep CLIENT ownership
     stamped_requirements: list[RequirementItem] = []
     for req in completeness.requirements:
         if req.id in explicit_change_by_id:
@@ -1196,7 +1214,14 @@ async def clarify_project_state(
             desired_change = RequirementChangeStatus.UNCHANGED
         else:
             desired_change = req.change_status or RequirementChangeStatus.NEW
-        stamped_requirements.append(req.model_copy(update={"change_status": desired_change}))
+        owner_update = (
+            {"decision_owner": DecisionOwner.CLIENT}
+            if req.id in conflicted_req_ids and req.status != RequirementStatus.CONFIRMED
+            else {}
+        )
+        stamped_requirements.append(
+            req.model_copy(update={"change_status": desired_change, **owner_update})
+        )
 
     prioritization = prioritize_decisions(
         verbatim_orig,
@@ -1383,6 +1408,7 @@ def reclassify_project_requirement(payload: ReclassifyApiRequest) -> AnalysisRes
 
     # Synchronize conflicts so MISSING items are removed from involved_requirement_ids
     synchronized_conflicts: list[ConflictItem] = []
+    reclass_conflict_ids: set[str] = set()
     for conflict in current.conflicts:
         filtered_involved = [
             rid
@@ -1390,6 +1416,8 @@ def reclassify_project_requirement(payload: ReclassifyApiRequest) -> AnalysisRes
             if (req_obj := updated_by_id.get(rid)) is not None
             and req_obj.status != RequirementStatus.MISSING
         ]
+        if conflict.resolution_status != ConflictResolutionStatus.RESOLVED:
+            reclass_conflict_ids.update(filtered_involved)
         synchronized_conflicts.append(
             conflict.model_copy(
                 update={
@@ -1398,6 +1426,26 @@ def reclassify_project_requirement(payload: ReclassifyApiRequest) -> AnalysisRes
                 }
             )
         )
+
+    if updated_item.status != RequirementStatus.CONFIRMED and (
+        updated_item.decision_owner is None or updated_item.id in reclass_conflict_ids
+    ):
+        updated_item = updated_item.model_copy(
+            update={
+                "decision_owner": classify_decision_owner(
+                    updated_item,
+                    original_request=(
+                        f"{payload.original_request}\n{clar_text}".strip()
+                        if clar_text
+                        else payload.original_request
+                    ),
+                    category_by_id=category_by_id,
+                    conflict_involved_ids=reclass_conflict_ids,
+                )
+            }
+        )
+        updated_requirements[target_idx] = updated_item
+        updated_by_id[updated_item.id] = updated_item
 
     # Preserve existing non-CONFIRMED questions cleanly and ensure newly UNCLEAR/MISSING targets receive questions
     preserved_candidates: list[ExtractedClarificationCandidate] = []
@@ -1424,13 +1472,8 @@ def reclassify_project_requirement(payload: ReclassifyApiRequest) -> AnalysisRes
         )
         if linked_conflict is not None:
             suggested_for_reclass[updated_item.id] = (
-                f"How should '{updated_item.title}' be scoped or clarified?",
+                f"How should conflicting requirements for '{linked_conflict.title}' be resolved?",
                 linked_conflict.explanation,
-            )
-        else:
-            suggested_for_reclass[updated_item.id] = (
-                f"Can you clarify the scope and acceptance expectations for '{updated_item.title}'?",
-                updated_item.description,
             )
 
     conflict_target_by_id: dict[str, str] = {}
@@ -1459,6 +1502,11 @@ def reclassify_project_requirement(payload: ReclassifyApiRequest) -> AnalysisRes
             )
             conflict_questions_map[unresolved_rid] = (prompt, conflict.explanation)
 
+    reclass_source_text = (
+        f"{payload.original_request}\n{payload.latest_clarification_response}".strip()
+        if payload.latest_clarification_response
+        else payload.original_request
+    )
     built_questions, _ = build_clarification_questions(
         requirements=updated_requirements,
         candidates=preserved_candidates,
@@ -1468,6 +1516,7 @@ def reclassify_project_requirement(payload: ReclassifyApiRequest) -> AnalysisRes
         conflicts=synchronized_conflicts,
         conflict_target_by_id=conflict_target_by_id,
         conflict_questions=conflict_questions_map,
+        original_request=reclass_source_text,
     )
     linked_conflicts = reconcile_conflict_questions(synchronized_conflicts, built_questions)
     prioritization = prioritize_decisions(

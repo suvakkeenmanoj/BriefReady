@@ -375,3 +375,76 @@ def test_sparse_metadata_conflict_deduplication_conditional_overlap_and_out_of_s
     assert out_reqs["req-ga"].impact_level == ImpactLevel.LOW
     assert out_reqs["req-a"].impact_level is None
     assert out_reqs["req-b"].impact_level is None
+
+
+def test_prioritizer_retains_developer_decisions_and_client_conflicts_with_owner_metadata() -> None:
+    """Wave 2: DEVELOPER items keep numeric scoring & decision_owner metadata while tech conflicts stay CLIENT-owned."""
+    from app.schemas import DecisionOwner
+
+    text = "Build a booking portal. Must use PostgreSQL for data. Actually switch database to MongoDB."
+    req_db_gap = _missing(
+        "req-db-arch",
+        "Database Architecture",
+        "Internal database index and replication architecture.",
+    )
+    req_pg = RequirementItem(
+        id="req-pg",
+        title="PostgreSQL requirement",
+        description="Client asks for PostgreSQL.",
+        status=RequirementStatus.UNCLEAR,
+        evidence_quote="Must use PostgreSQL for data",
+        evidence_status=EvidenceStatus.VERIFIED,
+    )
+    req_mongo = RequirementItem(
+        id="req-mongo",
+        title="MongoDB requirement",
+        description="Client asks for MongoDB.",
+        status=RequirementStatus.UNCLEAR,
+        evidence_quote="Actually switch database to MongoDB",
+        evidence_status=EvidenceStatus.VERIFIED,
+    )
+    conflict = ConflictItem(
+        conflict_id="conf-db",
+        title="PostgreSQL vs MongoDB preference",
+        involved_requirement_ids=["req-pg", "req-mongo"],
+        relationship=ConflictRelationship.CONTRADICTION,
+        explanation="Client stated incompatible database engines.",
+        evidence_items=[
+            EvidenceItem(
+                source_id=EvidenceSourceId.ORIGINAL_REQUEST,
+                quote="Must use PostgreSQL for data",
+                start_offset=24,
+                end_offset=52,
+                verification_status=EvidenceStatus.VERIFIED,
+            ),
+            EvidenceItem(
+                source_id=EvidenceSourceId.ORIGINAL_REQUEST,
+                quote="Actually switch database to MongoDB",
+                start_offset=54,
+                end_offset=89,
+                verification_status=EvidenceStatus.VERIFIED,
+            ),
+        ],
+        resolution_status=ConflictResolutionStatus.UNRESOLVED,
+        linked_question_id="q-conf-db",
+    )
+    q_conf = _question(
+        "q-conf-db",
+        "req-pg",
+        RequirementStatus.UNCLEAR,
+        "Which database should be used: PostgreSQL or MongoDB?",
+        conflict_id="conf-db",
+    )
+
+    outcome = prioritize_decisions(
+        text,
+        [req_db_gap, req_pg, req_mongo],
+        [q_conf],
+        [conflict],
+    )
+    by_id = {d.decision_id: d for d in outcome.prioritized_decisions}
+    assert by_id["prio-conf-db"].decision_owner == DecisionOwner.CLIENT
+    assert by_id["prio-conf-db"].linked_question_id == "q-conf-db"
+    assert by_id["prio-req-db-arch"].decision_owner == DecisionOwner.DEVELOPER
+    assert by_id["prio-req-db-arch"].linked_question_id is None
+    assert by_id["prio-req-db-arch"].score >= 0
